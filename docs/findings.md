@@ -215,3 +215,48 @@ everything below except `.text` is exactly what Steam ships.
   inside the stub's header and is still to be recovered (Ghidra on the plain image, or the stub format).
 - SECURITY directory points at file offset 0x13c7200 + 5,448 — past the end of this 16,549,704-byte file: the
   Authenticode signature of the pre-wrap build was stripped but its directory entry left behind.
+
+## 11. What `.text` holds beyond the recipe, and what provides it (Track A1.3)
+
+From `tools/out_of_scope.py` (library matching, EH/initialiser walks, Ghidra boundaries) and `tools/eh_check.py`
+(compiles the units that own unlisted EH code). Full tables, one row per range and per library member, are in
+`docs/out_of_scope.md`; per-item detail is in `tools/out/out_of_scope.json` (gitignored).
+
+- Recipe functions cover 11,458,056 bytes of `.text`. The 1,954 listed EH tails cover 128,322 distinct bytes;
+  their sizes sum to 138,526 because neighbouring tails overlap. That leaves **854,593 unlisted bytes** in 67,644
+  ranges: 488,224 bytes of INT3 fill and 366,369 bytes of items, every one attributed.
+- **Runtime, 146,453 bytes**: 702 sections of 323 members (`libcmt.lib` 307, `libcpmt.lib` 16), each
+  byte-identical to the stock SP1 library with every relocation consistent. They sit at 0x00ec3093..0x00ee6d86,
+  libcpmt first. That span holds nothing else apart from 11 WSOCK32 import thunks and two recipe functions that
+  are libcmt code (`__c_exit` and an exception destructor). A relink can use the toolchain's libraries unchanged.
+- **EH, 141,400 bytes.** 8,138 pieces belong to recipe functions. Their units already compile 7,394 of them byte
+  for byte (122,691 bytes) and 744 differently (11,447). The upstream matcher only checks units that list
+  `eh_tails`, and 404 of these 470 list none. The other 476 pieces (7,262 bytes) belong to unlisted
+  initialisers, destructors and functions.
+- **Initialisers**: 534 dynamic initialisers (51,682 bytes) and 286 atexit destructors (14,709 bytes) are not
+  listed. 73 of the destructors are registered by listed initialisers whose units compile them, but differently.
+  The C++ initialiser table `__xc_a..__xc_z` (0x00fdf4a4..0x010113c0) holds 17,728 entries among 51,143 slots;
+  the zeros come in runs of about 90, an A1.4 question.
+- **Third-party static code outside the toolchain**:
+  - NVAPI (`nvapi.lib`): 358 lazily bound `jmp [slot]` stubs and their loader, 2,302 bytes. The loader goes
+    through `nvapi_QueryInterface`. The 31-byte `CONST` section from §10 is NVAPI's `nvapi.dll` and
+    `nvapi_QueryInterface` strings.
+  - DirectInput's predefined data formats (`dinput8.lib`): `c_dfDIMouse2`, `c_dfDIKeyboard` and
+    `c_dfDIJoystick`, 4,976 bytes of data that the library puts in `.text`.
+- **Unlisted game code, 125 functions (4,781 bytes)**: 83 are called from recipe code, 29 are virtual functions
+  reached through vftables, and 4 are referenced only from `.data`. The recipe also lists 47 import thunks and 5
+  NVAPI stubs as ordinary 6-byte functions.
+- **Entry point (resolves §10)**: libcmt's `_WinMainCRTStartup` (`wincrt0.obj`) is at **0x00ecc4db**. It calls
+  `__tmainCRTStartup` (0x00ecc35d), which calls `WinMain` at 0x0086a850 (`?FUN_0086a850@@YGHIIII@Z` in
+  `src/fallout/misc/main.cpp`). The Steam wrapper is SteamStub 2.x for x86. Its 868-byte header at 0x0140b214 is
+  XOR-chained with key 0x8a6d543e, a constant in the stub's code. The header points at a 4 KB payload at 0x01479578
+  whose dword at +0x254 is that entry point. This agrees with the library match.
+- **Recipe names are hints, not identities.** The matcher compares relocations through the recipe's names, so a
+  wrong name still matches byte for byte. Seven library names are bound to other code:
+  - `_memmove` is bound to libcmt's `memcpy`, `__fclose_nolock` to `fclose`, `__alloca_probe` to
+    `__alloca_probe_16`.
+  - `_floor`, `_memcpy_s`, `__mbsicmp` and `__snprintf` are bound to game functions.
+
+  Twenty more name game functions that the recipe lists as `FUN_`. Among them, `operator new`/`delete`/`new[]`/
+  `delete[]` are the game's allocator at 0x00401000/0x00401030. A relink would send all of these to libcmt
+  instead. `wincrt0.obj` also needs `_WinMain@16`, which no unit defines.

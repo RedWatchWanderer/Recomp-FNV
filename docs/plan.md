@@ -73,10 +73,28 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       extents (Ghidra or `pefile`). Record in `tools/linkinfo.json`. Done 2026-11-03: `tools/pe_info.py` (own
       parser, no pefile) → `tools/out/linkinfo.json` (gitignored). Facts in findings §10: linker 9.0, linked
       2011-07-01, `/FIXED:NO` without `/DYNAMICBASE`, no LOAD_CONFIG, 17 DLLs / 280 imports, PDB path kept.
-- [ ] Enumerate what is **out of scope** (the ~2% the project excludes): CRT functions, compiler
+- [x] Enumerate what is **out of scope** (the ~2% the project excludes): CRT functions, compiler
       helpers (`__ehhandler`, `_SEH_prolog`, `memcpy` intrinsics), thunks, padding. These must come from
       the MSVC 2008 SP1 CRT libs (`libcmt.lib`, `libcpmt.lib`) and the linker, not from source. List
       every out-of-scope address and what provides it.
+      Done 2026-11-03: `tools/out_of_scope.py` (+ `tools/coff_lib.py`, `tools/eh_check.py`,
+      `tools/ghidra/analyze_image.ps1`) → `docs/out_of_scope.md` (every unlisted range of 16+ bytes, all 406 of
+      them, plus every library member in link order) and findings §11. Of the 854,593 unlisted bytes:
+      - 488,224 are INT3 fill.
+      - 146,453 are stock SP1 runtime (323 members, byte-exact, relocations consistent).
+      - 134,138 are EH code of recipe functions. Their units already compile 122,691 bytes of it byte for byte
+        (the matcher never checked them); the rest compile differently.
+      - 7,278 are NVAPI and DirectInput static code.
+      - About 78 KB have no matching provider yet: 534 initialisers, 286 atexit destructors, 476 EH pieces of
+        unlisted parents and 125 unlisted game functions.
+
+      The real entry point is libcmt `_WinMainCRTStartup` at 0x00ecc4db, recovered both by the library match and
+      by decoding the SteamStub 2.x payload. For A2:
+      - `wincrt0.obj` needs `_WinMain@16`, which the decomp names `?FUN_0086a850@@YGHIIII@Z`.
+      - The recipe binds 27 library names to code a relink would not reach, among them `operator new`, `delete`,
+        `new[]` and `delete[]`. They need real names first (`docs/out_of_scope.md`, "Recipe names a relink would
+        resolve differently").
+      - `nvapi.lib`, `dinput8.lib` and several DirectX/Steam/Bink import libraries are not in the toolchain.
 - [ ] Identify data the source declares `extern` but never defines (the `DAT_xxxxxxxx` globals).
       These live in `.data`/`.rdata` in the original; for a relink they need definitions, and for
       byte-identity they need the original initial values — which are game data we can't copy. Decide:
