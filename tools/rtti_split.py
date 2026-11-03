@@ -58,6 +58,23 @@ def main():
         paths = [l.strip().strip('"') for l in f if l.strip().endswith('.obj"')]
     refs = collections.Counter()
     classes = collections.defaultdict(set)
+    # what decides behaviour: a reference by name to a descriptor that is not the one the link binds by address
+    # meets the bound one by pointer only if it is that one, else by name; so count, by where the reference is, those
+    # to a descriptor whose class name is not the original's (they fail the name comparison too)
+    by_name = collections.Counter()
+
+    def where(sec):
+        if sec.is_code:
+            return 'code'
+        if sec.name.startswith('.xdata'):
+            return 'exception tables'
+        if sec.name.startswith(('.rdata$r', '.data$r')):
+            return 'RTTI records'
+        return 'other data'
+
+    def original_name(a):
+        raw = prog.read(a + 8, 160) or b''
+        return raw.split(bytes([0]))[0]
     for p in paths:
         if os.path.basename(p) in ('globals.obj', 'code.obj', 'aliases.obj'):
             continue
@@ -77,9 +94,16 @@ def main():
                 else:
                     refs[kind + ': another name'] += 1
                     classes[kind].add(a)
+                if kind == 'type descriptor':
+                    d = next((x for x in o.symbols.values() if x.name == n and x.section > 0), None)
+                    if d is not None:
+                        mine = (o.sections[d.section].data or b'')[d.value + 8:].split(bytes([0]))[0]
+                        by_name['%s: %s' % (where(sec), 'the original name' if mine == original_name(a)
+                                            else 'another class name')] += 1
     out = dict(split_addresses={k: sum(1 for a in split if owner[a].startswith(p))
                                 for k, p in (('vftables', '??_7'), ('type_descriptors', '??_R0'))},
-               live_references=dict(refs), classes_still_split={k: len(v) for k, v in classes.items()})
+               live_references=dict(refs), classes_still_split={k: len(v) for k, v in classes.items()},
+               descriptor_references_by_name=dict(sorted(by_name.items())))
     print(json.dumps(out, indent=1))
     return 0
 

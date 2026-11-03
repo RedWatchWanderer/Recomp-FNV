@@ -150,6 +150,9 @@ def main():
     ap.add_argument('--objs', default=os.path.join(TOOLCHAIN, 'obj'))
     ap.add_argument('--msvc-root', default=os.path.join(TOOLCHAIN, 'sp1'))
     ap.add_argument('--offsets', action='store_true', help='check where the relink stores each placed vftable')
+    ap.add_argument('--descriptors', default=os.path.join(ROOT, 'tools', 'out', 'link_rtti.json'),
+                    help="link.py's list of type descriptors it gives the original's copy (no owner, or an owner of "
+                         "another class name), to tag each class whose own descriptor is one")
     ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'rtti_classes.json'))
     args = ap.parse_args()
     sv = Survey(args.objs, args.image, args.msvc_root, log=lambda *a: None)
@@ -167,6 +170,7 @@ def main():
             row['category'] = 'no-rtti'
         else:
             row['original'] = class_name(td_name(orig, o['td']))
+            row['descriptor'] = hx(o['td'])
             row['offset'] = o['offset']
             rv = syms.here(v)
             r = hierarchy(rel, rv) if rv else None
@@ -175,8 +179,19 @@ def main():
             elif len(r['bases']) != len(o['bases']):
                 row.update(category='base-count', bases=[len(o['bases']), len(r['bases'])])
             else:
-                bad = [i for i, ((otd, om), (rtd, rm)) in enumerate(zip(o['bases'], r['bases']))
-                       if syms.here(otd) != rtd or om != rm]
+                # a base agrees when its descriptor stands for the original's (the owner, or the original's copy
+                # where the owner carried another name) and carries the original's name, at the same offset; a copy
+                # in a globals.obj island that has no name in the map cannot be placed, and is judged by its name
+                bad, by_name = [], 0
+                for i, ((otd, om), (rtd, rm)) in enumerate(zip(o['bases'], r['bases'])):
+                    placed = syms.here(otd) == rtd or syms.original(rtd) == otd
+                    if om != rm or td_name(rel, rtd) != td_name(orig, otd) or \
+                            (not placed and (syms.original(rtd) is not None or syms.at(rtd) is None)):
+                        bad.append(i)
+                    elif not placed:
+                        by_name += 1
+                if by_name:
+                    stats['bases judged by name (descriptor in an unnamed island)'] += by_name
                 if bad:
                     i = bad[0]
                     row.update(category='descriptors-or-offsets', first=dict(
@@ -188,9 +203,22 @@ def main():
                 row['relink_vftable'] = hx(rv)
         stats[row['category']] += 1
         rows.append(row)
+    fixes = {}
+    if args.descriptors and os.path.exists(args.descriptors):
+        with open(args.descriptors, encoding='utf-8') as f:
+            fixes = {d['address']: d['reason'] for d in json.load(f).get('descriptors', [])}
+    for row in rows:
+        if row.get('descriptor') in fixes:
+            row['descriptor_fix'] = {'no owner': 'no-owner-descriptor',
+                                     'owner of another name': 'wrong-name-owner'}.get(fixes[row['descriptor']])
+            stats['own descriptor: %s' % row['descriptor_fix']] += 1
+    wrong = sum(1 for r in rows if r['category'] in ('base-count', 'descriptors-or-offsets'))
     report = dict(note='tools/rtti_classes.py: the relink\'s RTTI hierarchy of every class the link places a vftable '
                        'for, against the original\'s. Addresses and names only; gitignored.',
-                  exe=os.path.abspath(args.exe), summary=dict(stats), classes=rows)
+                  exe=os.path.abspath(args.exe), summary=dict(stats), declarations_the_decomp_gets_wrong=wrong,
+                  unreadable_on_the_relink_side=sorted({r.get('original', r['vftable']) for r in rows
+                                                        if r['category'] == 'unreadable'}),
+                  classes=rows)
     print('%d placed vftables: %s' % (len(rows), ', '.join('%s %d' % kv for kv in stats.most_common())))
     if args.offsets:
         col_off = {int(r['relink_vftable'], 16): r['offset'] for r in rows if 'relink_vftable' in r and 'offset' in r}

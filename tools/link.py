@@ -325,7 +325,17 @@ class Globals(Generator):
         L = self.linker
         if L.level >= 1 and (v in L.short_vft or v in L.fake_literal_at or L.inside_vft_run(v)):
             return None
+        if v in L.rtti_copy:            # the original's hierarchy of every placed class (plan_original_rtti)
+            return None
+        if L.level >= 1 and v == getattr(L, 'type_info_vftable', None):
+            return '??_7type_info@@6B@', 0
         t = super().data_target(v)
+        if L.level >= 1 and v in L.rtti_tds and t is None:
+            L.rtti_td_copy.setdefault(v, 'no owner')
+        if L.level >= 1 and t is not None and not t[1] and t[0].startswith('??_R0') and L.rtti_vftables and \
+                L.descriptor_name_differs(t[0], v):
+            L.rtti_td_copy[v] = 'owner of another name'
+            return None
         if t is None or L.level < 1:
             return t
         if t[1] and not L.original_prefix(t[0], v - t[1], t[1]):
@@ -651,6 +661,7 @@ class Linker:
         # "a compiled vftable + offset" (whose slots past its own length are something else).
         self.vft_runs = sorted((a, a + n) for a, n in extent.items() if n > 4)
         self.vft_run_starts = [r[0] for r in self.vft_runs]
+        self.plan_original_rtti(longest)
         # A1.4 aliases a name to the object's definition at its address (?DAT_010c1604 -> ??_7FUN_00c3db60, a vftable
         # of 1 slot where the original's has 23: the constructor that stores it by that name made the game call a
         # string). There, as canon() does, the name is the original's bytes instead.
@@ -672,6 +683,116 @@ class Linker:
             'storage', 'absolute', 'placeholder')} | set(self.generator.aliases)
         self.promoted = {}              # (oid, symbol index) -> external name
         self.taken = set(self.defs) | {n for o in self.objs for n in o.new_ext} | set(sv.refs)
+
+    def plan_original_rtti(self, vftables):
+        """Every placed class gets the original's RTTI hierarchy (docs/link.md, "Decision needed", option A).
+
+        The decomp declares class hierarchies its own way per unit: of 2,328 placed vftables, 92 led to a hierarchy that
+        is the original's. A cross-cast needs the real bases: FormComponentArray::InitializeFromForm collects a form's
+        components with dynamic_cast, and on the decomp's TESQuest (QuestBase where the original has TESForm)
+        dynamic_cast<TESScriptableForm*> returned NULL, so reloading an overridden quest never reset its script
+        (launches 30-34). So the original's locator of every placed vftable, its hierarchy, base class arrays and
+        base descriptors (the hierarchies of bases too) come from your image (data_target gives no owner for them):
+        their pointers bind by original address, every type descriptor to the one owner the game's code passes to
+        dynamic_cast and catch. A descriptor no object places is the original's copy (in .data, as the original
+        keeps it: type_info::name() writes its spare field), and so is one whose owner carries another class name
+        than the original's (a by-name reference with the right name compares names). Classes without RTTI in the
+        original have no locator and keep what they have. --no-original-rtti turns this off (to measure the decomp's
+        hierarchies with tools/rtti_classes.py)."""
+        self.rtti_copy, self.rtti_tds = {}, set()       # original record address -> kind; descriptor addresses
+        self.rtti_td_copy = {}                          # descriptor address -> why it is the original's copy
+        self.rtti_vftables = 0
+        self.type_info_vftable = None
+        if getattr(self.args, 'no_original_rtti', False) or self.level < 2:
+            return
+        prog, sv = self.prog, self.sv
+
+        def data(a):
+            return a is not None and sv.region(a) in ('rdata', 'data')
+
+        def take(a, kind):
+            if a in self.rtti_copy:
+                return False
+            self.rtti_copy[a] = kind
+            return True
+
+        for v in vftables:
+            col = prog.u32(v - 4)
+            if not data(col) or prog.u32(col) != 0 or not data(prog.u32(col + 16)):
+                continue                        # no locator: a class without RTTI in the original
+            self.rtti_vftables += 1
+            take(col, 'locator')
+            self.rtti_tds.add(prog.u32(col + 12))
+            todo = [prog.u32(col + 16)]
+            while todo:
+                chd = todo.pop()
+                if not data(chd) or not take(chd, 'hierarchy'):
+                    continue
+                n, bca = prog.u32(chd + 8), prog.u32(chd + 12)
+                if not n or n > 256 or not data(bca):
+                    continue
+                take(bca, 'base class array')
+                for i in range(n):
+                    bcd = prog.u32(bca + 4 * i)
+                    if data(bcd) and take(bcd, 'base descriptor'):
+                        self.rtti_tds.add(prog.u32(bcd))
+                        if prog.u32(bcd + 20) is not None and prog.u32(bcd + 20) & 0x40:     # BCD_HASPCHD
+                            todo.append(prog.u32(bcd + 24))
+        self.rtti_tds.discard(None)
+        # a descriptor's first field is type_info's vftable: in a copy it must be the runtime's, as in every object's
+        # descriptor (the runtime's own variable owns its address, like __tls_index)
+        first = collections.Counter(prog.u32(td) for td in self.rtti_tds)
+        self.type_info_vftable = first.most_common(1)[0][0] if first else None
+        if self.type_info_vftable:
+            self.lib_data_at.setdefault(self.type_info_vftable, '??_7type_info@@6B@')
+
+    def redirect_locators(self):
+        """A vftable kept from an object reaches its locator by name where its piece's place is not verified there
+        (??_7FUN_004012d0_shell@@6B@ kept ??_R4FUN_004012d0_shell@@6B@, a hierarchy of 4 bases where the original's
+        BGSDehydrationStage has 3): every relocation that names an object's locator placed at one of the original's
+        locators points at the original's copy instead (plan_original_rtti)."""
+        stats = collections.Counter()
+        if not self.rtti_vftables:
+            return stats
+        col_names = {}
+        for a, kind in self.rtti_copy.items():
+            if kind == 'locator':
+                for n in self.placed_names_at.get(a, ()):
+                    if n.startswith('??_R4'):
+                        col_names[n] = a
+        for obj in self.objs:
+            for secn, sec in enumerate(obj.coff.sections):
+                if secn == 0 or sec is None or not sec.relocs:
+                    continue
+                for n, (off, rsi, typ) in enumerate(sec.relocs):
+                    tgt = obj.redirect.get((secn, n), (rsi, 0))
+                    name = obj.name_of(tgt[0])
+                    if name not in col_names:
+                        continue
+                    c = self.canon(col_names[name])
+                    if c is None or c[0] == name:
+                        continue
+                    obj.redirect[(secn, n)] = (obj.ext(c[0]), c[1] + tgt[1])
+                    stats['relocations naming a locator, pointed at the original\'s'] += 1
+        return stats
+
+    def descriptor_name_differs(self, name, a):
+        """The type descriptor an object defines under name at original address a carries another class name than
+        the original's there (the decomp calls TESQuest FUN_0060c4b0)."""
+        key = ('td', a, name)
+        if key not in self.prefix_cache:
+            differs = False
+            for obj in self.objs_by_rel.get(self.placed_in.get((a, name)), ()):
+                s = next((s for s in obj.coff.by_name.get(name, ()) if s.section > 0), None)
+                if s is None:
+                    continue
+                raw = obj.coff.sections[s.section].data or b''
+                mine = raw[s.value + 8:].split(b'\0')[0]
+                orig = (self.prog.read(a + 8, len(mine) + 1) or b'')
+                differs = orig != mine + b'\0'
+                break
+            self.prefix_cache[key] = differs
+        return self.prefix_cache[key]
 
     def library_twins(self):
         """Listed functions inside the runtime's span of the original that are, byte for byte, a function of the
@@ -1982,6 +2103,8 @@ def main():
     ap.add_argument('--report', default=os.path.join(ROOT, 'tools', 'out', 'link.json'))
     ap.add_argument('--manifest', default=os.path.join(ROOT, 'tools', 'out', 'code_islands.json'))
     ap.add_argument('--pdb', action='store_true', help='also write a PDB (/DEBUG /OPT:REF /OPT:ICF)')
+    ap.add_argument('--no-original-rtti', action='store_true',
+                    help="keep the decomp's RTTI hierarchies (to measure them with tools/rtti_classes.py)")
     ap.add_argument('--no-link', action='store_true', help='plan and write the inputs, do not run link.exe')
     args = ap.parse_args()
     out_dir = os.path.abspath(args.out_dir)
@@ -2010,6 +2133,7 @@ def main():
         result['fields'] = dict(L.plan_fields())
         L.log('fields: %s' % result['fields'])
         result['bindings'] = dict(L.plan_bindings())
+        result['locators'] = dict(L.redirect_locators())
         L.log('bindings: %s [%.0fs]' % (result['bindings'], time.time() - L.t0))
         result['layout'] = dict(L.plan_layout())
         L.log('layout: %s' % result['layout'])
@@ -2149,6 +2273,16 @@ def main():
     result['missing_owner_addresses'] = len(L.missing)
     result['addresses inside an original vftable'] = len(L.vft_run_refs)
     result["addresses inside an object's item past its original bytes"] = len(L.inner_other)
+    result["placed classes given the original's RTTI hierarchy"] = dict(
+        vftables=L.rtti_vftables, records=dict(collections.Counter(L.rtti_copy.values())),
+        type_descriptors=dict(collections.Counter(L.rtti_td_copy.values())))
+    if L.rtti_vftables:     # the descriptors given the original's copy, for tools/rtti_classes.py's work list
+        names = {a: (L.prog.read(a + 8, 160) or b'').split(bytes([0]))[0].decode('latin-1') for a in L.rtti_td_copy}
+        with open(os.path.join(ROOT, 'tools', 'out', 'link_rtti.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(note="tools/link.py: type descriptors given the original's copy (no owner, or an owner of "
+                                "another class name). Addresses and names only; gitignored.",
+                           descriptors=[dict(address='0x%08x' % a, name=names[a], reason=why)
+                                        for a, why in sorted(L.rtti_td_copy.items())]), f, indent=1)
     result["RTTI records placed with other bytes than the original's"] = collections.Counter(
         'another placement there' if v else "the original's copy" for v in L.rtti_other.values())
     result['placement ends that are not the original\'s'] = len(L.false_ends)
