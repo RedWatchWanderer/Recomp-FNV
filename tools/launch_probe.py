@@ -534,6 +534,70 @@ def snapshot(hproc, ctx, syms, text, dumps, chain=8):
     return out
 
 
+def game_window(pid):
+    """The largest visible top-level window of process pid, or None."""
+    u32 = ctypes.windll.user32
+    found = []
+    proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def each(hwnd, _):
+        owner = wt.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and u32.IsWindowVisible(hwnd):
+            r = wt.RECT()
+            u32.GetWindowRect(hwnd, ctypes.byref(r))
+            found.append(((r.right - r.left) * (r.bottom - r.top), hwnd))
+        return True
+    u32.EnumWindows(proc(each), 0)
+    return max(found)[1] if found else None
+
+
+def screenshot(path, scale=6, hwnd=None):
+    """The primary screen, every scale-th pixel, as a PNG at path (a picture of the game, kept outside the repository).
+    A D3D9 game under the desktop's composition shows; a fullscreen-exclusive one may come out black."""
+    import struct
+    import zlib
+    u32, g32 = ctypes.windll.user32, ctypes.windll.gdi32
+    u32.SetProcessDPIAware()            # the whole physical screen, not a DPI-scaled corner of it
+    w, h = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+    if hwnd:                            # the window's own content, covered or not (PrintWindow, PW_RENDERFULLCONTENT)
+        r = wt.RECT()
+        u32.GetClientRect(hwnd, ctypes.byref(r))
+        w, h = max(r.right, 1), max(r.bottom, 1)
+    screen = u32.GetDC(0)
+    dc = g32.CreateCompatibleDC(screen)
+    bmp = g32.CreateCompatibleBitmap(screen, w, h)
+    g32.SelectObject(dc, bmp)
+    if hwnd:
+        u32.PrintWindow(hwnd, dc, 0x1 | 0x2)                            # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+    else:
+        g32.BitBlt(dc, 0, 0, w, h, screen, 0, 0, 0x00CC0020 | 0x40000000)     # SRCCOPY | CAPTUREBLT
+    header = struct.pack('<IiiHHIIiiII', 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    buf = ctypes.create_string_buffer(w * h * 4)
+    g32.GetDIBits(dc, bmp, 0, h, buf, ctypes.c_char_p(header + bytes(1024)), 0)
+    g32.DeleteObject(bmp)
+    g32.DeleteDC(dc)
+    u32.ReleaseDC(0, screen)
+    raw, rows = buf.raw, []
+    for y in range(0, h, scale):
+        line = raw[y * w * 4:(y + 1) * w * 4]
+        px = bytearray()
+        for x in range(0, w, scale):
+            b, g, r = line[4 * x], line[4 * x + 1], line[4 * x + 2]
+            px += bytes((r, g, b))
+        rows.append(b'\0' + bytes(px))
+    ow, oh = (w + scale - 1) // scale, len(rows)
+
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
+    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', ow, oh, 8, 2, 0, 0, 0)) + \
+        chunk(b'IDAT', zlib.compress(b''.join(rows), 6)) + chunk(b'IEND', b'')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'wb') as f:
+        f.write(png)
+    return path
+
+
 def real_entry_copy(exe, img, entry):
     """<exe>_oep.exe: the image with AddressOfEntryPoint set to entry, written next to it (never in this repository)."""
     out = os.path.splitext(exe)[0] + '_oep.exe'
@@ -585,6 +649,11 @@ def main():
     ap.add_argument('--watch-arm', metavar='POINT,DUMP,OFF[,LEN[,HEX@AT]]',
                     help='arm the watchpoint inside the run: the first time trace point POINT records dump DUMP (both '
                          'given with --trace and --dump) whose bytes at AT are HEX, watch LEN bytes at its address + OFF')
+    ap.add_argument('--windowed', action='store_true',
+                    help="run the game in a window (bFull Screen=0 in FalloutPrefs.ini for this run only; your file "
+                         "is put back from the backup afterwards) and take --shot pictures of its window")
+    ap.add_argument('--shot', type=float, action='append', default=[], metavar='SECONDS',
+                    help='a picture of the screen this many seconds into the run (C:/fnv-toolchain/link/shots)')
     ap.add_argument('--entry', type=lambda s: int(s, 0), default=STEAM_REAL_ENTRY,
                     help='real entry point of an image whose header entry is outside .text (the Steam stub)')
     args = ap.parse_args()
@@ -637,6 +706,15 @@ def main():
         os.makedirs(backup, exist_ok=True)
         for name in before:
             shutil.copy2(os.path.join(prefs, name), backup)
+    windowed = None
+    if args.windowed and backup and 'FalloutPrefs.ini' in before:
+        windowed = os.path.join(prefs, 'FalloutPrefs.ini')
+        import atexit
+        atexit.register(shutil.copy2, os.path.join(backup, 'FalloutPrefs.ini'), windowed)   # also if the run fails
+        with open(windowed, 'rb') as f:
+            text = f.read()
+        with open(windowed, 'wb') as f:
+            f.write(re.sub(rb'(?im)^(bFull Screen\s*=\s*)1', rb'\g<1>0', text))
     game_exes = {n.lower() for n in os.listdir(args.game) if n.lower().endswith('.exe')}
     running_before = set(processes(game_exes))
     k32.SetErrorMode(0x0001 | 0x0002 | 0x8000)       # no critical-error, GP-fault or open-file dialogs (inherited)
@@ -695,8 +773,13 @@ def main():
             set_context(tid, ctx)
 
     ev = DEBUG_EVENT()
+    shots, shots_due = [], sorted(args.shot)
     try:
         while time.time() - t0 < args.seconds:
+            if shots_due and time.time() - t0 >= shots_due[0]:
+                when = shots_due.pop(0)
+                shots.append(screenshot(os.path.join('C:/fnv-toolchain/link/shots', '%s_%03ds.png' % (
+                    time.strftime('%Y%m%d-%H%M%S'), when)), hwnd=game_window(pi.dwProcessId) if windowed else None))
             if not k32.WaitForDebugEvent(ctypes.byref(ev), 500):
                 continue
             status = DBG_CONTINUE
@@ -844,12 +927,14 @@ def main():
         if h:
             k32.TerminateProcess(h, 1)
             k32.CloseHandle(h)
+    if windowed:                        # your settings as they were before the run
+        shutil.copy2(os.path.join(backup, 'FalloutPrefs.ini'), windowed)
     after = prefs_digest(prefs)
     changed = sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
     report = dict(note='tools/launch_probe.py: one run of the relinked executable under a minimal debugger. Addresses, '
                        'names and strings only; gitignored.', exe=exe, game=args.game, outcome=outcome,
                   prefs_backup=backup, prefs_changed=changed, started_and_closed=sorted(started.values()),
-                  points_armed=armed, points_not_placed=unresolved, records=records[:20000],
+                  points_armed=armed, points_not_placed=unresolved, records=records[:20000], screenshots=shots,
                   exceptions=events[:200],
                   dlls=dlls, debug_strings=strings[:200])
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
@@ -866,6 +951,8 @@ def main():
             print('  dump %s @%s: %s %s' % (k, v['address'], v['bytes'][:64], v['strings']))
         for c in ts.get('chain', [])[:12]:
             print('  %s %s' % (c['stack'], c['symbol']))
+    for sh in shots:
+        print('screenshot %s' % sh)
     print('%d exceptions, %d records, %d DLLs, %d debug strings; wrote %s' % (
         len(report['exceptions']), len(records), len(dlls), len(strings), args.out))
     print('settings changed: %s (backup in %s); game programs the run started, closed: %s' % (
