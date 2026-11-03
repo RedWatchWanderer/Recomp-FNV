@@ -50,6 +50,7 @@ usage: python tools/launch_probe.py [--exe C:/fnv-toolchain/link/FalloutNV_relin
 """
 import argparse
 import bisect
+import collections
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
@@ -311,6 +312,7 @@ class Symbols:
         self.relink = relink
         self.recipe = {}                                 # symbol -> {(original address, size)}
         self.recipe_rows = []                            # (original address, size, symbol, unit)
+        named = collections.defaultdict(set)             # every name a unit's map binds -> addresses
         if os.path.exists(UNITS):
             with open(UNITS, encoding='utf-8') as f:
                 for u in json.load(f)['units']:
@@ -318,6 +320,11 @@ class Symbols:
                         a = int(fn['address'], 16)
                         self.recipe.setdefault(fn['symbol'], set()).add((a, fn.get('size') or 1))
                         self.recipe_rows.append((a, fn.get('size') or 1, fn['symbol'], u['source']))
+                    for n, a in u.get('symbols', {}).items():
+                        named[n].add(int(a, 16))
+        # the names all units bind to one address (vftables, type descriptors, locators, variables): as
+        # out_of_scope.Recipe.names; without them an object's vftable or descriptor had no original address here
+        self.unit_names = {n: next(iter(at)) for n, at in named.items() if len(at) == 1}
         self.recipe_rows.sort()
         rows = []
         if relink:
@@ -366,6 +373,8 @@ class Symbols:
         g = self.globals.get(name)
         if g:
             return g
+        if name in self.unit_names:
+            return self.unit_names[name], 1
         m = self.OWN.match(name)
         if m:
             return int(m.group(1), 16), 1
