@@ -1,0 +1,2041 @@
+#!/usr/bin/env python3
+"""Plan A2.1, Track A milestone 1: link the decomp's objects into FalloutNV_relink.exe with nothing unresolved.
+
+The decomp is checked by address, the linker binds by name (findings section 12). Every unit's `symbols` map in
+fnv_decomp/build/units.json says which original address each name stands for in that unit, and units disagree: one
+name means two functions in two units, one function has twenty names, a unit's own compile of a helper shadows the
+matched copy another unit lists. This tool links by address instead, by rewriting copies of the objects before
+link.exe sees them (tools/coff_edit.py; the objects in C:/fnv-toolchain/obj are never touched):
+
+  owners       Every original address has one owner: the unit that lists the function there (the matcher proved
+               its bytes), the runtime library A1.3 placed there (also for the two listed functions that are byte
+               for byte libcmt's), an IAT slot or import thunk, the runtime's own variable, the data an object
+               defines there, generated storage (tools/gen_globals.py), or generated code (tools/gen_code.py). A
+               name two objects define (LNK2005) keeps the definition of the owner; the others are renamed out of the
+               way and their own references follow the owner. A name two units list at different addresses is two
+               functions: the second definition is renamed <name>$fnv<address>. Runtime names the recipe binds to
+               game code the original links instead of the library's (operator new/delete, basic_string members)
+               get the game's code: a second public name, or an "any" COMDAT thunk linked before the libraries.
+  binding      Every relocation of every object gets the original address it stands for: from where the image
+               itself has that relocation (a listed function, a vftable slot, an EH table or funclet, a throw info,
+               a TLS offset: the piece's place in the original is known and verified byte for byte, and the original's
+               pointer or rel32 is read back, up to the end of the original's item), else from the unit's own map,
+               else from the one address all units agree on. When link.exe would resolve the name elsewhere, the
+               relocation is pointed at the owner's name, plus an offset when the address lies inside a function or
+               variable (COFF expresses symbol + addend). One variable defined under two names is one variable again.
+               Names all units bind to one address get a COFF weak external (alias) to the owner instead.
+  original's   Where an object's compiler-made piece is not what the original has (an EH table or funclet, an
+  copies       atexit destructor, a throw info, a vftable every object emits shorter than the original's), the
+               original's is used (code.obj, globals.obj). Vftable slots and table entries past the end of the
+               original's item point at a trap (INT3): byte-identical code never reaches them.
+  code         Code nothing defines comes from the image (tools/gen_code.py): code.obj, outside the repository,
+               listed in tools/out/code_islands.json as debt. The original's C++ initialiser table is reproduced
+               there slot for slot; the objects' own initialiser registrations are dropped.
+  prune        link.exe reports unresolved names even from COMDATs /OPT:REF later discards (measured), so the tool
+               computes what is reachable itself (weak externals and every copy of a mergeable COMDAT included):
+               roots are every listed function, every non-COMDAT section, what the runtime libraries call, the
+               generated objects' references and WinMain. Pieces of always-linked sections nothing live reaches are
+               dead too. What is unreachable loses its relocations; afterwards every emptied section whose
+               references all resolve gets them back, so whatever link.exe keeps on its own is intact.
+
+After the link the executable is checked against the original (headers, imports per DLL, TLS, entry point) and the
+map against the prune; tools/check_inittab.py checks the initialiser tables, tools/launch_probe.py runs it once.
+
+Steps, each measured by its own run (`--step`), cumulative: baseline (tools/link_check.py's best configuration),
+duplicates, bindings, code, final (prune, `_WinMain@16`, the executable). The table goes to tools/out/link.json and
+docs/link.md.
+
+Inputs: the objects (tools/build_objs.py), tools/out/out_of_scope.json (tools/out_of_scope.py) and your plain image.
+Outputs, all outside the repository unless noted: C:/fnv-toolchain/link/FalloutNV_relink.exe (+ .map, .rsp, .log),
+edited objects in C:/fnv-toolchain/link/obj, globals.obj, code.obj, aliases.obj, original.res, import libraries;
+tools/out/link.json and tools/out/code_islands.json (addresses and names only, gitignored). The executable, the
+objects and everything generated from the image hold the game's bytes: never commit or share them.
+
+usage: python tools/link.py [--step baseline|duplicates|bindings|code|final] [--image <plain exe>]
+           [--objs C:/fnv-toolchain/obj] [--out-dir C:/fnv-toolchain/link] [--pdb] [--no-link]
+"""
+import argparse
+import bisect
+import collections
+import json
+import os
+import re
+import shutil
+import struct
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import coff_lib                                                                         # noqa: E402
+from coff_edit import CoffEdit                                                          # noqa: E402
+from gen_code import CodeIslands, code_name                                             # noqa: E402
+from gen_globals import Generator, CoffWriter, SYM_ABSOLUTE                             # noqa: E402
+from link_check import make_import_libs, parse, run_tool                                # noqa: E402
+from out_of_scope import hx                                                             # noqa: E402
+from undefined_symbols import (Survey, TOOLCHAIN, IMAGE, RUNTIME_LIBS, DATA_REGIONS, link_objects,   # noqa: E402
+                               section_kind)
+
+STEPS = ['baseline', 'duplicates', 'bindings', 'code', 'final']
+DIR32, REL32 = coff_lib.DIR32, coff_lib.REL32
+EXE = 'FalloutNV_relink.exe'
+LITERAL = re.compile(r'^(\$SG\d+$|\?\?_C@|__real@|__xmm@)')
+GENERATED = re.compile(r'^_fnv_(code|data)_([0-9a-f]{8})$')
+ORPHAN = '__fnv_unused'         # what an undefined external no relocation uses any more is renamed to
+WEAK_EXTERNAL, SEARCH_ALIAS = 105, 3
+SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
+WINMAIN = '_WinMain@16'
+LINK_OPTIONS = ['/NOLOGO', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS', '/BASE:0x400000', '/FIXED:NO', '/DYNAMICBASE:NO',
+                '/NXCOMPAT:NO', '/LARGEADDRESSAWARE:NO', '/ENTRY:WinMainCRTStartup', '/SAFESEH:NO', '/INCREMENTAL:NO',
+                '/OPT:REF', '/OPT:ICF', '/RELEASE', '/MANIFEST:NO']
+
+
+def kind_of_section(sec):
+    if sec.flags & coff_lib.IMAGE_SCN_CNT_CODE:
+        return 'code'
+    if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA:
+        return 'bss'
+    return 'data'
+
+
+class Obj:
+    """One object of the link and the edits planned for it (applied by write())."""
+
+    def __init__(self, oid, entry, objdir, unit):
+        self.oid, self.rel = oid, entry['object']
+        self.path = os.path.join(objdir, entry['object'])
+        self.unit_index, self.unit = entry['unit'], unit
+        with open(self.path, 'rb') as f:
+            data = f.read()
+        self.coff = coff_lib.CoffObject(data, self.rel)
+        self.nsyms, = struct.unpack_from('<I', data, 12)
+        self.listed = {fn['symbol']: (int(fn['address'], 16), fn['size']) for fn in unit['functions']}
+        self.umap = {k: int(v, 16) for k, v in unit['symbols'].items()}
+        self.rename, self.undefine, self.promote = {}, set(), set()
+        self.new_ext = {}               # name -> symbol index of an appended undefined external
+        self.redirect = {}              # (section, relocation number) -> (symbol index, field delta)
+        self.drop = set()               # sections whose relocations are all deleted
+        self.drop_rel = collections.defaultdict(set)   # section -> numbers of relocations deleted (dead pieces)
+        self.extra_defs = []            # (name, section, value, type): second public names of a definition
+        self.selection = {}             # section -> new COMDAT selection
+        self.added = collections.defaultdict(list)     # section -> [(offset, symbol index, type, field)] appended
+        self.constants = {}             # (section, offset) -> the original's dword, for a deleted relocation
+        self.comdat_sym, self.assoc = {}, {}
+        for s in self.coff.symbols.values():
+            if s.section <= 0 or s.section >= len(self.coff.sections):
+                continue
+            sec = self.coff.sections[s.section]
+            if s.storage == 3 and s.value == 0 and s.name == sec.name and s.aux:
+                if sec.is_comdat and sec.comdat_selection == 5:
+                    self.assoc[s.section], = struct.unpack_from('<H', s.aux, 12)
+            elif sec.is_comdat and s.section not in self.comdat_sym:
+                self.comdat_sym[s.section] = s.index
+        self.places = collections.defaultdict(list)    # section -> [(start, end, original address, verified)]
+
+    # -- the current state of a symbol (after planned edits) ---------------------------------------------------------
+    def sym(self, si):
+        return self.coff.symbols.get(si)
+
+    def name_of(self, si):
+        if si in self.rename:
+            return self.rename[si]
+        s = self.coff.symbols.get(si)
+        if s is not None:
+            return s.name
+        return self.ext_name[si]
+
+    def original_name(self, si):
+        s = self.coff.symbols.get(si)
+        return s.name if s is not None else self.ext_name[si]
+
+    def storage_of(self, si):
+        if si in self.promote:
+            return 2
+        s = self.coff.symbols.get(si)
+        return s.storage if s is not None else 2
+
+    def section_of(self, si):
+        if si in self.undefine:
+            return 0
+        s = self.coff.symbols.get(si)
+        return s.section if s is not None else 0
+
+    def ext(self, name):
+        if name not in self.new_ext:
+            index = self.nsyms + len(self.new_ext)
+            self.new_ext[name] = index
+            self.ext_name = getattr(self, 'ext_name', {})
+            self.ext_name[index] = name
+        return self.new_ext[name]
+
+    def target(self, sec, n):
+        if (sec, n) in self.redirect:
+            return self.redirect[(sec, n)]
+        return self.coff.sections[sec].relocs[n][1], 0
+
+    def site(self, sec, off):
+        """(original address of this section offset, verified) when the section's place in the original is known."""
+        for start, end, a, ok in self.places.get(sec, ()):
+            if start <= off < end:
+                return a + off - start, ok
+        return None, False
+
+    def names_reached(self, si):
+        """External names a relocation to symbol si makes link.exe resolve: an undefined external's name; a weak
+        external's name and its default's (MSVC references ??_E as a weak external defaulting to ??_G)."""
+        st = self.storage_of(si)
+        if st == 2:                     # defined here or not, link.exe resolves an external by name
+            return [self.name_of(si)]
+        if st == WEAK_EXTERNAL:
+            s = self.sym(si)
+            out = [s.name]
+            if len(s.aux) >= 4:
+                d = self.sym(struct.unpack_from('<I', s.aux)[0])
+                if d is not None:
+                    out.append(self.name_of(d.index))
+            return out
+        return []
+
+    def orphans(self):
+        """Undefined externals no remaining relocation uses. link.exe reports every undefined external in an
+        object's symbol table, used or not, so these are renamed to ORPHAN (an absolute symbol aliases.obj defines)."""
+        used = set()
+        for sec in self.coff.sections[1:]:
+            if sec.index in self.drop:
+                continue
+            for n in range(len(sec.relocs)):
+                if n not in self.drop_rel.get(sec.index, ()):
+                    used.add(self.target(sec.index, n)[0])
+        for s in self.coff.symbols.values():   # a weak external's default (??_E -> ??_G) is used through its aux
+            if s.storage == WEAK_EXTERNAL and len(s.aux) >= 4:
+                used.add(struct.unpack_from('<I', s.aux)[0])
+        return [s.index for s in self.coff.symbols.values()
+                if s.storage == 2 and self.section_of(s.index) == 0 and s.index not in used] + \
+            [i for i in self.new_ext.values() if i not in used]
+
+    def add_relocation(self, sec, off, name, field):
+        """A DIR32 relocation to name + field at off, which the compiler did not emit (the source holds an address
+        as a number). It joins the section's list, so every later pass sees it as one of the object's own."""
+        si = self.ext(name)
+        s = self.coff.sections[sec]
+        s.relocs.append((off, si, DIR32))
+        s.data = s.data[:off] + struct.pack('<I', field & 0xffffffff) + s.data[off + 4:]
+        self.added[sec].append((off, si, DIR32, field))
+
+    def edited(self):
+        return bool(self.rename or self.undefine or self.promote or self.new_ext or self.redirect or self.drop
+                    or self.extra_defs or self.selection or any(self.drop_rel.values()) or self.added
+                    or self.constants)
+
+    def write(self, path):
+        with open(self.path, 'rb') as f:
+            ed = CoffEdit(f.read(), self.rel)
+        for name, index in sorted(self.new_ext.items(), key=lambda kv: kv[1]):
+            if ed.add_external(name) != index:
+                raise SystemExit('%s: appended symbol %s got another index' % (self.rel, name))
+        for sec, entries in sorted(self.added.items()):     # first: they are numbered after the compiler's
+            ed.add_relocations(sec, [(off, si, typ) for off, si, typ, field in entries])
+            for off, si, typ, field in entries:
+                ed.patch(sec, off, struct.pack('<I', field & 0xffffffff))
+        for name, sec, value, typ in self.extra_defs:
+            ed.add_definition(name, sec, value, typ)
+        for sec, sel in self.selection.items():
+            ed.set_selection(sec, sel)
+        for si, name in self.rename.items():
+            ed.rename(si, name)
+        for si in self.undefine:
+            ed.undefine(si)
+        for si in self.orphans():
+            ed.rename(si, ORPHAN)
+        for si in self.promote:
+            ed.promote(si)
+        for (sec, n), (si, delta) in self.redirect.items():
+            if sec not in self.drop:
+                ed.redirect(sec, n, si, delta)
+        for sec in self.drop:
+            ed.drop_relocations(sec)
+        for sec, ns in self.drop_rel.items():
+            if ns and sec not in self.drop:
+                ed.drop_relocations(sec, set(range(len(self.coff.sections[sec].relocs))) - ns)
+        for (sec, off), value in sorted(self.constants.items()):    # last: deleting a relocation zeroes its field
+            ed.patch(sec, off, struct.pack('<I', value))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ed.write(path)
+
+
+class Globals(Generator):
+    """tools/gen_globals.py's generator, with storage names added on demand and code pointers bound by the link."""
+
+    def __init__(self, sv, rows, linker, log):
+        super().__init__(sv, rows, log)
+        self.linker = linker
+        self.extra = {}
+
+    def add_named(self, name, a):
+        """A name an object defined, provided here at its original address instead (Linker.plan_layout)."""
+        row = dict(name=name, kind='data', resolution='storage', address=hx(a), refs=0, moved=True)
+        self.storage.append(row)
+        self.rows.append(row)
+
+    def add_storage(self, a):
+        if a not in self.extra:
+            name = '_fnv_data_%08x' % a
+            row = dict(name=name, kind='data', resolution='storage', address=hx(a), refs=0, pointer_root=True)
+            self.extra[a] = name
+            self.storage.append(row)
+            self.rows.append(row)
+        return self.extra[a]
+
+    def build(self):
+        self._boundaries()
+        self._attribution()
+        if self.linker.level == 0:      # the baseline links tools/gen_globals.py's own globals.obj
+            return super().build()
+        # A vftable every object emits too short ends early in the placements, which would cut the original's copy;
+        # so does a literal a unit places where the original has other data (bind_literal), and any placement whose
+        # bytes are not the original's (placement_false_ends): those ends are no boundary, unless an item starts
+        # there.
+        short = self.linker.short_vft | self.linker.fake_literal_at
+        bogus = set(self.linker.false_ends) | self.linker.moved_ends
+        for a, size, name, external, where in self.placements:
+            if a in short and size:
+                bogus.add(a + size)
+        bogus -= self.linker.data_starts
+        self.bounds = [b for b in self.bounds if b not in bogus]
+        # A copy made for a pointer stops at the next address anything points at, code included: an EH table of
+        # generated code must not run on into the next function's tables (which code, not data, points at).
+        fine = set(self.fine_bounds) - bogus
+        for s in self.prog.sites:
+            v = self.prog.u32(s)
+            if v is not None and self.sv.region(v) in DATA_REGIONS:
+                fine.add(v)
+        self.fine_bounds = sorted(fine)
+        return super().build()
+
+    def data_target(self, v):
+        """As the generator's, except where an object's data is not the original's: a vftable every object emits
+        too short, a literal standing in for other data, and any address inside a run of vftables. A pointer there
+        gets the original's bytes."""
+        L = self.linker
+        if L.level >= 1 and (v in L.short_vft or v in L.fake_literal_at or L.inside_vft_run(v)):
+            return None
+        return super().data_target(v)
+
+    def code_target(self, v):
+        if self.linker.level == 0:      # the baseline links tools/gen_globals.py's own globals.obj
+            return super().code_target(v)
+        c = self.linker.canon(v, code_only=True)
+        if c is None:
+            name = self.linker.islands.need(v, 'pointer in generated data') if self.linker.islands else None
+            c = (name or code_name(v), 0)
+            self.code_targets[c[0]] = v
+        return c
+
+
+class Linker:
+    def __init__(self, args, log=print):
+        self.args, self.log = args, log
+        self.level = STEPS.index(args.step)
+        self.t0 = time.time()
+        self.sv = sv = Survey(args.objs, args.image, args.msvc_root, log=log)
+        self.prog, self.units = sv.prog, sv.units
+        self.rows = sv.classify()
+        self.stats = collections.OrderedDict()
+        objs = [Obj(oid, e, args.objs, self.units[e['unit']]) for oid, e in enumerate(sv.manifest)]
+        if self.level == 0:     # tools/link_check.py's configuration: one object per source
+            keep = {e['object'] for e in link_objects(sv.manifest, self.units)}
+            objs = [o for o in objs if o.rel in keep]
+        self.objs = objs
+        self.generator = Globals(sv, self.rows, self, log)
+        self.islands = None
+        self.missing = collections.defaultdict(set)        # original address -> objects that need it and found no owner
+        self.piece_owner = collections.defaultdict(list)
+        self.lib_twin, self.vft_cut, self.lib_data_at, self.short_vft = {}, {}, {}, set()
+        self.data_cut, self.item_starts = collections.defaultdict(list), []
+        self.vft_runs, self.vft_run_starts = [], []
+        self.vft_run_refs = set()        # addresses bound inside an original vftable (measured)
+        self.fake_literal_at = set()     # original addresses a literal stood in for (bind_literal)
+        self.fake_vftables = set()       # ... of them, vftables (their complete-object locator pointer comes too)
+        self.log('%d objects loaded [%.0fs]' % (len(objs), time.time() - self.t0))
+
+    # -- owners ------------------------------------------------------------------------------------------------------
+    def definitions(self):
+        """name -> [(obj, symbol index)] of every external definition, after the planned edits."""
+        out = collections.defaultdict(list)
+        for obj in self.objs:
+            for s in obj.coff.symbols.values():
+                if s.section > 0 and (s.storage == 2 or s.index in obj.promote) and s.index not in obj.undefine:
+                    out[obj.name_of(s.index)].append((obj, s.index))
+            for name, sec, value, typ in obj.extra_defs:
+                owner = next(x for x in obj.coff.symbols.values() if x.section == sec and x.value == value
+                             and x.storage in (2, 3) and x.name != obj.coff.sections[sec].name)
+                out[name].append((obj, owner.index))
+        return out
+
+    def def_address(self, obj, si):
+        """Where a definition of this object is in the original, when it is known: the unit lists the function, or
+        the data is placed (the unit's own map, a binding all units share, the RTTI walk of A1.4)."""
+        name = obj.original_name(si)
+        if name in obj.listed:
+            return obj.listed[name][0]
+        s = obj.sym(si)
+        if s is None or s.section <= 0:
+            return None
+        if kind_of_section(obj.coff.sections[s.section]) == 'code':
+            return None
+        if name in obj.umap:
+            return obj.umap[name]
+        at = self.sv.raddr.get(name)
+        if at and len(at) == 1:
+            return next(iter(at))
+        return self.sv.rtti_placed.get(name)
+
+    def plan_duplicates(self):
+        """Step 1: one definition per name. Returns counts."""
+        sv = self.sv
+        strong = collections.defaultdict(list)
+        mergeable = collections.defaultdict(list)       # COMDATs the linker may merge (inline functions, ...)
+        for obj in self.objs:
+            for s in obj.coff.symbols.values():
+                if s.storage == 2 and s.section > 0:
+                    sec = obj.coff.sections[s.section]
+                    if not sec.is_comdat or sec.comdat_selection == 1:
+                        strong[s.name].append((obj, s))
+                    elif sec.comdat_selection != 5:
+                        mergeable[s.name].append((obj, s))
+        listed_refs = {}
+        stats = collections.Counter()
+        self.duplicate_report = []
+        runtime = {n for n, lib in sv.libdefs.items() if lib in ('libcmt.lib', 'libcpmt.lib')}
+        groups = {}
+        for name, ds in strong.items():     # a strict definition conflicts with every other one, mergeable or not
+            if len(ds) + len(mergeable.get(name, ())) > 1:
+                groups[name] = ds + mergeable.get(name, [])
+        for name in runtime:                # and with the runtime library's own
+            if name in strong or name in mergeable:
+                groups[name] = strong.get(name, []) + mergeable.get(name, [])
+        # Runtime names the recipe binds to game code, where the original holds no copy of the library's: the
+        # original's linker took the game's definition (objects come before libraries), for the runtime's own calls
+        # too (operator new and delete are the game's allocator, findings section 11). Two ways that happened:
+        #   any     the library defines the name as an "any" COMDAT (inline template code): the first copy linked
+        #           wins, so a game copy placed before the libraries stands for every caller;
+        #   strict  the library's member was never linked (none of its names is in the original): the game's
+        #           definition was the only one.
+        # Otherwise (the member is in the original, e.g. sprintf.obj) the game function had another name.
+        in_image = set(sv.lib_code_at.values())
+        lib_defs, member_names = runtime_definitions(self.args.msvc_root)
+        self.game_named = {}
+        for name in runtime:
+            at = sv.raddr.get(name)
+            if not at or len(at) != 1 or name in in_image:
+                continue
+            a = next(iter(at))
+            if sv.region(a) != 'text' or a in sv.lib_code_at:
+                continue
+            sels = {sel for member, sel in lib_defs.get(name, [])}
+            if sels and sels <= {2}:
+                self.game_named[name] = (a, 'any')
+            elif not any(member_names[m] & in_image for m, sel in lib_defs.get(name, [])):
+                self.game_named[name] = (a, 'strict')
+        stats['runtime names the game defines'] = len(self.game_named)
+        for name, ds in sorted(groups.items()):
+            # the runtime owns its names unless a unit lists the function at a game address
+            lib_code = name in runtime and not any(
+                name in o.listed and o.listed[name][0] not in sv.lib_code_at for o, s in ds)
+            if name in self.game_named and lib_code:      # the game owns it: unlisted copies give way
+                for obj, s in ds:
+                    self.kill(obj, s, name)
+                stats['game owns a runtime name'] += 1
+                self.duplicate_report.append(dict(name=name, owner='game %s %s' % (hx(self.game_named[name][0]),
+                                                                                   self.game_named[name][1]),
+                                                  killed=[o.rel for o, _ in ds]))
+                continue
+            if len(ds) < 2 and not lib_code:
+                continue
+            if lib_code:        # the library provides it (the recipe may list library code under its name)
+                for obj, s in ds:
+                    self.kill(obj, s, name)
+                stats['library owns'] += 1
+                self.duplicate_report.append(dict(name=name, owner='library', killed=[o.rel for o, _ in ds]))
+                continue
+            placed = [(obj, s, self.def_address(obj, s.index)) for obj, s in ds]
+            listed = [(obj, s, a) for obj, s, a in placed if name in obj.listed]
+            if len({a for _, _, a in listed}) > 1:
+                # two units list two functions under one name: the address most units bind it to keeps the name
+                votes = sv.raddr.get(name, {})
+                primary = max(listed, key=lambda x: (votes.get(x[2], 0), -x[0].oid))
+                for obj, s, a in listed:
+                    if (obj, s) != (primary[0], primary[1]):
+                        obj.rename[s.index] = '%s$fnv%08x' % (name, a)
+                        stats['renamed (another address)'] += 1
+                owner = primary
+                others = [x for x in placed if x not in listed]
+            elif listed:
+                owner = listed[0]
+                others = [x for x in placed if x[:2] != owner[:2]]
+            else:
+                owner = max(placed, key=lambda x: self.owner_score(x, listed_refs))
+                others = [x for x in placed if x[:2] != owner[:2]]
+            for obj, s, a in others:
+                if a is not None and owner[2] is not None and a != owner[2] and name not in obj.listed:
+                    obj.rename[s.index] = '%s$fnv%08x' % (name, a)     # another variable at another address
+                    stats['renamed (another address)'] += 1
+                    continue
+                self.kill(obj, s, name)
+                stats['killed'] += 1
+            stats['names'] += 1
+            self.duplicate_report.append(dict(name=name, owner=owner[0].rel, address=hx(owner[2]) if owner[2] else None,
+                                              killed=[o.rel for o, s, a in others]))
+        return stats
+
+    def owner_score(self, cand, cache):
+        """Among definitions no unit lists: the one whose bytes equal the image at its address, then the one the
+        unit's listed functions use (a global object's initialiser), then the first."""
+        obj, s, a = cand
+        score = 0
+        if a is not None:
+            sec = obj.coff.sections[s.section]
+            if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA:
+                score += 1
+            else:
+                syms = sorted(x.value for x in sec.symbols if x.value > s.value)
+                end = syms[0] if syms else len(sec.data)
+                mask = sec.mask()
+                orig = self.prog.read(a, end - s.value)
+                if orig is not None and all(mask[i] or sec.data[i] == orig[i - s.value] for i in range(s.value, end)):
+                    score += 2
+        if obj.oid not in cache:
+            used = set()
+            for name in obj.listed:
+                for d in obj.coff.by_name.get(name, []):
+                    if d.section > 0:
+                        used.update(si for off, si, typ in obj.coff.sections[d.section].relocs)
+            cache[obj.oid] = used
+        if s.index in cache[obj.oid]:
+            score += 4
+        return (score, -obj.oid)
+
+    def kill(self, obj, s, name):
+        """This object's definition of name gives way: data becomes a reference to the owner; a COMDAT keeps its
+        bytes under a dead name and the object's own references follow the owner."""
+        sec = obj.coff.sections[s.section]
+        if not sec.is_comdat and not s.aux:
+            obj.undefine.add(s.index)
+            return
+        obj.rename[s.index] = '%s$fnvdup%d' % (name, obj.oid)
+        new = obj.ext(name)
+        for sn, sec2 in enumerate(obj.coff.sections):
+            if sn == 0:
+                continue
+            for n, (off, si, typ) in enumerate(sec2.relocs):
+                if si == s.index and (sn, n) not in obj.redirect:
+                    obj.redirect[(sn, n)] = (new, 0)
+
+    # -- canonical names -------------------------------------------------------------------------------------------
+    def index_owners(self):
+        """Owners of addresses and what each name resolves to by name, after step 1."""
+        sv = self.sv
+        self.code_owner = {}            # listed function address -> (obj, symbol index)
+        for obj in self.objs:
+            for name, (a, size) in obj.listed.items():
+                for d in obj.coff.by_name.get(name, []):
+                    if d.section > 0 and d.index not in obj.undefine and not obj.name_of(d.index).endswith(
+                            '$fnvdup%d' % obj.oid) and a not in sv.lib_code_at:
+                        self.code_owner.setdefault(a, (obj, d.index, size))
+        self.lib_twin = self.library_twins()
+        for a in self.lib_twin:
+            self.code_owner.pop(a, None)
+        self.code_starts = sorted(self.code_owner)
+        # runtime names the game defines (plan_duplicates): a second public name on the listed function (strict),
+        # an "any" COMDAT thunk to it in code.obj, or the listed function's own section made "any" when the unit
+        # lists it under that very name
+        self.defs = self.definitions()
+        self.thunks = []
+        for name, (a, mode) in sorted(getattr(self, 'game_named', {}).items()):
+            if a not in self.code_owner:
+                continue
+            obj, si, size = self.code_owner[a]
+            s = obj.sym(si)
+            if mode == 'strict' and name not in self.defs:
+                obj.extra_defs.append((name, s.section, s.value, s.type))
+            elif mode == 'any' and obj.name_of(si) == name:
+                obj.selection[s.section] = 2
+            elif mode == 'any' and name not in self.defs:
+                self.thunks.append((name, (obj.name_of(si), 0)))
+        self.defs = self.definitions()
+        self.storage_at = {}
+        for r in self.rows:
+            if r['kind'] == 'data' and r['resolution'] == 'storage':
+                self.storage_at.setdefault(int(r['address'], 16), r['name'])
+        self.addr_of_name = {}
+        for a, name in sv.lib_code_at.items():
+            self.addr_of_name.setdefault(name, a)
+        self.lib_data_at = {}           # runtime data A1.4 placed through the runtime's code, by public name
+        for a, size, name, member in sv.lib_data:
+            if name and name in sv.libdefs:
+                self.lib_data_at.setdefault(a, name)
+                self.addr_of_name.setdefault(name, a)
+        for slot, name in sv.import_symbols().items():
+            self.addr_of_name[name] = slot
+        for a, (dll, imp) in sv.thunk_at.items():
+            rec = sv.imp_by_slot_name.get((dll.lower(), imp))
+            if rec:
+                self.addr_of_name[rec.symbol] = a
+        for r in self.rows:
+            if r['kind'] == 'data' and 'address' in r and r['resolution'] in ('storage', 'alias', 'import-slot',
+                                                                               'library-data'):
+                self.addr_of_name[r['name']] = int(r['address'], 16)
+        for name, ds in self.defs.items():
+            addrs = {self.def_address(obj, si) for obj, si in ds}
+            if len(addrs) == 1 and None not in addrs:
+                self.addr_of_name[name] = addrs.pop()
+            else:
+                self.addr_of_name.pop(name, None)
+        self.global_addr = {}           # name -> the one address all units (or the name itself) agree on
+        for r in self.rows:
+            if 'address' in r and r.get('resolution') != 'conflict':
+                self.global_addr[r['name']] = int(r['address'], 16)
+        for name, at in sv.raddr.items():
+            if len(at) == 1:
+                self.global_addr.setdefault(name, next(iter(at)))
+        for name, (a, mode) in getattr(self, 'game_named', {}).items():
+            if a in self.code_owner:
+                self.addr_of_name[name] = a
+        self.absolutes = {r['name'] for r in self.rows if r['resolution'] == 'absolute'}
+        # Vftables every object emits shorter than the original's: the decomp declares fewer virtual functions than
+        # the class has (PlayerCharacter's constructor stores a vftable of 1 slot; the original's has 315). A
+        # matched constructor stores the right address, so the matcher cannot see it. The original's is used.
+        self.data_starts = {p[0] for p in sv.data_placements()}
+        longest = collections.defaultdict(int)
+        for a, size, name, external, where in sv.data_placements():
+            if name and name.startswith('??_7'):
+                longest[a] = max(longest[a], size)
+        extent = {a: self.vftable_extent(a, 1 << 16) for a in longest}
+        self.short_vft = {a for a, size in longest.items() if size < extent[a]}
+        # The original's vftable runs: classes compiled without RTTI have no locator between their vftables, so one
+        # run can hold several classes' vftables. An address inside a run is the original's bytes there, never
+        # "a compiled vftable + offset" (whose slots past its own length are something else).
+        self.vft_runs = sorted((a, a + n) for a, n in extent.items() if n > 4)
+        self.vft_run_starts = [r[0] for r in self.vft_runs]
+        # A1.4 aliases a name to the object's definition at its address (?DAT_010c1604 -> ??_7FUN_00c3db60, a vftable
+        # of 1 slot where the original's has 23: the constructor that stores it by that name made the game call a
+        # string). There, as canon() does, the name is the original's bytes instead.
+        g = self.generator
+        self.realiased = 0
+        for r in self.rows:
+            if r['kind'] != 'data' or r['resolution'] != 'alias' or r['name'] not in g.aliases or not r.get('address'):
+                continue
+            a = int(r['address'], 16)
+            if a in self.short_vft or self.inside_vft_run(a):
+                del g.aliases[r['name']]
+                g.add_named(r['name'], a)
+                if a in self.short_vft:
+                    g.add_storage(a - 4)        # its complete-object locator pointer: RTTI reads vftable[-1]
+                self.realiased += 1
+        self.false_ends = self.placement_false_ends()
+        self.moved_ends = set()          # declared ends of variables plan_layout gives the original's layout
+        self.provided_by_globals = {r['name'] for r in self.rows if r['kind'] == 'data' and r['resolution'] in (
+            'storage', 'absolute', 'placeholder')} | set(self.generator.aliases)
+        self.promoted = {}              # (oid, symbol index) -> external name
+        self.taken = set(self.defs) | {n for o in self.objs for n in o.new_ext} | set(sv.refs)
+
+    def library_twins(self):
+        """Listed functions inside the runtime's span of the original that are, byte for byte, a function of the
+        runtime libraries (A1.3 found two: __c_exit's copy calls libcmt's static doexit, which no name reaches).
+        The library owns their address: {address: library name}."""
+        sv = self.sv
+        runtime = sorted((s, e, it['provider']) for s, e, it in sv.scope_items if it['cls'] == 'library'
+                         and it['provider'].startswith(('libcmt.lib', 'libcpmt.lib')))
+        if not runtime:
+            return {}
+        clusters = []                   # the runtime's own span: library items with gaps under 1 KB between them
+        for s, e, p in runtime:
+            if clusters and s - clusters[-1][1] < 0x400:
+                clusters[-1][1] = max(clusters[-1][1], e)
+                clusters[-1][2] += e - s
+            else:
+                clusters.append([s, e, e - s])
+        lo, hi, _ = max(clusters, key=lambda c: c[2])
+        cands = [(a, size) for a, (obj, si, size) in self.code_owner.items() if lo <= a < hi]
+        if not cands:
+            return {}
+        from out_of_scope import Libraries
+        libs = Libraries(self.args.msvc_root, ['VC/lib/libcmt.lib', 'VC/lib/libcpmt.lib'])
+        out = {}
+        for a, size in cands:
+            orig = self.prog.read(a, size)
+            for ls in libs.sections:
+                if len(ls.data) != size or not all(ls.data[s:e] == orig[s:e] for s, e in ls.runs):
+                    continue
+                # every relocated field must reach code or data the same library member provides in the original
+                member = libs.label(ls)
+                ok = True
+                for off, typ, key, val, addend in ls.relocs:
+                    v = (a + off + 4 + self.prog.s32(a + off)) if typ == REL32 else self.prog.u32(a + off)
+                    v &= 0xffffffff
+                    if typ != REL32 and sv.region(v) in DATA_REGIONS:
+                        continue
+                    item = sv.scope_item(v)
+                    if not item or item[2].get('provider') != member:
+                        ok = False
+                        break
+                names = [n for n, v in ls.defs if v == 0]
+                if ok and names:
+                    out[a] = names[0]
+                    break
+        return out
+
+    def owner_name(self, obj, si, a):
+        """The external name of an owner's definition; a static one is promoted (renamed if its name is taken)."""
+        if obj.storage_of(si) == 2:
+            return obj.name_of(si)
+        key = (obj.oid, si)
+        if key not in self.promoted:
+            name = obj.name_of(si)
+            if name in self.taken:
+                name = '%s$fnv%08x' % (name, a)
+                obj.rename[si] = name
+            obj.promote.add(si)
+            self.taken.add(name)
+            self.promoted[key] = name
+        return self.promoted[key]
+
+    def canon(self, a, code_only=False, dry=False):
+        """(name, addend) the link resolves to original address a, or None. dry: name generated code or storage
+        without creating it yet (realize() does that for the names a kept section still references)."""
+        sv = self.sv
+        if a in sv.thunk_at:
+            dll, imp = sv.thunk_at[a]
+            rec = sv.imp_by_slot_name.get((dll.lower(), imp))
+            if rec:
+                return rec.symbol, 0
+        if not code_only and a in sv.iat:
+            return sv.import_symbols()[a], 0
+        if a in sv.lib_code_at:
+            return sv.lib_code_at[a], 0
+        if a in self.lib_twin:
+            return self.lib_twin[a], 0
+        own = self.code_owner.get(a)
+        if own:
+            return self.owner_name(own[0], own[1], a), 0
+        for obj, secn, si in self.piece_owner.get(a, ()):    # a verified piece of a live listed function
+            parent = obj.assoc.get(secn, secn)
+            cs = obj.comdat_sym.get(parent)
+            if cs is not None and not obj.name_of(cs).endswith('$fnvdup%d' % obj.oid) and \
+                    self.code_owner.get(self.def_address(obj, cs) or -1, (None,))[0] is obj:
+                return self.owner_name(obj, si, a), 0
+        region = sv.region(a)
+        if region == 'text':
+            item = sv.scope_item(a)
+            if item and item[2]['cls'] == 'library':     # inside a runtime section: a public symbol of it + offset
+                s, e, it = item
+                pub = [(x, n) for x, n in sv.lib_code_at.items() if s <= x < e]
+                if pub:
+                    x, n = min(pub)
+                    return n, a - x
+                return None
+            i = bisect.bisect_right(self.code_starts, a) - 1
+            if i >= 0:
+                start = self.code_starts[i]
+                obj, si, size = self.code_owner[start]
+                if start < a < start + size:
+                    return self.owner_name(obj, si, start), a - start
+            if self.islands is not None:
+                if dry:
+                    return (code_name(a), 0) if self.islands.item_at(a) else None
+                name = self.islands.need(a, 'bound by an object')
+                if name:
+                    return name, 0
+            return None
+        if code_only or region not in DATA_REGIONS:
+            return None
+        if a in self.lib_data_at:       # the runtime's own variable (the loader writes __tls_index, say)
+            return self.lib_data_at[a], 0
+        g = self.generator
+        if a in self.short_vft:         # every object's copy of this vftable is shorter than the original's
+            if dry:
+                return '_fnv_data_%08x' % a, 0
+            g.add_storage(a - 4)        # its complete-object locator pointer: RTTI reads vftable[-1]
+            return g.add_storage(a), 0
+        if self.inside_vft_run(a):      # a vftable inside a run (no RTTI): the original's bytes from there on
+            self.vft_run_refs.add(a)
+            return ('_fnv_data_%08x' % a, 0) if dry else (g.add_storage(a), 0)
+        t = g.data_target(a)
+        if t is not None:
+            return t
+        if a in self.storage_at:
+            return self.storage_at[a], 0
+        if dry:
+            return '_fnv_data_%08x' % a, 0
+        return g.add_storage(a), 0
+
+    def plan_layout(self):
+        """Writable variables (.data, .bss) an object defines at a known original address get the original's layout:
+        the definition becomes a reference, and globals.obj provides the name at that address among its neighbours
+        as the original has them. The decomp declares most global objects as stubs (GlobalObject_0040c150: 4 bytes
+        where the original's object takes 12 to 28) and the matched constructors write the whole object, so laid out
+        by the declarations each one overwrote its neighbours (a FloatSetting's name pointer: AddSettingKey then
+        called _stricmp(NULL)). The same goes for a variable the decomp declares const where the original's is
+        writable (BSAnimGroupSequence::ms_kRTTI: its initialiser constructs it). A variable stays in its object when
+        it is a COMDAT or thread-local, or the original address is not writable data."""
+        stats = collections.Counter()
+        g = self.generator
+        for name, ds in sorted(self.definitions().items()):
+            if len(ds) != 1 or name in self.sv.libdefs:
+                continue
+            obj, si = ds[0]
+            s = obj.sym(si)
+            if obj.name_of(si) != name:     # a second public name of another definition
+                continue
+            sec = obj.coff.sections[s.section]
+            kind = section_kind(sec)
+            if kind not in ('data', 'bss', 'rdata') or sec.is_comdat or s.aux:
+                continue
+            a = self.def_address(obj, si)
+            if a is None or self.sv.region(a) not in ('data', 'bss') or a in self.lib_data_at:
+                continue
+            if kind == 'rdata':     # const in the decomp, written in the original (an NiRTTI its initialiser builds)
+                kind = 'read-only'
+            nxt = min([t.value for t in sec.symbols if t.value > s.value] or [len(sec.data)])
+            obj.undefine.add(si)
+            g.add_named(name, a)
+            self.moved_ends.add(a + nxt - s.value)
+            stats['%s variables given the original layout' % kind] += 1
+        return stats
+
+    def placement_false_ends(self):
+        """Ends of object placements that are not ends of the original's item, because the object's bytes there are
+        not the original's: a char array the decomp declares longer than the original's string (kBGSTerrainNodeFile-
+        Label: 96 bytes for a 92-byte string the original follows with the next one), a vftable longer than the
+        class's (7 slots where the original has 3 and then strings), a type descriptor of another class name. The
+        generator ends no copy of the original there (it truncated setting names: AddSettingKey got no section)."""
+        by_rel = {o.rel: o for o in self.objs}
+        out = set()
+        for a, size, name, external, where in self.sv.data_placements():
+            obj = by_rel.get(where)
+            if obj is None or not size or not name:
+                continue
+            s = next((s for s in obj.coff.by_name.get(name, ()) if s.section > 0), None)
+            if s is None:
+                continue
+            sec = obj.coff.sections[s.section]
+            if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA or not self.same_structure(sec, s.value, a, size):
+                out.add(a + size)
+        return out
+
+    def same_structure(self, sec, off, a, size):
+        """The section's bytes [off, off+size) are the original's at a: a relocated field where the original has a
+        pointer, the same bytes everywhere else."""
+        orig = self.prog.read(a, size)
+        if orig is None or off + size > len(sec.data):
+            return False
+        relocated = {o - off: typ for o, si, typ in sec.relocs if off <= o < off + size}
+        sites = self.prog.site_set
+        i = 0
+        while i < size:
+            if i in relocated:
+                if relocated[i] != DIR32 or (a + i) not in sites:
+                    return False
+                i += 4
+                continue
+            if (a + i) in sites or sec.data[off + i] != orig[i]:
+                return False
+            i += 1
+        return True
+
+    def inside_vft_run(self, a):
+        i = bisect.bisect_right(self.vft_run_starts, a) - 1
+        return i >= 0 and self.vft_runs[i][0] < a < self.vft_runs[i][1]
+
+    def realize(self, names):
+        """Create the generated code and storage behind planned names that are still referenced."""
+        made = 0
+        for name in names:
+            m = GENERATED.match(name)
+            if not m:
+                continue
+            a = int(m.group(2), 16)
+            if m.group(1) == 'code':
+                if self.islands is not None and self.islands.need(a, 'bound by an object'):
+                    made += 1
+            else:
+                if a in self.short_vft or a in self.fake_vftables:
+                    self.generator.add_storage(a - 4)
+                self.generator.add_storage(a)
+                made += 1
+        return made
+
+    # -- where sections are in the original ---------------------------------------------------------------------------
+    def place_sections(self):
+        """Each section piece whose original address is known: listed functions, placed data, and what their
+        relocations reach in the same object (EH tables, funclets, throw infos), checked byte for byte."""
+        prog, sv = self.prog, self.sv
+        stats = collections.Counter()
+        self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
+        self.data_starts = {p[0] for p in sv.data_placements()}
+        self.data_cut = collections.defaultdict(list)     # (oid, section) -> [(from, to)] past the original item
+        # Where items of the original's data start: placed variables and records, the complete-object locator
+        # pointer before each vftable, and every address a relocated pointer of the image holds.
+        starts = set(self.data_starts)
+        starts |= {a - 4 for a, size, name, external, where in sv.data_placements() if name and name.startswith('??_7')}
+        starts |= {v for v in prog.refs if sv.region(v) in DATA_REGIONS}
+        self.item_starts = sorted(starts)
+        self.vft_cut = {}               # (oid, section) -> offset where the original's vftable ends
+        for obj in self.objs:
+            coff = obj.coff
+            work = []
+            for name, (a, size) in obj.listed.items():
+                for d in coff.by_name.get(name, []):
+                    if d.section > 0:
+                        work.append((d.section, d.value, d.value + size, a, True))
+            for s in coff.symbols.values():
+                if s.section <= 0 or s.storage not in (2, 3) or s.name == coff.sections[s.section].name:
+                    continue
+                sec = coff.sections[s.section]
+                if kind_of_section(sec) == 'code' or s.name in obj.listed or LITERAL.match(s.name):
+                    continue
+                a = self.def_address(obj, s.index) if s.storage == 2 else obj.umap.get(s.name)
+                if a is not None:
+                    end = None
+                    if s.name.startswith('??_7'):       # a vftable reaches only as far as the original's
+                        later = [x.value for x in sec.symbols if x.value > s.value]
+                        size = (min(later) if later else len(sec.data)) - s.value
+                        n = self.vftable_extent(a, size)
+                        end = s.value + n
+                        if n < size:
+                            self.vft_cut[(obj.oid, s.section)] = end
+                    work.append((s.section, s.value, end, a, False))
+            seen = set()
+            while work:
+                secn, start, end, a, verified = work.pop()
+                if (secn, start) in seen:
+                    continue
+                sec = coff.sections[secn]
+                if end is None:
+                    later = [x.value for x in sec.symbols if x.value > start]
+                    end = min(later) if later else len(sec.data)
+                    if not sec.is_code:     # the image holds this data only up to the next item the original has:
+                        i = bisect.bisect_right(self.item_starts, a)   # a longer decomp table must not take the
+                        if i < len(self.item_starts) and start + self.item_starts[i] - a < end:   # next item's
+                            self.data_cut[(obj.oid, secn)].append((start + self.item_starts[i] - a, end))   # pointers
+                            end = start + self.item_starts[i] - a
+                if not verified:
+                    verified = self.piece_matches(sec, start, end, a)
+                    if not verified:
+                        stats['pieces that differ'] += 1
+                        continue
+                seen.add((secn, start))
+                obj.places[secn].append((start, end, a, True))
+                stats['pieces placed'] += 1
+                if sec.is_code:     # an EH funclet or handler stub, say: it can own a code address
+                    at_start = [x for x in sec.symbols if x.value == start and x.storage in (2, 3)]
+                    if at_start:
+                        self.piece_owner[a].append((obj, secn, max(at_start, key=lambda x: x.storage).index))
+                # follow absolute pointers from this piece to other pieces of the object
+                for off, si, typ in sec.relocs:
+                    if typ != DIR32 or not start <= off < end:
+                        continue
+                    t = coff.symbols.get(si)
+                    if t is None or t.section <= 0 or LITERAL.match(t.name):
+                        continue
+                    p = a + off - start
+                    if p not in prog.site_set:
+                        continue
+                    addend, = struct.unpack_from('<I', sec.data, off)
+                    at = (prog.u32(p) - addend) & 0xffffffff          # where the target symbol is
+                    tsec = coff.sections[t.section]
+                    region = sv.region(at)
+                    want = 'text' if kind_of_section(tsec) == 'code' else None
+                    if (want and region != want) or (not want and region not in DATA_REGIONS):
+                        continue
+                    if t.name == tsec.name:     # a section symbol: at is the section's start; place the piece
+                        cuts = sorted({0, len(tsec.data)} | {x.value for x in tsec.symbols})   # holding the addend
+                        i = bisect.bisect_right(cuts, addend) - 1
+                        if 0 <= i < len(cuts) - 1:
+                            work.append((t.section, cuts[i], cuts[i + 1], at + cuts[i], False))
+                    else:
+                        work.append((t.section, t.value, None, at, False))
+            for secn in obj.places:
+                obj.places[secn].sort()
+        return stats
+
+    def vftable_extent(self, a, size):
+        """Bytes of the original's vftable at a, at most size: slots run while they hold relocated pointers into
+        code and no other known item starts (a decomp vftable can be longer than the original's)."""
+        n = 0
+        while n < size:
+            p = a + n
+            if (n and p in self.data_starts) or p not in self.prog.site_set:
+                break
+            if self.sv.region(self.prog.u32(p)) != 'text':
+                break
+            n += 4
+        return n
+
+    def piece_matches(self, sec, start, end, a):
+        if end <= start or end - start > 1 << 20:
+            return False
+        if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA:
+            return self.sv.region(a) in ('bss', 'data')
+        orig = self.prog.read(a, end - start)
+        if orig is None:
+            return False
+        mask = sec.mask()
+        data = sec.data
+        return all(mask[i] or data[i] == orig[i - start] for i in range(start, end))
+
+    # -- step 2: bind every relocation by address ----------------------------------------------------------------------
+    def intended(self, obj, sec, off, typ, si):
+        """The original address a relocation stands for, and how that is known."""
+        p, ok = obj.site(sec.index, off)
+        prog = self.prog
+        if p is not None and ok:
+            if typ == DIR32 and p in prog.site_set:
+                addend, = struct.unpack_from('<I', sec.data, off)
+                return (prog.u32(p) - addend) & 0xffffffff, 'image'
+            if typ == REL32 and sec.is_code and self.sv.region(p) == 'text':
+                addend, = struct.unpack_from('<i', sec.data, off)
+                return (p + 4 + prog.s32(p) - addend) & 0xffffffff, 'image'
+        name = obj.original_name(si)
+        if name in obj.listed:
+            return obj.listed[name][0], 'unit'
+        if name in obj.umap:
+            return obj.umap[name], 'unit'
+        if name in self.global_addr:
+            return self.global_addr[name], 'global'
+        return None, None
+
+    def plan_fields(self):
+        """Fields of verified pieces (code and data) whose relocation differs from the original's. The matcher
+        compares with relocated fields masked, so a unit can hold an address as a number (the original relocates the
+        field, the object does not: BSFile::SetEndianSwap stores function pointers as integers) or relocate a number
+        (the constant 0x00ffffff written as the address of a variable DAT_00ffffff: the original does not relocate
+        it). Byte-identical either way; linked, the first keeps an address of the original and the second becomes
+        an address of the relink. The first gets a relocation to what the original points at, the second loses its
+        relocation and keeps the original's number."""
+        stats = collections.Counter()
+        prog = self.prog
+        self.fields = []
+        for obj in self.objs:
+            for secn, pieces in sorted(obj.places.items()):
+                sec = obj.coff.sections[secn]
+                if secn in obj.drop:
+                    continue
+                kind = 'code' if sec.is_code else 'data'
+                at = {off: n for n, (off, si, typ) in enumerate(sec.relocs)}
+                dropped = obj.drop_rel.get(secn, ())
+                for start, end, a, ok in pieces:
+                    if not ok:
+                        continue
+                    for x in prog.sites_in(a, a + end - start):
+                        off = start + x - a
+                        if off in at or off + 4 > end:
+                            continue
+                        v = prog.u32(x)
+                        c = self.canon(v, dry=True)
+                        if c is None:
+                            self.missing[v].add(obj.rel)
+                            stats['%s: address held as a number, nothing at it' % kind] += 1
+                            continue
+                        obj.add_relocation(secn, off, c[0], c[1])
+                        stats['%s: address held as a number, relocation added' % kind] += 1
+                        self.fields.append(('address', obj.rel, hx(x), hx(v), c[0], c[1]))
+                    for off, n in sorted(at.items()):
+                        _, si, typ = sec.relocs[n]
+                        x = a + off - start
+                        if not start <= off < end or typ != DIR32 or x in prog.site_set or n in dropped:
+                            continue
+                        name = obj.name_of(si)
+                        if name in self.absolutes or name in self.sv.libdefs:   # fs:[__tls_array]: a number
+                            continue
+                        if kind == 'data' and name.startswith('??_R'):
+                            # a base class the original's class lacks: the object's RTTI counts it (its hierarchy
+                            # descriptor), so the entry stays; a null there would stop dynamic_cast's walk
+                            stats['data: RTTI entry the original has no base for, kept'] += 1
+                            continue
+                        obj.drop_rel[secn].add(n)
+                        obj.constants[(secn, off)] = prog.u32(x)
+                        stats['%s: number relocated as an address, original number restored' % kind] += 1
+                        self.fields.append(('number', obj.rel, hx(x), hx(prog.u32(x)), name, 0))
+        return stats
+
+    def plan_bindings(self):
+        stats = collections.Counter()
+        self.rebound = collections.Counter()
+        self.unified = 0
+        self.fake_literals = []
+        for obj in self.objs:
+            coff = obj.coff
+            for sec in coff.sections[1:]:
+                if sec.flags & SKIP_SECTION or sec.name.startswith('.debug$') or sec.index in obj.drop:
+                    continue
+                cut = self.vft_cut.get((obj.oid, sec.index)) if self.islands is not None else None
+                dropped = obj.drop_rel.get(sec.index, ())
+                for n, (off, si0, typ) in enumerate(sec.relocs):
+                    if n in dropped:
+                        continue
+                    if typ == coff_lib.SECREL:
+                        self.bind_secrel(obj, sec, n, off, stats)
+                        continue
+                    if typ not in (DIR32, REL32):
+                        continue
+                    si, delta = obj.target(sec.index, n)
+                    if LITERAL.match(obj.name_of(si)):
+                        self.bind_literal(obj, sec, n, off, typ, si, stats)
+                        continue
+                    if obj.storage_of(si) not in (2, WEAK_EXTERNAL):     # (a weak external: ??_E, bound like
+                        if obj.storage_of(si) == 3 and self.islands is not None:   # an undefined name)
+                            self.bind_static(obj, sec, n, off, typ, si, stats)
+                        continue
+                    name = obj.name_of(si)
+                    if name in self.absolutes:
+                        continue
+                    p, ok = obj.site(sec.index, off)
+                    if (typ == DIR32 and ok and not sec.is_code and p not in self.prog.site_set
+                            and self.prog.u32(p) == 0 and name not in self.defs and name not in self.sv.libdefs
+                            and name not in self.global_addr):
+                        obj.drop_rel[sec.index].add(n)     # a verified structure the original holds a null in
+                        stats['null in the original'] += 1  # (a catchable type of a trivially copied exception)
+                        continue
+                    past = any(lo <= off < hi for lo, hi in self.data_cut.get((obj.oid, sec.index), ()))
+                    if past and self.islands is not None and name not in self.defs and name not in self.sv.libdefs \
+                            and name not in self.global_addr and name not in self.provided_by_globals:
+                        # an entry of a decomp table past the end of the original's item, naming nothing that
+                        # exists: byte-identical code never reads it
+                        obj.redirect[(sec.index, n)] = (obj.ext(self.islands.need_trap()), 0)
+                        stats['table entries past the original item'] += 1
+                        continue
+                    if cut is not None and off >= cut:
+                        # a slot past the end of the original's vftable: byte-identical code never calls it (the
+                        # decomp declares more virtual functions than the class has); a call would stop at the trap
+                        obj.redirect[(sec.index, n)] = (obj.ext(self.islands.need_trap()), 0)
+                        stats['vftable slots past the original\'s end'] += 1
+                        continue
+                    a, how = self.intended(obj, sec, off, typ, si)
+                    if a is None:
+                        stats['unbound'] += 1
+                        continue
+                    here = obj.section_of(si) > 0
+                    if here:
+                        at = self.def_address(obj, si)
+                        if self.generated_piece(obj, si) and name not in obj.listed:
+                            # code or EH/throw data of this object: kept only where it is what the original has
+                            # there; else the original's (the throw info of a type whose bases the decomp omits)
+                            if obj.site(obj.section_of(si), obj.sym(si).value) == (a, True) and not self.unify(name, a):
+                                stats['bound here'] += 1
+                                continue
+                        elif at == a and not self.unify(name, a):
+                            stats['bound here'] += 1
+                            continue
+                        elif at is None and kind_of_section(coff.sections[obj.section_of(si)]) != 'code':
+                            stats['unplaced data here'] += 1
+                            continue
+                    else:
+                        res = self.addr_of_name.get(name)
+                        if res == a and not self.unify(name, a):
+                            stats['bound by name'] += 1
+                            continue
+                        if res is None and self.trusted(name, a):
+                            stats['trusted by name'] += 1
+                            continue
+                    c = self.canon(a, code_only=sec.is_code and typ == REL32, dry=True)
+                    if c is None:
+                        self.missing[a].add(obj.rel)
+                        stats['no owner'] += 1
+                        continue
+                    target, k = c
+                    if target == name and k == 0 and not here:
+                        stats['bound by alias'] += 1
+                        continue
+                    if (not here and k == 0 and name not in self.defs and name not in self.sv.libdefs
+                            and self.global_addr.get(name) == a):
+                        stats['bound by alias'] += 1      # every unit means a by this name: aliases.obj binds it
+                        continue
+                    obj.redirect[(sec.index, n)] = (obj.ext(target), k)
+                    stats['rebound (%s)' % how] += 1
+                    if name.startswith('__imp_') and a in self.sv.iat:
+                        stats['of which an import called under another name'] += 1
+                    self.rebound[(name, target)] += 1
+        stats['of which one variable under two names'] = self.unified
+        return stats
+
+    def unify(self, name, a):
+        """True when data address a has another owner than name: two objects define one variable of the original
+        under two names (or the runtime owns it), and every reference must reach the same one."""
+        if self.sv.region(a) not in DATA_REGIONS:
+            return False
+        c = self.canon(a, dry=True)
+        if c is not None and c[1] == 0 and c[0] != name and (not GENERATED.match(c[0]) or a in self.short_vft
+                                                             or self.inside_vft_run(a)):
+            self.unified += 1
+            return True
+        return False
+
+    def bind_secrel(self, obj, sec, n, off, stats):
+        """A thread-local access (SECREL: offset in .tls) at a verified site, by address. The decomp can name a TLS
+        variable from before the block (tlsArr, indexed from -8), which no symbol can be: it is expressed as the
+        block's first variable plus a negative offset."""
+        si, _ = obj.target(sec.index, n)
+        p, ok = obj.site(sec.index, off)
+        if not ok or obj.storage_of(si) != 2:
+            return
+        name = obj.name_of(si)
+        tls = next((lo for lo, hi, kind in self.sv.regions if kind == 'tls'), None)
+        if tls is None:
+            return
+        field, = struct.unpack_from('<I', sec.data, off)
+        a = (tls + self.prog.u32(p) - field) & 0xffffffff
+        if self.addr_of_name.get(name) == a and name not in self.absolutes:
+            stats['TLS bound by name'] += 1
+            return
+        if self.sv.region(a) == 'tls':
+            c = self.canon(a, dry=True)
+        else:
+            c = self.canon(tls, dry=True)
+            c = (c[0], c[1] + a - tls) if c else None
+        if c is None:
+            self.missing[a].add(obj.rel)
+            stats['no owner'] += 1
+            return
+        obj.redirect[(sec.index, n)] = (obj.ext(c[0]), c[1])
+        stats['rebound (image, TLS)'] += 1
+        self.rebound[(name, c[0])] += 1
+
+    def generated_piece(self, obj, si):
+        """Compiler-generated code or EH/throw data: its original copy is used when the unit's differs."""
+        s = obj.sym(si)
+        if s is None or s.section <= 0:
+            return False
+        sec = obj.coff.sections[s.section]
+        return sec.is_code or sec.name.startswith('.xdata') or s.name.startswith(('__TI', '__CTA', '__CT', '??__'))
+
+    def bind_static(self, obj, sec, n, off, typ, si, stats):
+        """A listed function (or other verified piece) reaching a compiler-generated piece of its own object (its EH
+        handler, an atexit destructor, a throw info): when that piece is not where and what the original has, the
+        original's is used (code.obj, globals.obj), as the original ran it."""
+        t = obj.sym(si)
+        if t is None or t.section <= 0 or t.section == sec.index or t.name == sec.name:
+            return
+        if not self.generated_piece(obj, si):
+            return
+        p, ok = obj.site(sec.index, off)
+        if p is None or not ok:
+            return
+        prog = self.prog
+        if typ == DIR32 and p in prog.site_set:
+            full = prog.u32(p)
+            field, = struct.unpack_from('<I', sec.data, off)
+        elif typ == REL32 and sec.is_code:
+            full = (p + 4 + prog.s32(p)) & 0xffffffff
+            field, = struct.unpack_from('<i', sec.data, off)
+        else:
+            return
+        tsec = obj.coff.sections[t.section]
+        if t.name == tsec.name:         # a section symbol: the field is the offset in that section
+            q = obj.site(t.section, field)
+            a = (full - field) & 0xffffffff
+        else:
+            q = obj.site(t.section, t.value)
+            a = (full - field) & 0xffffffff
+        if q == (a + (field if t.name == tsec.name else 0), True):
+            stats['compiler-generated, verified'] += 1
+            return
+        c = self.canon(a, code_only=tsec.is_code, dry=True)
+        if c is None:
+            self.missing[a].add(obj.rel)
+            stats['no owner'] += 1
+            return
+        obj.redirect[(sec.index, n)] = (obj.ext(c[0]), c[1])
+        stats['rebound (image, compiler-generated)'] += 1
+        self.rebound[(t.name, c[0])] += 1
+
+    def bind_literal(self, obj, sec, n, off, typ, si, stats):
+        """A string or floating-point literal is kept where its bytes are what the original points at. The matcher
+        compares code with relocated fields masked, so the decomp sometimes spells other data as a literal: the
+        vftable of GameSettingCollection is the string "\\x40\\x4b\\x40", the address of its first slot, which makes
+        the store of the vftable pointer compile to the original's bytes. The program would call through the string
+        (slot 1 is whatever the linker puts after it). At a verified site such a reference is bound to what the
+        original points at: when the original's bytes there differ, are not read-only data, or hold a pointer."""
+        t = obj.sym(si)
+        p, ok = obj.site(sec.index, off)
+        prog = self.prog
+        if typ != DIR32 or t is None or t.section <= 0 or p is None or not ok or p not in prog.site_set:
+            stats['literal, site not verified'] += 1
+            return
+        field, = struct.unpack_from('<I', sec.data, off)
+        a = (prog.u32(p) - field) & 0xffffffff
+        if self.literal_is_original(obj, t, a):
+            stats['literal, what the original points at'] += 1
+            return
+        c = self.canon(a, dry=True)
+        if c is None:
+            self.missing[a].add(obj.rel)
+            stats['no owner'] += 1
+            return
+        if LITERAL.match(c[0]) and c[1] == 0 and (c[0] == t.name or not any(
+                self.literal_is_original(o, o.sym(i), a) for o, i in self.defs.get(c[0], ())[:1])):
+            c = ('_fnv_data_%08x' % a, 0)       # a unit binds the literal's own name there: the original's bytes
+        obj.redirect[(sec.index, n)] = (obj.ext(c[0]), c[1])
+        stats['rebound (image, a literal standing in for other data)'] += 1
+        self.rebound[(t.name, c[0])] += 1
+        self.fake_literals.append((obj.rel, t.name, '0x%08x' % a, c[0], c[1]))
+        # The unit's map places the literal at a with the literal's size: that end is no end of the original's item
+        # (Globals.build). A vftable (a locator pointer before it, code in its first slot) also gets its locator slot.
+        self.fake_literal_at.add(a)
+        first = prog.u32(a)
+        if ((a - 4) in prog.site_set and self.sv.region(prog.u32(a - 4)) == 'rdata' and first is not None
+                and self.sv.region(first) == 'text'):
+            self.fake_vftables.add(a)
+
+    def literal_is_original(self, obj, t, a):
+        """The literal t of obj holds what the original has at a: the same bytes, in read-only data, no pointer."""
+        if t is None or t.section <= 0:
+            return False
+        tsec = obj.coff.sections[t.section]
+        end = min([s.value for s in tsec.symbols if s.value > t.value] or [len(tsec.data)])
+        mine = bytes(tsec.data[t.value:end])
+        if not t.name.startswith(('__real@', '__xmm@')):
+            mine = mine.rstrip(b'\0') + b'\0'      # a string: the alignment padding after it is not part of it
+        return (self.sv.region(a) == 'rdata' and self.prog.read(a, len(mine)) == mine
+                and not self.prog.sites_in(a - 3, a + len(mine)))
+
+    def trusted(self, name, a):
+        """A name that resolves by name to something whose original address the model does not know: kept, unless it
+        is an object's own unlisted compile of code a unit lists at a (the matched copy wins)."""
+        if name in self.defs:
+            if a in self.code_owner and all(kind_of_section(o.coff.sections[o.section_of(si)]) == 'code'
+                                             for o, si in self.defs[name]):
+                return False
+            return True
+        if name.startswith('__imp_') and a in self.sv.iat:     # an import the unit binds to another IAT slot:
+            return False                                       # the slot's own import (CoInitialize, not
+        return name in self.sv.libdefs or name in self.provided_by_globals   # GetModuleHandleA)
+
+    # -- step 3: code from the image, and the initialiser table -------------------------------------------------------
+    def recipe_eh_tails(self):
+        """The recipe's EH tails as code ranges (overlapping tails merged): an island copies one when the unit's own
+        compile of a listed function's EH does not match the original."""
+        spans = sorted((int(t['address'], 16), int(t['address'], 16) + t['size'], t['parent'])
+                       for u in self.units for t in u.get('eh_tails', []))
+        out = []
+        for s, e, parent in spans:
+            if out and s < out[-1][1]:
+                out[-1][1] = max(out[-1][1], e)
+            else:
+                out.append([s, e, parent])
+        return [(s, e, dict(cls='eh', provider='compiler: .text$x of the listed function at %s (recipe eh_tail)' % p))
+                for s, e, p in out]
+
+    def plan_code(self):
+        sv = self.sv
+        self.islands = CodeIslands(sv, lambda v: self.canon(v, code_only=True), self.island_data, self.log,
+                                   extra_items=self.recipe_eh_tails())
+        stats = collections.Counter()
+        for obj in self.objs:                           # the objects' own initialiser registrations go
+            for sec in obj.coff.sections[1:]:
+                if sec.name.startswith('.CRT$') and sec.relocs:
+                    obj.drop.add(sec.index)
+                    stats['registrations dropped'] += len(sec.relocs)
+        lo, hi, _ = sv.scope_summary['init_tables']['C++ dynamic initializer']
+        lo, hi = int(lo, 16), int(hi, 16)
+        slots = []
+        first_library = None
+        for p in range(lo + 4, hi, 4):                  # __xc_a's own slot is libcmt's
+            v = self.prog.u32(p)
+            if not v:
+                slots.append(None)
+                continue
+            item = sv.scope_item(v)
+            if item and item[2]['cls'] == 'library':
+                if first_library is None:
+                    first_library = len(slots)
+                slots.append(None)
+                stats['library slots left to the library'] += 1
+                continue
+            c = self.canon(v, code_only=True)
+            if c is None:
+                raise SystemExit('initialiser table slot %s: nothing provides %s' % (hx(p), hx(v)))
+            slots.append(c)
+            stats['initialisers'] += 1
+        cut = first_library if first_library is not None else len(slots)
+        self.init_table = [('.CRT$XCT', slots[:cut]), ('.CRT$XCV', slots[cut:])]
+        return stats
+
+    def island_data(self, v):
+        return self.canon(v)
+
+    # -- step 4: what the link reaches -------------------------------------------------------------------------------
+    def plan_prune(self, extra_roots, aliases):
+        """Delete the relocations of every COMDAT the link cannot reach (link.exe reports unresolved names from them
+        even though /OPT:REF discards them). Names resolve as link.exe resolves them: a definition, else the weak
+        external's target."""
+        # name -> [(oid, section)]: the definition, or every copy of a mergeable COMDAT (which copy link.exe keeps,
+        # "any" or "largest" with a tie, is its choice: no live copy may lose its relocations)
+        definer = collections.defaultdict(list)
+        children = collections.defaultdict(list)
+        for obj in self.objs:
+            coff = obj.coff
+            for secn, parent in obj.assoc.items():
+                children[(obj.oid, parent)].append(secn)
+            for s in coff.symbols.values():
+                if s.section <= 0 or s.index in obj.undefine:
+                    continue
+                if obj.storage_of(s.index) != 2:
+                    continue
+                name = obj.name_of(s.index)
+                sec = coff.sections[s.section]
+                node = (obj.oid, s.section)
+                if sec.is_comdat and sec.comdat_selection not in (1, 5):
+                    definer[name].append(node)
+                else:
+                    definer[name] = [node]
+            for name, secn, value, typ in obj.extra_defs:
+                definer[name] = [(obj.oid, secn)]
+        reach = set()
+        work = []
+        parent = {}                     # node -> the node (or root label) it was first reached from
+
+        def add(node, frm):
+            if node not in reach:
+                reach.add(node)
+                work.append(node)
+                parent[node] = frm
+                for ch in children.get(node, ()):
+                    add((node[0], ch), node)
+
+        roots = []
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.flags & SKIP_SECTION or sec.name.startswith('.debug$'):
+                    continue
+                if not sec.is_comdat:
+                    roots.append(((obj.oid, sec.index), 'root: non-COMDAT section'))
+        for a, (obj, si, size) in self.code_owner.items():     # every listed function that owns its address
+            roots.append(((obj.oid, obj.section_of(si)), 'root: listed function'))
+
+        def resolve(name):
+            return definer.get(name) or definer.get(aliases.get(name, '')) or ()
+
+        roots += [(node, 'root: ' + name[:60]) for name in extra_roots for node in resolve(name)]
+        # An associative section (EH funclets, EH tables) comes with its parent whatever references it, so inside
+        # one, a piece only dead pieces reach is dead too: its relocations do not count, and are deleted. Repeated
+        # until the section reach and the dead pieces agree.
+        dead = {}
+        for _ in range(8):
+            reach.clear()
+            parent.clear()
+            for r, why in roots:
+                add(r, why)
+            while work:
+                oid, secn = work.pop()
+                obj = self.objs_by_oid[oid]
+                if secn in obj.drop:
+                    continue
+                skip = dead.get((oid, secn), ())
+                for n in range(len(obj.coff.sections[secn].relocs)):
+                    if n in skip:
+                        continue
+                    si, _ = obj.target(secn, n)
+                    for name in obj.names_reached(si):      # a weak external reaches its default too
+                        for node in resolve(name):
+                            add(node, (oid, secn))
+                    if obj.storage_of(si) not in (2, WEAK_EXTERNAL):
+                        t = obj.sym(si)
+                        if t is not None and t.section > 0:
+                            add((oid, t.section), (oid, secn))
+            ext_live = set(extra_roots) | set(aliases.values())   # names live relocations use, by name
+            for oid, secn in reach:
+                obj = self.objs_by_oid[oid]
+                skip = dead.get((oid, secn), ())
+                for n in range(len(obj.coff.sections[secn].relocs)):
+                    if n not in skip:
+                        si, _ = obj.target(secn, n)
+                        for name in obj.names_reached(si):
+                            ext_live.add(name)
+                            ext_live.add(aliases.get(name, name))
+            new = self.dead_pieces(reach, dead, ext_live)
+            if new == dead:
+                break
+            dead = new
+        self.prune_added_rel = {}
+        for (oid, secn), ns in dead.items():
+            obj = self.objs_by_oid[oid]
+            self.prune_added_rel[(oid, secn)] = ns - obj.drop_rel[secn]
+            obj.drop_rel[secn] |= ns
+        self.reach_parent = parent
+        stats = collections.Counter()
+        stats['relocations in dead pieces deleted'] = sum(len(v) for v in dead.values())
+        self.pruned_info = {}
+        self.pruned_nodes = set()
+        self.definer = definer
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                node = (obj.oid, sec.index)
+                if sec.is_comdat and node not in reach and sec.relocs and sec.index not in obj.drop:
+                    obj.drop.add(sec.index)
+                    self.pruned_nodes.add(node)
+                    stats['COMDATs pruned'] += 1
+                    stats['relocations deleted'] += len(sec.relocs)
+                    cs = obj.comdat_sym.get(sec.index)
+                    self.pruned_info[node] = (obj.rel, obj.name_of(cs) if cs is not None else sec.name,
+                                              kind_of_section(sec))
+        stats['sections reached'] = len(reach)
+        self.pruned = [self.pruned_info[n] for n in sorted(self.pruned_nodes)]
+        return stats
+
+    def restore_resolvable(self, provided):
+        """The prune emptied every COMDAT nothing reaches; link.exe discards most of them but keeps some anyway (VC9
+        keeps unreferenced vftables). Give back the relocations of every emptied section whose references all
+        resolve, so whatever link.exe keeps is intact; only sections that name something nothing provides stay
+        emptied. Returns (sections restored, sections still emptied)."""
+        defined = set(self.definitions()) | provided
+
+        def resolves(obj, secn, n):
+            si, _ = obj.target(secn, n)
+            return not (obj.storage_of(si) == 2 and obj.section_of(si) == 0 and obj.name_of(si) not in defined)
+
+        out = collections.Counter()
+        for oid, secn in sorted(self.pruned_nodes):
+            obj = self.objs_by_oid[oid]
+            if all(resolves(obj, secn, n) for n in range(len(obj.coff.sections[secn].relocs))):
+                obj.drop.discard(secn)
+                self.pruned_nodes.discard((oid, secn))
+                out['sections restored'] += 1
+            else:
+                out['sections left emptied'] += 1
+        for (oid, secn), ns in self.prune_added_rel.items():     # dead pieces of sections link.exe keeps anyway
+            obj = self.objs_by_oid[oid]
+            back = {n for n in ns if resolves(obj, secn, n)}
+            obj.drop_rel[secn] -= back
+            out['dead-piece relocations restored'] += len(back)
+            out['dead-piece relocations left deleted'] += len(ns) - len(back)
+        self.pruned = [self.pruned_info[n] for n in sorted(self.pruned_nodes)]
+        return dict(out)
+
+    def undo_prune(self):
+        """Give back what plan_prune deleted (before pruning again with more roots)."""
+        for oid, secn in self.pruned_nodes:
+            self.objs_by_oid[oid].drop.discard(secn)
+        for (oid, secn), ns in self.prune_added_rel.items():
+            self.objs_by_oid[oid].drop_rel[secn] -= ns
+        self.pruned_nodes, self.prune_added_rel, self.pruned, self.pruned_info = set(), {}, [], {}
+
+    def dead_pieces(self, reach, dead, ext_live):
+        """{(oid, section): relocation numbers} of dead pieces (cut at the section's symbols): pieces of reached
+        associative sections (EH funclets and tables come with their parent) and unplaced pieces of plain data
+        sections (always linked: a variable the decomp adds that nothing reads) that no live relocation reaches,
+        neither inside the object nor by name from anywhere (ext_live)."""
+        out = {}
+        for obj in self.objs:
+            coff = obj.coff
+            assoc = [s for s in obj.assoc if (obj.oid, s) in reach and s not in obj.drop]
+            plain = [s for s in range(1, len(coff.sections)) if s not in obj.assoc and s not in obj.drop
+                     and self.plain_data(coff.sections[s])]
+            cand = assoc + plain
+            if not cand:
+                continue
+            cuts = {}
+            for s in cand:
+                sec = coff.sections[s]
+                cuts[s] = sorted({0, len(sec.data)} | {x.value for x in sec.symbols if x.value < len(sec.data)})
+            live = set()                # (section, piece start) reached by a live relocation
+            for s in plain:             # placed data exists in the original; a name something uses is live
+                c = cuts[s]
+                for start in c[:-1]:
+                    if obj.site(s, start)[0] is not None:
+                        live.add((s, start))
+                for x in coff.sections[s].symbols:
+                    if obj.storage_of(x.index) == 2 and obj.name_of(x.index) in ext_live:
+                        live.add((s, c[bisect.bisect_right(c, x.value) - 1]))
+            pending = [s for s in range(1, len(coff.sections)) if (obj.oid, s) in reach and s not in cuts
+                       and s not in obj.drop]
+            done_pieces = set()
+
+            def scan(secn, lo=0, hi=None):
+                sec = coff.sections[secn]
+                skip = dead.get((obj.oid, secn), ()) if hi is None else ()
+                for n, (off, si0, typ) in enumerate(sec.relocs):
+                    if n in skip or off < lo or (hi is not None and off >= hi):
+                        continue
+                    si, _ = obj.target(secn, n)
+                    t = obj.sym(si)
+                    if t is None or t.section not in cuts:
+                        continue
+                    at = t.value
+                    if t.name == coff.sections[t.section].name and typ == DIR32:
+                        at += struct.unpack_from('<I', sec.data, off)[0]
+                    c = cuts[t.section]
+                    i = bisect.bisect_right(c, at) - 1
+                    if 0 <= i < len(c) - 1:
+                        live.add((t.section, c[i]))
+
+            for secn in pending:
+                scan(secn)
+            while True:                 # pieces reached through live pieces
+                new = [p for p in live if p not in done_pieces]
+                if not new:
+                    break
+                for secn, start in new:
+                    done_pieces.add((secn, start))
+                    c = cuts[secn]
+                    scan(secn, start, c[bisect.bisect_right(c, start)])
+            for s in cand:
+                sec = coff.sections[s]
+                c = cuts[s]
+                ns = set()
+                for n, (off, si0, typ) in enumerate(sec.relocs):
+                    i = bisect.bisect_right(c, off) - 1
+                    if (s, c[i]) not in live:
+                        ns.add(n)
+                if ns:
+                    out[(obj.oid, s)] = ns
+        return out
+
+    def reach_path(self, node, limit=12):
+        """How the prune reached a section: [description] from it back to a root."""
+        out = []
+        parent = getattr(self, 'reach_parent', {})
+        while node is not None and len(out) < limit:
+            if isinstance(node, str):
+                out.append(node)
+                break
+            obj = self.objs_by_oid[node[0]]
+            sec = obj.coff.sections[node[1]]
+            cs = obj.comdat_sym.get(obj.assoc.get(node[1], node[1]))
+            out.append('%s %s %s' % (obj.rel, sec.name, obj.name_of(cs)[:90] if cs is not None else ''))
+            node = parent.get(node)
+        return out
+
+    @staticmethod
+    def plain_data(sec):
+        """A non-COMDAT section of initialised data with relocations (not the CRT's tables, TLS or directives)."""
+        return (not sec.is_comdat and sec.relocs and kind_of_section(sec) == 'data' and not sec.flags & SKIP_SECTION
+                and not sec.name.startswith(('.CRT$', '.tls', '.debug$', '.sxdata')))
+
+    def pruned_but_used(self, names, aliases):
+        """Names the generated objects reference whose definition lost its relocations: must be none."""
+        out = []
+        for name in names:
+            nodes = self.definer.get(name) or self.definer.get(aliases.get(name, '')) or ()
+            if any(node in self.pruned_nodes for node in nodes):
+                out.append(name)
+        return out
+
+    # -- the link ------------------------------------------------------------------------------------------------------
+    def predicted_unresolved(self, provided):
+        """Names some kept section references that nothing defines: the model's own count before link.exe runs."""
+        defined = set(self.definitions()) | provided
+        out = collections.defaultdict(set)
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.flags & SKIP_SECTION or sec.name.startswith('.debug$') or sec.index in obj.drop:
+                    continue
+                for n in range(len(sec.relocs)):
+                    if n in obj.drop_rel.get(sec.index, ()):
+                        continue
+                    si, _ = obj.target(sec.index, n)
+                    if obj.storage_of(si) == 2 and obj.section_of(si) == 0:
+                        name = obj.name_of(si)
+                        if name not in defined:
+                            out[name].add((obj.oid, sec.index))
+        return out
+
+
+def resource_entries(img):
+    """[(type, name, language, bytes, codepage)] of the image's resource tree; type/name an int or a string."""
+    rva, size = img.dir('RESOURCE')
+    out = []
+
+    def label(ident):
+        if ident & 0x80000000:
+            o = img.off(rva + (ident & 0x7fffffff))
+            n, = struct.unpack_from('<H', img.data, o)
+            return img.data[o + 2:o + 2 + 2 * n].decode('utf-16-le')
+        return ident
+
+    def entries(dir_rva):
+        o = img.off(dir_rva)
+        nnamed, nid = struct.unpack_from('<HH', img.data, o + 12)
+        for i in range(nnamed + nid):
+            ident, offset = struct.unpack_from('<II', img.data, o + 16 + 8 * i)
+            yield label(ident), offset
+
+    for typ, o1 in entries(rva):
+        for name, o2 in entries(rva + (o1 & 0x7fffffff)):
+            for lang, o3 in entries(rva + (o2 & 0x7fffffff)):
+                data_rva, length, codepage, _ = struct.unpack_from('<IIII', img.data, img.off(rva + o3))
+                out.append((typ, name, lang, img.data[img.off(data_rva):img.off(data_rva) + length], codepage))
+    return out
+
+
+def write_res(img, path):
+    """A .res file (what rc.exe writes) holding every resource of the image, for link.exe to convert."""
+    def ident(v):
+        if isinstance(v, int):
+            return struct.pack('<HH', 0xffff, v)
+        return v.encode('utf-16-le') + b'\0\0'
+
+    out = bytearray(struct.pack('<IIHHHHIHHII', 0, 32, 0xffff, 0, 0xffff, 0, 0, 0, 0, 0, 0))
+    entries = resource_entries(img)
+    for typ, name, lang, data, codepage in entries:
+        head = ident(typ) + ident(name)
+        while (8 + len(head)) % 4:
+            head += b'\0'
+        flags = 0x1010 if typ in (3, 14) else 0x0030
+        head += struct.pack('<IHHII', 0, flags, lang, 0, 0)
+        out += struct.pack('<II', len(data), 8 + len(head)) + head + data
+        while len(out) % 4:
+            out += b'\0'
+    with open(path, 'wb') as f:
+        f.write(out)
+    return len(entries)
+
+
+MAP_LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
+
+
+def check_exe(exe, mapfile, original, pruned):
+    """What can be checked without running it: the headers and imports against the original's, the entry point,
+    and that no COMDAT whose relocations the prune deleted is in the image (the map's public symbols)."""
+    from pe_info import Image, imports, tls
+    out = collections.OrderedDict()
+    new, old = Image(exe), Image(original)
+    for key in ('subsystem', 'image_base', 'dll_characteristics', 'subsystem_version', 'os_version',
+                'section_alignment', 'file_alignment', 'stack_reserve', 'heap_reserve', 'linker_version'):
+        out[key] = dict(relink=new.optional_header[key], original=old.optional_header[key])
+    out['file_characteristics'] = dict(relink=new.file_header['characteristics'],
+                                       original=old.file_header['characteristics'])
+    entry = int(new.optional_header['entry_point'], 16)
+    symbols = {}
+    with open(mapfile, encoding='latin-1') as f:
+        for line in f:
+            m = MAP_LINE.match(line)
+            if m:
+                symbols.setdefault(m.group(1), (int(m.group(2), 16), m.group(3)))
+    at_entry = sorted(n for n, (a, o) in symbols.items() if a == entry)
+    out['entry_point'] = dict(address=hx(entry), symbols=at_entry, ok='_WinMainCRTStartup' in at_entry)
+    win = symbols.get(WINMAIN) or symbols.get('?FUN_0086a850@@YGHIIII@Z')
+    out['winmain'] = hx(win[0]) if win else None
+    def names(img):
+        return {d['dll'].lower(): sorted(x.get('name') or '#%d' % x['ordinal'] for x in d['functions'])
+                for d in imports(img)}
+    imp_new, imp_old = names(new), names(old)
+    out['imports'] = {dll: dict(relink=len(imp_new.get(dll, [])), original=len(imp_old.get(dll, [])),
+                                only_relink=sorted(set(imp_new.get(dll, [])) - set(imp_old.get(dll, []))),
+                                only_original=sorted(set(imp_old.get(dll, [])) - set(imp_new.get(dll, []))))
+                      for dll in sorted(set(imp_new) | set(imp_old))}
+    out['imports_total'] = dict(relink=sum(map(len, imp_new.values())), original=sum(map(len, imp_old.values())),
+                                dlls_relink=len(imp_new), dlls_original=len(imp_old))
+    out['sections'] = [dict(name=s['name'], virtual_size=s['vsize'], raw_size=s['rawsize']) for s in new.sections]
+    out['sections_original'] = [dict(name=s['name'], virtual_size=s['vsize'], raw_size=s['rawsize'])
+                                for s in old.sections]
+    t = tls(new)
+    out['tls'] = dict(present=bool(t), callbacks=len(t['callbacks']) if t else None,
+                      template_bytes=(int(t['raw_data'][1], 16) - int(t['raw_data'][0], 16)) if t else None)
+    for d in ('LOAD_CONFIG', 'RESOURCE', 'BASERELOC', 'TLS', 'DEBUG'):
+        out['directory_' + d.lower()] = bool(new.dir(d)[0])
+    # A COMDAT the prune emptied must not be in the image as code: something would call zeroed relocations. VC9's
+    # /OPT:REF keeps some unreferenced data COMDATs (vftables, "largest" selection); emptied, nothing points at them.
+    leaked = collections.defaultdict(list)
+    for rel, name, kind in pruned:
+        if name in symbols and os.path.basename(symbols[name][1]).lower() == os.path.basename(rel).lower():
+            leaked[kind].append('%s %s' % (rel, name))
+    out['pruned_comdats_in_image'] = {k: dict(count=len(v), examples=sorted(v)[:8]) for k, v in sorted(leaked.items())}
+    out['pruned_code_in_image'] = len(leaked.get('code', []))
+    return out
+
+
+def write_aliases(pairs, path):
+    """aliases.obj: one COFF weak external (search alias) per (name, definition) -- the linker uses the definition only
+    where nothing defines the name -- and the absolute symbol ORPHAN unused references are renamed to."""
+    w = CoffWriter()
+    w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
+    w.symbol(ORPHAN, 0, SYM_ABSOLUTE, 0, 2)
+    for name, target in pairs:
+        w.symbol(name, 0, 0, 0x20, WEAK_EXTERNAL, struct.pack('<II', w.external(target), SEARCH_ALIAS) + bytes(10))
+    w.write(path)
+    return path
+
+
+def runtime_definitions(msvc_root):
+    """{name: [(member, COMDAT selection or 0)]} for every public definition of the runtime libraries, and
+    {member: names it defines}."""
+    defs, names = collections.defaultdict(list), collections.defaultdict(set)
+    for rel in RUNTIME_LIBS:
+        lib = os.path.basename(rel)
+        for member, obj in coff_lib.Archive(os.path.join(msvc_root, rel)).objects():
+            label = '%s(%s)' % (lib, coff_lib.basename(member))
+            for s in obj.symbols.values():
+                if s.storage == 2 and s.section > 0:
+                    sec = obj.sections[s.section]
+                    defs[s.name].append((label, sec.comdat_selection if sec.is_comdat else 0))
+                    names[label].add(s.name)
+    return defs, names
+
+
+def library_references(msvc_root):
+    """Every name a member of the runtime libraries references: object definitions of those must stay reachable."""
+    names = set()
+    for rel in RUNTIME_LIBS:
+        for member, obj in coff_lib.Archive(os.path.join(msvc_root, rel)).objects():
+            for s in obj.symbols.values():
+                if s.storage == 2 and s.section == 0:
+                    names.add(s.name)
+    return names
+
+
+def referenced_names(L):
+    """Undefined external names the kept sections of the objects reference, after the planned edits."""
+    names = set()
+    for obj in L.objs:
+        for sec in obj.coff.sections[1:]:
+            if sec.index in obj.drop or sec.flags & SKIP_SECTION or sec.name.startswith('.debug$'):
+                continue
+            for n in range(len(sec.relocs)):
+                if n in obj.drop_rel.get(sec.index, ()):
+                    continue
+                si, _ = obj.target(sec.index, n)
+                if obj.storage_of(si) == 2 and obj.section_of(si) == 0:
+                    names.add(obj.name_of(si))
+    return names
+
+
+def plan_aliases(L, referenced, defs, provided_by_globals):
+    """Weak externals for undefined names every unit binds to one address: name -> the owner's name there."""
+    aliases = {}
+    for name in sorted(referenced):
+        if (name in defs or name in L.sv.libdefs or name in provided_by_globals or name.startswith('__imp_')
+                or GENERATED.match(name)):
+            continue
+        a = L.global_addr.get(name)
+        if a is None:
+            continue
+        c = L.canon(a, code_only=L.sv.region(a) == 'text', dry=True)
+        if c and c[1] == 0 and c[0] != name:
+            aliases[name] = c[0]
+    return aliases
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--step', choices=STEPS, default='final')
+    ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
+    ap.add_argument('--image', default=IMAGE)
+    ap.add_argument('--msvc-root', default=os.environ.get('FNV_MSVC9_ROOT', TOOLCHAIN + '/sp1'))
+    ap.add_argument('--out-dir', default=TOOLCHAIN + '/link')
+    ap.add_argument('--report', default=os.path.join(ROOT, 'tools', 'out', 'link.json'))
+    ap.add_argument('--manifest', default=os.path.join(ROOT, 'tools', 'out', 'code_islands.json'))
+    ap.add_argument('--pdb', action='store_true', help='also write a PDB (/DEBUG /OPT:REF /OPT:ICF)')
+    ap.add_argument('--no-link', action='store_true', help='plan and write the inputs, do not run link.exe')
+    args = ap.parse_args()
+    out_dir = os.path.abspath(args.out_dir)
+    if os.path.normcase(out_dir).startswith(os.path.normcase(ROOT)):
+        raise SystemExit('link.py: the outputs hold bytes of your game; choose an --out-dir outside the repository')
+    os.makedirs(out_dir, exist_ok=True)
+    L = Linker(args)
+    L.objs_by_oid = {o.oid: o for o in L.objs}
+    level = L.level
+    gl = L.generator
+    result = collections.OrderedDict(step=args.step, objects=len(L.objs))
+
+    # 1. one definition per name
+    if level >= 1:
+        result['duplicates'] = dict(L.plan_duplicates())
+        L.log('duplicates: %s' % result['duplicates'])
+    L.index_owners()
+    # 2-3. every relocation bound by address; code from the image and the initialiser table
+    if level >= 2:
+        result['placement'] = dict(L.place_sections())
+        L.log('placement: %s [%.0fs]' % (result['placement'], time.time() - L.t0))
+    if level >= 3:
+        result['code'] = dict(L.plan_code())
+        L.log('code: %s' % result['code'])
+    if level >= 2:
+        result['fields'] = dict(L.plan_fields())
+        L.log('fields: %s' % result['fields'])
+        result['bindings'] = dict(L.plan_bindings())
+        L.log('bindings: %s [%.0fs]' % (result['bindings'], time.time() - L.t0))
+        result['layout'] = dict(L.plan_layout())
+        L.log('layout: %s' % result['layout'])
+    provided_by_globals = {r['name'] for r in gl.rows if r['kind'] == 'data' and r['resolution'] in (
+        'storage', 'absolute', 'placeholder')} | set(gl.aliases)
+    defs = L.definitions()
+    referenced = referenced_names(L)
+    if level >= 1:
+        aliases = plan_aliases(L, referenced, defs, provided_by_globals)
+    else:   # baseline: tools/link_check.py --alias-functions
+        aliases = {r['name']: r['target'] for r in L.rows if r['kind'] == 'function' and r.get('target')
+                   and r['resolution'] in ('alias', 'library', 'import-thunk')}
+    # 4. what the link reaches, then the generated objects. A prune decided before generation can strip a definition
+    # the final generated data points at (a type descriptor, say): then that name becomes a root and it runs again.
+    if level >= 4:
+        winmain = L.canon(0x0086a850, code_only=True)
+        aliases[WINMAIN] = winmain[0]
+        lib_refs = library_references(args.msvc_root)
+    extra_roots = set()
+    for attempt in range(1, 5):
+        if level >= 4:
+            if attempt > 1:
+                L.undo_prune()
+            gl.code_targets = {}
+            gl.build()
+            gl.emit(os.path.join(out_dir, 'globals.preliminary.obj'))
+            with open(os.path.join(out_dir, 'globals.preliminary.obj'), 'rb') as f:
+                pre = coff_lib.CoffObject(f.read(), 'globals')
+            generated_refs = {s.name for s in pre.symbols.values() if s.storage == 2 and s.section == 0}
+            roots = set(aliases.values()) | lib_refs | {WINMAIN} | generated_refs | extra_roots
+            result['prune'] = dict(L.plan_prune(roots, aliases))
+            L.log('prune: %s' % result['prune'])
+            referenced = referenced_names(L)
+            aliases = plan_aliases(L, referenced, defs, provided_by_globals)
+            aliases[WINMAIN] = winmain[0]
+        # realize the generated code and storage that kept sections and aliases still name
+        result['realized'] = L.realize(referenced | set(aliases.values()))
+        rounds = 0
+        while True:     # islands point at data and code; generated data points at code only islands provide
+            rounds += 1
+            if L.islands is not None:
+                L.islands.close()
+                for a in sorted(L.islands.data_needs):
+                    L.canon(a)
+            gl.code_targets = {}
+            gl.build()
+            gstats = gl.emit(os.path.join(out_dir, 'globals.obj'))
+            if L.islands is None or not L.islands.pending or rounds > 8:
+                break
+        compared, relocs, symbols, bad = gl.verify(os.path.join(out_dir, 'globals.obj'))
+        if bad:
+            raise SystemExit('globals.obj does not reproduce the image (%d differences)' % bad)
+        result['globals'] = dict(islands=len(gl.islands), storage_names=len(gl.storage), added_names=len(gl.extra),
+                                 relocations=gstats['relocations'], verified_bytes=compared, rounds=rounds)
+        generated = [os.path.join(out_dir, 'globals.obj')]
+        if L.islands is not None:
+            cstats = L.islands.emit(os.path.join(out_dir, 'code.obj'), getattr(L, 'init_table', None), L.thunks)
+            result['code_islands'] = dict(cstats, refused=len(L.islands.refused), unresolved=len(L.islands.unresolved))
+            generated.append(os.path.join(out_dir, 'code.obj'))
+        elif L.thunks:      # before the code step, code.obj holds only the runtime-name thunks
+            cstats = CodeIslands(L.sv, lambda v: None, lambda v: None).emit(os.path.join(out_dir, 'code.obj'), None,
+                                                                           L.thunks)
+            result['code_islands'] = dict(cstats)
+            generated.append(os.path.join(out_dir, 'code.obj'))
+        if level < 4:
+            break
+        gen_refs = set()
+        for p in generated:
+            with open(p, 'rb') as f:
+                g = coff_lib.CoffObject(f.read(), p)
+            gen_refs |= {s.name for s in g.symbols.values() if s.storage == 2 and s.section == 0}
+        bad_prune = L.pruned_but_used(gen_refs | set(aliases.values()), aliases)
+        result['pruned_but_used'] = len(bad_prune)
+        result['prune_attempts'] = attempt
+        if not bad_prune:
+            break
+        L.log('generated objects use %d pruned definitions (%s): pruning again with them as roots'
+              % (len(bad_prune), ', '.join(bad_prune[:3])))
+        extra_roots |= set(bad_prune)
+    else:
+        raise SystemExit('link.py: the generated objects still use pruned definitions: %s' % bad_prune[:5])
+    if L.islands is not None:
+        with open(args.manifest, 'w', encoding='utf-8') as f:
+            json.dump(dict(note='tools/link.py: code copied from the owner\'s image into code.obj (debt: each range '
+                                'should become source). Addresses and names only; gitignored.',
+                           summary=dict(cstats), islands=L.islands.manifest(),
+                           refused={hx(k): v for k, v in L.islands.refused.items()},
+                           unresolved=L.islands.unresolved, thunks=[[n, t[0]] for n, t in L.thunks]), f, indent=1)
+    with open(os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'), 'w', encoding='utf-8') as f:
+        json.dump(dict(note='tools/link.py: the data islands of globals.obj as linked (addresses and names only; '
+                            'gitignored).', islands=[dict(start=hx(i['start']), end=hx(i['end']), kind=i['kind'],
+                                                          origin=sorted(i['origins'])) for i in gl.islands],
+                       symbols=gl.symbols, added=sorted(gl.extra.values()),
+                       code_targets={k: hx(v) for k, v in gl.code_targets.items()}), f, indent=0)
+    # what the link provides besides the objects
+    provided = set(aliases) | provided_by_globals | set(gl.extra.values()) | set(L.sv.libdefs)
+    for d in L.sv.missing_imports().values():
+        for s, _ in d:
+            provided |= {s, '__imp_' + s}
+    if L.islands is not None:
+        provided |= getattr(L.islands, "defined", set())
+    if level >= 4:
+        result['restored'] = L.restore_resolvable(provided)
+        L.log('restored after the prune: %s' % result['restored'])
+    # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
+    edit_dir = os.path.join(out_dir, 'obj')
+    if os.path.isdir(edit_dir):
+        shutil.rmtree(edit_dir)
+    paths, edited = [], 0
+    for obj in L.objs:
+        if obj.edited():
+            p = os.path.join(edit_dir, obj.rel)
+            obj.write(p)
+            paths.append(p)
+            edited += 1
+        else:
+            paths.append(obj.path)
+    result['edited_objects'] = edited
+    alias_path = write_aliases(sorted(aliases.items()), os.path.join(out_dir, "aliases.obj"))
+    result['aliases'] = len(aliases)
+    libs = [os.path.join(args.msvc_root, rel) for rel in RUNTIME_LIBS]
+    libs += [os.path.join(args.msvc_root, 'SDK', 'Lib', lib) for lib in sorted({l for l in L.sv.import_libs.values() if l})]
+    libs += make_import_libs(L.sv.missing_imports(), os.path.join(out_dir, 'implib'))
+    res = os.path.join(out_dir, 'original.res')
+    result['resources'] = write_res(L.prog.img, res)
+    name = EXE if args.step == 'final' else 'step_%s.exe' % args.step
+    stem = os.path.splitext(name)[0]
+    options = list(LINK_OPTIONS) + ['/OUT:' + os.path.join(out_dir, name), '/MAP:' + os.path.join(out_dir, stem + '.map')]
+    if args.pdb:
+        options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
+    all_inputs = paths + generated + [alias_path, res] + libs
+    rsp = os.path.join(out_dir, stem + '.rsp')
+    with open(rsp, 'w', encoding='latin-1') as f:
+        f.write('\n'.join(options + ['"%s"' % p for p in all_inputs]) + '\n')
+    predicted = L.predicted_unresolved(provided)
+    result['predicted_unresolved'] = len(predicted)
+    result['missing_owner_addresses'] = len(L.missing)
+    result['addresses inside an original vftable'] = len(L.vft_run_refs)
+    result['placement ends that are not the original\'s'] = len(L.false_ends)
+    result['A1.4 aliases at a short vftable, given the original\'s bytes'] = L.realiased
+    if not args.no_link:
+        L.log('linking %d objects (%d edited) + %d generated ...' % (len(paths), edited, len(generated) + 1))
+        t1 = time.time()
+        code, text = run_tool('link', ['@' + rsp], os.path.join(out_dir, stem + '.log'))
+        unresolved, duplicates, count, codes = parse(text)
+        result.update(exit_code=code, link_seconds=round(time.time() - t1), lnk1120=count,
+                      unresolved=len(unresolved), lnk2005=len(duplicates), messages=dict(codes))
+        exe = os.path.join(out_dir, name)
+        if code == 0 and os.path.exists(exe):
+            result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image, getattr(L, 'pruned', []))
+            listed = [(obj.name_of(si), size) for a, (obj, si, size) in L.code_owner.items()]
+            with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:
+                in_map = {m.group(1) for m in map(MAP_LINE.match, f) if m}
+            kept = [(n, s) for n, s in listed if n in in_map]
+            result['listed_functions_in_image'] = dict(functions=len(kept), of=len(listed),
+                                                      bytes=sum(s for n, s in kept), of_bytes=sum(s for n, s in listed))
+    result['seconds'] = round(time.time() - L.t0)
+    report = {}
+    if os.path.exists(args.report):
+        with open(args.report, encoding='utf-8') as f:
+            report = json.load(f)
+    report[args.step] = result
+    details = dict(predicted_unresolved={k: [L.reach_path(n) for n in sorted(v)[:2]]
+                                         for k, v in sorted(predicted.items())[:500]},
+                   missing_owner={hx(a): sorted(v)[:3] for a, v in sorted(L.missing.items())[:3000]},
+                   duplicates=getattr(L, 'duplicate_report', [])[:3000],
+                   rebound=[[a, b, n] for (a, b), n in (L.rebound.most_common(500) if hasattr(L, 'rebound') else [])],
+                   imports_rebound=sorted([a, b, n] for (a, b), n in getattr(L, 'rebound', {}).items()
+                                          if a.startswith('__imp_')),
+                   literals_rebound=getattr(L, 'fake_literals', [])[:3000],
+                   fields=getattr(L, 'fields', [])[:3000],
+                   pruned=getattr(L, 'pruned', [])[:3000])
+    if not args.no_link:
+        details.update(unresolved=sorted(unresolved)[:3000],
+                       duplicate_definitions={k: sorted(v) for k, v in sorted(duplicates.items())[:3000]})
+    report[args.step + ' (details)'] = details
+    with open(args.report, 'w', encoding='utf-8') as f:
+        json.dump(report, f, indent=1)
+    L.log(json.dumps(result, indent=1))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

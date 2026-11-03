@@ -1,0 +1,541 @@
+From 269ce012af870cdbf82d1b6736ad3fb6c78eb2ec Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Tue, 3 Nov 2026 14:21:46 -0400
+Subject: [PATCH] Call the API each IAT slot imports (12 imports were called
+ under another name)
+
+The matcher compares an import call by the IAT slot's address, never by the name, so 15 bindings in 14
+units call an import under the name of another function: the source compiles to the same bytes, but a
+relink against the real import libraries imports the named function. Each call and local prototype now
+names the function the original's slot imports, and the unit's symbols map is renamed to match (same
+addresses):
+
+  bsgamesound      GetModuleHandleA        -> ole32!CoInitialize
+  archive, niavobject, blk_00ba0000_o2
+                   TryEnterCriticalSection, IsBadCodePtr -> InterlockedDecrement (a reference count release)
+  startmenu, main  GetForegroundWindow     -> GetActiveWindow
+  tesdatahandler, r500assembler
+                   lstrcpy                 -> lstrcpyA
+  tessaveloadgame  CoCreateGuid            -> GetSystemTime (a 16-byte SYSTEMTIME, not a GUID)
+                   GetSystemTime           -> GetLocalTime
+  blk_004a0000_od  GetComputerNameA        -> advapi32!GetUserNameA
+  blk_00a20000_od  lstrcpyA                -> CompareFileTime (declared with the old parameter types: the
+                                              unit's $SG literal numbering depends on them)
+  blk_00b00000_od  DestroyWindow           -> DeleteCriticalSection
+  blk_00c40000_od  DeleteObject            -> CloseHandle
+  blk_00ec0000_od  SetThreadPriorityBoost  -> binkw32!BinkPause
+
+build_and_match.py --only <each unit>: all 14 units still match byte for byte.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ build/units.json                              | 30 +++++++++----------
+ src/bsaudio/bsgamesound.cpp                   |  4 +--
+ src/bssystem/archive.cpp                      |  6 ++--
+ src/fallout/interface/menus/startmenu.cpp     |  6 ++--
+ src/fallout/misc/main.cpp                     | 10 +++----
+ src/fallout_shared/tesdatahandler.cpp         |  4 +--
+ src/fallout_shared/tessaveloadgame.cpp        |  8 ++---
+ .../corelibs/nimain/niavobject.cpp            |  4 +--
+ src/staging/blk_004a0000_od.cpp               |  4 +--
+ src/staging/blk_00a20000_od.cpp               |  6 ++--
+ src/staging/blk_00b00000_od.cpp               |  4 +--
+ src/staging/blk_00ba0000_o2.cpp               |  2 +-
+ src/staging/blk_00c40000_od.cpp               |  8 ++---
+ src/staging/blk_00ec0000_od.cpp               |  4 +--
+ src/unmapped/r500assembler.cpp                |  4 +--
+ 15 files changed, 53 insertions(+), 51 deletions(-)
+
+diff --git a/build/units.json b/build/units.json
+index 3e1811b..18b275a 100644
+--- a/build/units.json
++++ b/build/units.json
+@@ -2878,7 +2878,7 @@
+     "@__security_check_cookie@4": "0x00ec408c",
+     "_DAT_011f6d9c": "0x011f6d9c",
+     "_DAT_01202800": "0x01202800",
+-    "__imp__GetModuleHandleA@4": "0x00fdf454",
++    "__imp__CoInitialize@4": "0x00fdf454",
+     "_FUN_00ee81e0@12": "0x00ee81e0",
+     "_DAT_010a3b10": "0x010a3b10",
+     "?FUN_00aea590@C@@QAE_NHPBD@Z": "0x00aea590",
+@@ -28493,7 +28493,7 @@
+     "?FUN_00af96d0@FUN_00af9ba0_shell@@QAEHHI@Z": "0x00af96d0",
+     "?FUN_00af9bf0@S_af9@fnv_00afac20@@QAE_NHHPAH0H@Z": "0x00af9bf0",
+     "?FUN_00afa120@S_af9@fnv_00afac90@@QAE_NHHPAHHH@Z": "0x00afa120",
+-    "__imp__TryEnterCriticalSection@4": "0x00fdf1c4",
++    "__imp__InterlockedDecrement@4": "0x00fdf1c4",
+     "?g_memoryManager@fnv_00afcd10@@3VMemoryManager@1@A": "0x011f6238",
+     "?Allocate@MemoryManager@fnv_00afcd10@@QAEPAXI@Z": "0x00aa3e40",
+     "?g_memoryManager@fnv_00afcd40@@3VMemoryManager@1@A": "0x011f6238",
+@@ -121231,7 +121231,7 @@
+     "?iNumFilteredTrait@?1??FUN_007d9ee0@ListBox_Option@fnv_007d9ee0@@QAEIXZ@4HA": "0x011dacd4",
+     "?GetFloat@Tile@fnv_007d9ee0@@QAEMH@Z": "0x00a011b0",
+     "?DAT_01100f74@@3UDIGUID@@A": "0x01100f74",
+-    "__imp__GetForegroundWindow@0": "0x00fdf2fc",
++    "__imp__GetActiveWindow@0": "0x00fdf2fc",
+     "?DAT_01100aac@@3UDIDATAFORMAT@@A": "0x01100aac",
+     "?DAT_011daac0@fnv_007d0700@@3PAUSM7d6@1@A": "0x011daac0",
+     "?FUN_007d74f0@VObj@fnv_007d0700@@QAEXH@Z": "0x007d74f0",
+@@ -137056,7 +137056,7 @@
+     "?DAT_011f91a4@@3EA": "0x011f91a4",
+     "?FUN_004dc200@@YAHXZ": "0x004dc200",
+     "?FUN_004dc1f0@@YAHXZ": "0x004dc1f0",
+-    "__imp__GetForegroundWindow@0": "0x00fdf2fc",
++    "__imp__GetActiveWindow@0": "0x00fdf2fc",
+     "?FUN_00711e00@Controls@@QAEHXZ": "0x00711e00",
+     "?FUN_00703080@@YAXMM@Z": "0x00703080",
+     "?FUN_00706230@@YAXHH@Z": "0x00706230",
+@@ -230324,7 +230324,7 @@
+     "??0BSFile@@QAE@PBDW4OpenMode@NiFile@@I_N@Z": "0x00b00260",
+     "?runtimeFloatSettingDefault40@@3MB": "0x01019de0",
+     "?strcpy_s@@YAHPADIPBD@Z": "0x00406d30",
+-    "__imp__lstrcpy@8": "0x00fdf078",
++    "__imp__lstrcpyA@8": "0x00fdf078",
+     "__imp__lstrcatA@8": "0x00fdf074",
+     "??_C@_04OJHPINLC@?4tes?$AA@": "0x01019dd8",
+     "_memcpy": "0x00401460",
+@@ -262890,7 +262890,7 @@
+     "?Init@SaveHeader@@QAEXXZ": "0x008620f0",
+     "?Reset@SaveHeader@@QAEXXZ": "0x00856850",
+     "?Write@SaveHeader@@QAEXPAXPBXI@Z": "0x00857b50",
+-    "__imp__CoCreateGuid@4": "0x00fdf0e0",
++    "__imp__GetSystemTime@4": "0x00fdf0e0",
+     "?headerPlayer@@3PAUPlayerHeader@@A": "0x011dea3c",
+     "?GetFullName@PlayerHeader@@QAEPBDXZ": "0x0055d520",
+     "?GetLevel@PlayerHeader@@QAEGXZ": "0x0087f9f0",
+@@ -262898,7 +262898,7 @@
+     "?g_calendar@@3UCalendarHeader@@A": "0x011de7b8",
+     "?GetGameDaysPassed@CalendarHeader@@QAEIXZ": "0x00867de0",
+     "?GetHours@CalendarHeader@@QAENXZ": "0x00867da0",
+-    "__imp__GetSystemTime@4": "0x00fdf0d8",
++    "__imp__GetLocalTime@4": "0x00fdf0d8",
+     "?GetLoading@SaveHeader@@QAE_NXZ": "0x0047c850",
+     "?DAT_01202d98@@3PAUIOHeader@@A": "0x01202d98",
+     "?FUN_00c3e340@IOHeader@@QAEXXZ": "0x00c3e340",
+@@ -305522,7 +305522,7 @@
+     "??0ObjBase@@QAE@XZ": "0x00a5c200",
+     "??_7FUN_00a5aa20_cls@@6B@": "0x0109b00c",
+     "?Reset@Sub34@@QAEXXZ": "0x00a86bf0",
+-    "__imp__IsBadCodePtr@4": "0x00fdf1c4",
++    "__imp__InterlockedDecrement@4": "0x00fdf1c4",
+     "__real@7f7fffff": "0x01016970",
+     "??0B4E150SortAdjustNode@@QAE@I@Z": "0x00a5ecb0",
+     "??_7FUN_00b4e150@@6B@": "0x010a8f90",
+@@ -550472,7 +550472,7 @@
+     "_sprintf": "0x00ec623a",
+     "@__security_check_cookie@4": "0x00ec408c",
+     "?g_acB4A30ComputerName@@3PADA": "0x011c5fa0",
+-    "__imp__GetComputerNameA@8": "0x00fdf014",
++    "__imp__GetUserNameA@8": "0x00fdf014",
+     "$SG9714": "0x01019f08",
+     "?B4A30Log@@YAXPBDZZ": "0x0040fbe0",
+     "$SG9715": "0x0101ffa8",
+@@ -594263,7 +594263,7 @@
+     }
+    ],
+    "symbols": {
+-    "__imp__lstrcpyA@8": "0x00fdf06c",
++    "__imp__CompareFileTime@8": "0x00fdf06c",
+     "?DAT_00ff0000@@3HA": "0x00ff0000",
+     "?FUN_00a25410@InputManager@@QAEXH@Z": "0x00a25410",
+     "?DAT_011f35bc@@3GA": "0x011f35bc",
+@@ -603200,7 +603200,7 @@
+     "?DAT_010a48ac@@3HA": "0x010a48ac",
+     "?DAT_010a4880@@3HA": "0x010a4880",
+     "__imp__FreeLibrary@4": "0x00fdf07c",
+-    "__imp__DestroyWindow@4": "0x00fdf058",
++    "__imp__DeleteCriticalSection@4": "0x00fdf058",
+     "?g_memoryManager@@3UMemoryManager@@A": "0x011f6238",
+     "?Deallocate@MemoryManager@@QAEXPAX@Z": "0x00aa4060",
+     "?FUN_00b02860@FUN_00b02970@@QAEXXZ": "0x00b02860",
+@@ -611608,7 +611608,7 @@
+     "__ehhandler$??1FUN_00bb3790@@QAE@XZ": "0x00f2b791",
+     "??_7FUN_00bb3790@@6B@": "0x010b95c0",
+     "??1ShaderBase_bb37@@QAE@XZ": "0x00b71410",
+-    "__imp__TryEnterCriticalSection@4": "0x00fdf1c4",
++    "__imp__InterlockedDecrement@4": "0x00fdf1c4",
+     "__ehhandler$??1FUN_00ba0400@@UAE@XZ": "0x00f2a3b3",
+     "??_7FUN_00ba0400@@6B@": "0x010b7ec8",
+     "?Remove@Sub_ba@@QAEXIPAPAVElem_ba@@@Z": "0x00ba3aa0",
+@@ -619179,7 +619179,7 @@
+     "?FUN_0044dd60@ObjA@@QAEXXZ": "0x0044dd60",
+     "?DAT_010c1844@@3HA": "0x010c1844",
+     "__imp__FreeLibrary@4": "0x00fdf15c",
+-    "__imp__DeleteObject@4": "0x00fdf07c",
++    "__imp__CloseHandle@4": "0x00fdf07c",
+     "?DAT_010a0d24@@3HA": "0x010a0d24",
+     "?DAT_010c1854@@3HA": "0x010c1854",
+     "?FUN_00a7b300@FUN_00c43070_shell@@QAEXXZ": "0x00a7b300",
+@@ -655369,7 +655369,7 @@
+     "?BaseCleanup@FUN_00ec1ee0_cls@fnv_00ec1ee0@@QAEXXZ": "0x00ec1a90",
+     "?DAT_011f6238@fnv_00ec1ee0@@3VFUN_00ec1ee0_pool@1@A": "0x011f6238",
+     "?FUN_00aa4060@FUN_00ec1ee0_pool@fnv_00ec1ee0@@QAEXPAX@Z": "0x00aa4060",
+-    "__imp__SetThreadPriorityBoost@8": "0x00fdf3b0",
++    "__imp__BinkPause@8": "0x00fdf3b0",
+     "__imp___BinkPause_8@8": "0x00fdf3b0",
+     "?FUN_00ec1f40@FUN_00ec1f40Class@@QAEXXZ": "0x00ec1f40",
+     "?DAT_011f6238@fnv_00ec25e0@@3UFUN_00aa4060_Obj@1@A": "0x011f6238",
+@@ -661012,7 +661012,7 @@
+     "__imp__FindNextFileA@8": "0x00fdf068",
+     "__imp__FindClose@4": "0x00fdf064",
+     "@__security_check_cookie@4": "0x00ec408c",
+-    "__imp__lstrcpy@8": "0x00fdf078",
++    "__imp__lstrcpyA@8": "0x00fdf078",
+     "?g_011c3f74@@3UStartMenu@@A": "0x011c3f74",
+     "__imp__lstrcatA@8": "0x00fdf074",
+     "$SG2783": "0x01081a4c",
+diff --git a/src/bsaudio/bsgamesound.cpp b/src/bsaudio/bsgamesound.cpp
+index 9fb705b..f528aa2 100644
+--- a/src/bsaudio/bsgamesound.cpp
++++ b/src/bsaudio/bsgamesound.cpp
+@@ -611,7 +611,7 @@ void BSWin32Audio::Shutdown()
+ 
+ extern "C" char DAT_011f6d9c, DAT_01202800, DAT_011f6238;
+ extern "C" char DAT_010a3b10, DAT_010a3ae0, DAT_010a3a78, DAT_010a3a38, DAT_010a39f8, DAT_01100fa4;
+-extern "C" __declspec(dllimport) void* __stdcall GetModuleHandleA(const char*);
++extern "C" __declspec(dllimport) long __stdcall CoInitialize(void*);
+ extern "C" int __stdcall FUN_00ee81e0(int, void*, int);
+ extern "C" void* __cdecl FUN_00ec61c0(void*, int, unsigned);
+ struct Heap
+@@ -713,7 +713,7 @@ void C::SetWindow(int aiWindow)
+         return;
+     if (*(const unsigned char*)((Text*)&DAT_011f6d9c)->Get())
+     {
+-        GetModuleHandleA(0);
++        CoInitialize(0);
+         iResult = FUN_00ee81e0(0, &com, 0);
+         if (!FUN_00aea590(iResult, &DAT_010a3b10))
+             return;
+diff --git a/src/bssystem/archive.cpp b/src/bssystem/archive.cpp
+index e8be9e8..5c2ce76 100644
+--- a/src/bssystem/archive.cpp
++++ b/src/bssystem/archive.cpp
+@@ -1617,7 +1617,7 @@ int FUN_00afc400_shell::FUN_00afc400(int a, int b)
+     return 0;
+ }
+ 
+-extern "C" __declspec(dllimport) int __stdcall TryEnterCriticalSection(void* cs);
++extern "C" __declspec(dllimport) int __stdcall InterlockedDecrement(void* addend);
+ struct Inner
+ {
+     virtual void Slot0();
+@@ -1641,7 +1641,7 @@ void FUN_00afc720_shell::EnterInnerCriticalSection()
+     if (owner)
+     {
+         Inner* p = &owner->inner;
+-        if (!TryEnterCriticalSection(&p->field))
++        if (!InterlockedDecrement(&p->field))
+             p->Slot1();
+     }
+ }
+@@ -5351,7 +5351,7 @@ FUN_00afb520_cls::~FUN_00afb520_cls()
+             if (*pSp != 0)
+             {
+                 sub = (FUN_00afb520_sub*)((char*)(*pSp) + 0x158);
+-                if (TryEnterCriticalSection(&sub->unk08) == 0)
++                if (InterlockedDecrement(&sub->unk08) == 0)
+                 {
+                     sub->Slot1();
+                 }
+diff --git a/src/fallout/interface/menus/startmenu.cpp b/src/fallout/interface/menus/startmenu.cpp
+index 61cb29b..323cda7 100644
+--- a/src/fallout/interface/menus/startmenu.cpp
++++ b/src/fallout/interface/menus/startmenu.cpp
+@@ -2924,7 +2924,7 @@ unsigned int ListBox_Option::FUN_007d9ee0()
+ }  // namespace fnv_007d9ee0
+ 
+ struct HWND__;
+-extern "C" __declspec(dllimport) HWND__* __stdcall GetForegroundWindow();
++extern "C" __declspec(dllimport) HWND__* __stdcall GetActiveWindow();
+ struct DIGUID
+ {
+     unsigned long Data1;
+@@ -2981,12 +2981,12 @@ void MouseInputStandIn::RecreateDevice(bool abNonExclusive)
+         *(IDirectInputDevice8A**)((char*)this + 0x30) = pDevice;
+         if (abNonExclusive)
+         {
+-            hr = (*(IDirectInputDevice8A**)((char*)this + 0x30))->SetCooperativeLevel(GetForegroundWindow(), 2 | 4);
++            hr = (*(IDirectInputDevice8A**)((char*)this + 0x30))->SetCooperativeLevel(GetActiveWindow(), 2 | 4);
+             *(unsigned int*)((char*)this + 4) |= 8;
+         }
+         else
+         {
+-            hr = (*(IDirectInputDevice8A**)((char*)this + 0x30))->SetCooperativeLevel(GetForegroundWindow(), 1 | 4);
++            hr = (*(IDirectInputDevice8A**)((char*)this + 0x30))->SetCooperativeLevel(GetActiveWindow(), 1 | 4);
+             *(unsigned int*)((char*)this + 4) &= ~8;
+         }
+         switch (hr)
+diff --git a/src/fallout/misc/main.cpp b/src/fallout/misc/main.cpp
+index 492b64a..9161921 100644
+--- a/src/fallout/misc/main.cpp
++++ b/src/fallout/misc/main.cpp
+@@ -2490,7 +2490,7 @@ unsigned char FUN_008709f0()
+ }
+ 
+ struct HWND__;
+-extern "C" __declspec(dllimport) HWND__* __stdcall GetForegroundWindow();
++extern "C" __declspec(dllimport) HWND__* __stdcall GetActiveWindow();
+ struct Controls
+ {
+     int FUN_00711e00();
+@@ -2514,7 +2514,7 @@ struct FUN_00871d10_t
+ // @fnv 0x00871d10
+ bool FUN_00871d10_t::FUN_00871d10(int x, int y)
+ {
+-    if (GetForegroundWindow() != *(HWND__**)((char*)this + 8))
++    if (GetActiveWindow() != *(HWND__**)((char*)this + 8))
+         return false;
+     if (!InterfaceH::IsSaveLoadActive() || !FUN_007fdf30()->FUN_00711e00())
+         return false;
+@@ -6778,7 +6778,7 @@ int __stdcall FUN_0086a850(unsigned int param_1, unsigned int param_2, unsigned
+                         TranslateMessage(&message0);
+                         DispatchMessageA(&message0);
+                     }
+-                    if ((int)GetForegroundWindow() == gameWindow3 || ((Receiver86*)_DAT_011dea10)->FUN_00451530() ||
++                    if ((int)GetActiveWindow() == gameWindow3 || ((Receiver86*)_DAT_011dea10)->FUN_00451530() ||
+                         g_011deb30.FUN_00559450() || *g_011deed8.FUN_00408d60())
+                     {
+                         deviceStatus13 = FUN_0043c4b0()->FUN_004dc020()->TestCooperativeLevel();
+@@ -14291,7 +14291,7 @@ struct IDirectInput8A
+     virtual long __stdcall R();
+     virtual long __stdcall CreateDevice(const DIGuid&, IDirectInputDevice8A**, void*);
+ };
+-extern "C" __declspec(dllimport) void* __stdcall GetForegroundWindow();
++extern "C" __declspec(dllimport) void* __stdcall GetActiveWindow();
+ extern const unsigned char DAT_01100ebc[];
+ 
+ void* _fnv_zlib_memset(void*, int, unsigned int);
+@@ -14646,7 +14646,7 @@ int __stdcall FUN_00a24830(const DIDEVICEINSTANCEA* instance, void* context)
+     IDirectInputDevice8A* saved;
+     manager->input->CreateDevice(instance->guidInstance, &saved, 0);
+     IDirectInputDevice8A* device = saved;
+-    device->SetCooperativeLevel(GetForegroundWindow(), 6);
++    device->SetCooperativeLevel(GetActiveWindow(), 6);
+     device->SetDataFormat(DAT_01100ebc);
+     DIDEVCAPS* caps = &manager->caps[manager->count];
+     _fnv_zlib_memset(caps, 0, 0x2c);
+diff --git a/src/fallout_shared/tesdatahandler.cpp b/src/fallout_shared/tesdatahandler.cpp
+index 5d062bf..371c4be 100644
+--- a/src/fallout_shared/tesdatahandler.cpp
++++ b/src/fallout_shared/tesdatahandler.cpp
+@@ -4352,7 +4352,7 @@ void FUN_0046f090_shell::CallVirtualSlot6()
+ extern "C" int __cdecl memcmp(const void*, const void*, unsigned int);
+ 
+ extern "C" __declspec(dllimport) int __stdcall FindClose(void*);
+-extern "C" __declspec(dllimport) char* __stdcall lstrcpy(char*, const char*);
++extern "C" __declspec(dllimport) char* __stdcall lstrcpyA(char*, const char*);
+ extern "C" __declspec(dllimport) char* __stdcall lstrcatA(char*, const char*);
+ 
+ int strcpy_s(char*, unsigned int, const char*);
+@@ -4403,7 +4403,7 @@ bool FUN_00470ca0_t::OpenFile(char* ppath, char* pfilename, int accessmode, bool
+         filehandle = FindFirstFileA(szFilename, &Data);
+         if (filehandle == (void*)-1)
+         {
+-            lstrcpy(szFilename, directory);
++            lstrcpyA(szFilename, directory);
+             pExt = strchr(fileName, '.');
+             if (pExt)
+             {
+diff --git a/src/fallout_shared/tessaveloadgame.cpp b/src/fallout_shared/tessaveloadgame.cpp
+index 4dff124..3c13e1c 100644
+--- a/src/fallout_shared/tessaveloadgame.cpp
++++ b/src/fallout_shared/tessaveloadgame.cpp
+@@ -6505,8 +6505,8 @@ struct TimeHeader
+ {
+     unsigned short year, month, dayOfWeek, day, hour, minute, second, milliseconds;
+ };
+-extern "C" __declspec(dllimport) void __stdcall GetSystemTime(TimeHeader*);
+-extern "C" __declspec(dllimport) int __stdcall CoCreateGuid(void*);
++extern "C" __declspec(dllimport) void __stdcall GetLocalTime(TimeHeader*);
++extern "C" __declspec(dllimport) void __stdcall GetSystemTime(void*);
+ struct PixelHeader
+ {
+     virtual ~PixelHeader();
+@@ -6589,7 +6589,7 @@ void SaveHeader::WriteSaveHeader(void* file, const char* name)
+     Write(file, &revision, 1);
+     if (!unka8)
+     {
+-        CoCreateGuid(&unk98);
++        GetSystemTime(&unk98);
+         unka8 = revision;
+     }
+     Write(file, &unk98, 16);
+@@ -6607,7 +6607,7 @@ void SaveHeader::WriteSaveHeader(void* file, const char* name)
+         _c0 = BSStringLength(_h) + 1;
+     float _b = g_calendar.GetGameDaysPassed() + g_calendar.GetHours() / 24.0;
+     TimeHeader _n;
+-    GetSystemTime(&_n);
++    GetLocalTime(&_n);
+     unsigned int _image = 0;
+     int _ap = 256;
+     int _cb_ = 256;
+diff --git a/src/gamebryo2.2/corelibs/nimain/niavobject.cpp b/src/gamebryo2.2/corelibs/nimain/niavobject.cpp
+index 0d7e0b9..1ce1aea 100644
+--- a/src/gamebryo2.2/corelibs/nimain/niavobject.cpp
++++ b/src/gamebryo2.2/corelibs/nimain/niavobject.cpp
+@@ -1244,7 +1244,7 @@ void Obj00a5a900::FUN_00a5a900(NiStream& kStream)
+ }
+ }  // namespace fnv_00a5a900
+ 
+-extern "C" __declspec(dllimport) int __stdcall IsBadCodePtr(void* p);
++extern "C" __declspec(dllimport) long __stdcall InterlockedDecrement(long volatile* p);
+ 
+ struct ObjBase
+ {
+@@ -1304,7 +1304,7 @@ FUN_00a5aa20_cls::FUN_00a5aa20_cls()
+     Child* p = m_1c;
+     if (p != 0)
+     {
+-        if (!IsBadCodePtr(&p->m_04))
++        if (!InterlockedDecrement((long volatile*)&p->m_04))
+             p->v01();
+         m_1c = 0;
+     }
+diff --git a/src/staging/blk_004a0000_od.cpp b/src/staging/blk_004a0000_od.cpp
+index 3388c24..2bc4ae7 100644
+--- a/src/staging/blk_004a0000_od.cpp
++++ b/src/staging/blk_004a0000_od.cpp
+@@ -3057,7 +3057,7 @@ FUN_006815c0* __cdecl CreateElementArray(FUN_004b4910_Source* source)
+ 
+ // Log a heading and the machine's computer name.
+ 
+-extern "C" __declspec(dllimport) int __stdcall GetComputerNameA(char* lpBuffer, unsigned long* nSize);
++extern "C" __declspec(dllimport) int __stdcall GetUserNameA(char* lpBuffer, unsigned long* pcbBuffer);
+ extern "C" int __cdecl sprintf(char* pcBuffer, const char* pcFormat, ...);
+ 
+ void __cdecl B4A30Log(const char* pcFormat, ...);
+@@ -3071,7 +3071,7 @@ void __cdecl FUN_004b4a30(const char* pcHeading)
+ {
+     char acLine[264];
+     unsigned long ulSize = 260;
+-    if (GetComputerNameA(g_acB4A30ComputerName, &ulSize))
++    if (GetUserNameA(g_acB4A30ComputerName, &ulSize))
+     {
+         B4A30Log("%s", pcHeading);
+         sprintf(acLine, "Computer Name: %s", PrepareScriptMessage(g_acB4A30ComputerName, false));
+diff --git a/src/staging/blk_00a20000_od.cpp b/src/staging/blk_00a20000_od.cpp
+index 0a22677..1cbbd6a 100644
+--- a/src/staging/blk_00a20000_od.cpp
++++ b/src/staging/blk_00a20000_od.cpp
+@@ -65,12 +65,14 @@ unsigned int FUN_00a25d50_Class::GetField14278()
+     return *(unsigned int*)((char*)this + 0x14278);
+ }
+ 
+-extern "C" __declspec(dllimport) char* __stdcall lstrcpyA(char* dst, const char* src);
++// kernel32!CompareFileTime (the original's IAT slot), declared with the parameter types the earlier lstrcpyA guess
++// had: the string literal numbering of this unit ($SG...) depends on them.
++extern "C" __declspec(dllimport) char* __stdcall CompareFileTime(char* dst, const char* src);
+ 
+ // @fnv 0x00a25e00
+ char* __cdecl FUN_00a25e00(char* dst, char* src)
+ {
+-    return lstrcpyA(dst + 4, src + 4);
++    return CompareFileTime(dst + 4, src + 4);
+ }
+ 
+ struct FUN_00a24f10_Class
+diff --git a/src/staging/blk_00b00000_od.cpp b/src/staging/blk_00b00000_od.cpp
+index b42d041..1452410 100644
+--- a/src/staging/blk_00b00000_od.cpp
++++ b/src/staging/blk_00b00000_od.cpp
+@@ -313,7 +313,7 @@ FUN_00b01c20::~FUN_00b01c20()
+ extern int DAT_010a4880;
+ extern int DAT_010a48ac;
+ extern "C" __declspec(dllimport) void __stdcall FreeLibrary(void*);
+-extern "C" __declspec(dllimport) void __stdcall DestroyWindow(void*);
++extern "C" __declspec(dllimport) void __stdcall DeleteCriticalSection(void*);
+ 
+ struct FUN_00b01f00_class
+ {
+@@ -325,7 +325,7 @@ void FUN_00b01f00_class::DestroyAndFreeLibraries()
+ {
+     *(int*)this = (int)&DAT_010a4880;
+     FreeLibrary(*(void**)((char*)this + 0x270));
+-    DestroyWindow((void*)((char*)this + 0x54));
++    DeleteCriticalSection((void*)((char*)this + 0x54));
+     *(int*)this = (int)&DAT_010a48ac;
+     FreeLibrary(*(void**)((char*)this + 0xc));
+ }
+diff --git a/src/staging/blk_00ba0000_o2.cpp b/src/staging/blk_00ba0000_o2.cpp
+index adebafc..c650863 100644
+--- a/src/staging/blk_00ba0000_o2.cpp
++++ b/src/staging/blk_00ba0000_o2.cpp
+@@ -15628,7 +15628,7 @@ class LockMember_ba
+     ~LockMember_ba()
+     {
+         Lock_ba* pLock = m_pLock;
+-        if (pLock != 0 && !TryEnterCriticalSection(&pLock->cs))
++        if (pLock != 0 && !InterlockedDecrement((long volatile*)&pLock->cs))
+         {
+             pLock->v04();
+         }
+diff --git a/src/staging/blk_00c40000_od.cpp b/src/staging/blk_00c40000_od.cpp
+index e7cb2e9..20955e5 100644
+--- a/src/staging/blk_00c40000_od.cpp
++++ b/src/staging/blk_00c40000_od.cpp
+@@ -2357,16 +2357,16 @@ void FUN_00c42060_Class::SetArg(int arg)
+ 
+ extern int DAT_010c1844;
+ extern "C" __declspec(dllimport) void __stdcall FreeLibrary(void*);
+-extern "C" __declspec(dllimport) void __stdcall DeleteObject(void*);
++extern "C" __declspec(dllimport) int __stdcall CloseHandle(void*);
+ 
+ // @fnv 0x00c42f00
+ void __fastcall DestroyResources(void* thisPtr)
+ {
+     *(int*)thisPtr = (int)&DAT_010c1844;
+     FreeLibrary(*(void**)((char*)thisPtr + 4));
+-    DeleteObject(*(void**)((char*)thisPtr + 4));
+-    DeleteObject(*(void**)((char*)thisPtr + 0x1c));
+-    DeleteObject(*(void**)((char*)thisPtr + 0x10));
++    CloseHandle(*(void**)((char*)thisPtr + 4));
++    CloseHandle(*(void**)((char*)thisPtr + 0x1c));
++    CloseHandle(*(void**)((char*)thisPtr + 0x10));
+ }
+ 
+ extern int DAT_010a0d24;
+diff --git a/src/staging/blk_00ec0000_od.cpp b/src/staging/blk_00ec0000_od.cpp
+index 7e3749f..b682056 100644
+--- a/src/staging/blk_00ec0000_od.cpp
++++ b/src/staging/blk_00ec0000_od.cpp
+@@ -964,12 +964,12 @@ FUN_00ec1ee0_cls* FUN_00ec1ee0_cls::FUN_00ec1ee0(unsigned int auiFlags)
+ }
+ }  // namespace fnv_00ec1ee0
+ 
+-extern "C" __declspec(dllimport) int __stdcall SetThreadPriorityBoost(void* hThread, int fDisable);
++extern "C" __declspec(dllimport) int __stdcall BinkPause(void* bink, int pause);
+ 
+ // @fnv 0x00ec1fb0
+ void FUN_00ec1fb0_class::DisableThreadPriorityBoost()
+ {
+-    SetThreadPriorityBoost(reinterpret_cast<void*>(reinterpret_cast<int*>(this)[0]), 1);
++    BinkPause(reinterpret_cast<void*>(reinterpret_cast<int*>(this)[0]), 1);
+ }
+ 
+ extern "C" __declspec(dllimport) void __stdcall _BinkPause_8(void*, int);
+diff --git a/src/unmapped/r500assembler.cpp b/src/unmapped/r500assembler.cpp
+index df935d0..70187f2 100644
+--- a/src/unmapped/r500assembler.cpp
++++ b/src/unmapped/r500assembler.cpp
+@@ -17,7 +17,7 @@ void FUN_0085fbb0::Method_0085fbb0()
+     BSFile::~BSFile();
+ }
+ 
+-extern "C" __declspec(dllimport) char* __stdcall lstrcpy(char*, const char*);
++extern "C" __declspec(dllimport) char* __stdcall lstrcpyA(char*, const char*);
+ extern "C" __declspec(dllimport) char* __stdcall lstrcatA(char*, const char*);
+ struct FindData_t
+ {
+@@ -198,7 +198,7 @@ void SaveLoadList::LoadSaveFiles()
+                     if (list)
+                         DeleteAllItems();
+                     list = new SL;
+-                    lstrcpy(path, FUN_004dc110());
++                    lstrcpyA(path, FUN_004dc110());
+                     lstrcatA(path, PrepareScriptMessage(g_011c3f74.GetMenuTitle(), false));
+                     lstrcatA(path, "*.ess");
+                     handle = FindFirstFileA(path, (_WIN32_FIND_DATAA*)&findData);
+-- 
+2.41.0.windows.1
+

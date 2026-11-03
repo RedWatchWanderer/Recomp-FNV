@@ -121,14 +121,25 @@ def section_kind(sec):
     return 'other'
 
 
+STRING_LITERAL = re.compile(r'^(\$SG\d+$|\?\?_C@)')
+
+
 def extents(obj):
-    """{symbol index: bytes up to the next symbol of the same section (or its end)} for data symbols."""
+    """{symbol index: bytes up to the next symbol of the same section (or its end)} for data symbols. A string
+    literal ends at its terminator: the compiler pads each to 4 bytes, the original packs them (the 92-byte message
+    tesmodel.cpp places at 0x0101d020 is followed by the next string at 0x0101d07c, which a 96-byte extent cut to 4
+    bytes in the relink)."""
     out = {}
     for sec in obj.sections[1:]:
         syms = [s for s in sec.symbols if s.storage in (2, 3)]
         for i, s in enumerate(syms):
             nxt = next((t.value for t in syms[i + 1:] if t.value > s.value), len(sec.data))
-            out[s.index] = nxt - s.value
+            n = nxt - s.value
+            if STRING_LITERAL.match(s.name):
+                body = bytes(sec.data[s.value:nxt]).rstrip(b'\0')
+                wide = s.name.startswith('??_C@_1') or (len(body) >= 2 and not any(body[1::2]))
+                n = min(n, len(body) + ((len(body) & 1) + 2 if wide else 1))
+            out[s.index] = n
     return out
 
 

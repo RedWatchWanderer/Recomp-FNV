@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Plan A2.1: the code no unit compiles, copied from the owner's image into code.obj, and the initialiser table.
+
+tools/link.py binds every reference of the decomp's objects by original address. Some addresses hold code that no
+unit compiles and no library provides (docs/out_of_scope.md): 125 small game functions, 534 dynamic initialisers and
+286 atexit destructors the recipe does not list, the EH funclets of those, and NVAPI's lazily bound stubs. For
+milestones 1 and 2 they are provided the way tools/gen_globals.py provides data: their bytes are read from your image
+at build time and written into a COFF object, code.obj, outside the repository. Each such range is debt: source
+should replace it, and tools/out/code_islands.json lists every one.
+
+How a range of the original's code becomes movable:
+
+  islands      Each needed item of tools/out/out_of_scope.json (a function, initialiser, destructor, funclet, stub) is a
+               range; touching ranges merge into one island, and each island is one section .text$fnv<address>,
+               starting on a 16-byte boundary (INT3 before the first byte) so every byte keeps its alignment mod 16.
+  rel32        Branches are relative and have no base relocation, so each island is decoded (tools/x86_len.py) from
+               its first byte. A call or jump that leaves the island becomes a REL32 relocation to whatever the link
+               provides at the target (link.py's binding); one that stays inside needs nothing. A short branch that
+               leaves the island cannot be relocated: the island is refused. Decoding stops at a jump table (a base
+               relocation at an instruction boundary); the rest of the item must then be table entries or padding.
+  absolute     Every base relocation inside an island is a DIR32 relocation: to the island itself (section symbol +
+               offset), to code (link.py's binding, else another island, followed until nothing new turns up), or to
+               data (link.py arranges a name for every data address an island needs).
+  exports      Every address something outside the island refers to gets a public symbol _fnv_code_<address>, at
+               its offset: an island start or a point inside one.
+  init table   The original's C++ initialiser table (__xc_a..__xc_z) is reproduced slot for slot, zeros included: the
+               decomp's objects register only the initialisers they define (and a _variant twin registers 4,253 of
+               them a second time), while the original calls 17,725 game initialisers in one order. Slots before the
+               first runtime-library initialiser go to .CRT$XCT, the rest to .CRT$XCV; the runtime's own .CRT$XCU
+               contributions (3 libcpmt initialisers) sort between them, and their slots here are left zero.
+
+The objects' own .CRT$XC* entries are dropped by link.py (relocations deleted, fields zeroed: the CRT skips nulls).
+"""
+import bisect
+import collections
+import struct
+
+import coff_lib
+from gen_globals import CoffWriter, SYM_ABSOLUTE, align_flag
+from out_of_scope import hx
+from x86_len import decode_one, DecodeError
+
+ISLAND_ALIGN = 16
+CODE_FLAGS = 0x60000020          # CNT_CODE | MEM_EXECUTE | MEM_READ
+CRT_FLAGS = 0x40000040           # INITIALIZED_DATA | MEM_READ (+ alignment)
+CODE_CLASSES = ('unknown', 'initializer', 'atexit', 'eh', 'third-party')
+
+
+def code_name(a):
+    return '_fnv_code_%08x' % a
+
+
+class CodeIslands:
+    """resolve_code(v) -> (name, addend) when the link provides code at v another way, else None.
+    resolve_data(v) -> (name, addend) for a data address (link.py makes one exist), or None (left as a raw dword)."""
+
+    def __init__(self, sv, resolve_code, resolve_data, log=print, extra_items=()):
+        self.sv, self.prog, self.log = sv, sv.prog, log
+        self.resolve_code, self.resolve_data = resolve_code, resolve_data
+        # more code ranges an island may copy (the recipe's EH tails, for listed functions whose compiled EH differs)
+        self.extra = sorted(extra_items, key=lambda x: x[0])
+        self.extra_starts = [x[0] for x in self.extra]
+        self.items = {}             # item start -> (end, item)
+        self.exports = {}           # address -> name
+        self.why = {}               # item start -> first reason it is needed
+        self.pending = []
+        self.decoded = {}           # item start -> decode result
+        self.refused = {}           # item start -> reason
+        self.data_needs = set()     # data addresses islands point at
+        self.trap = None
+
+    # -- what is needed ---------------------------------------------------------------------------------------------
+    def item_at(self, a):
+        found = self.sv.scope_item(a)
+        if found and found[2]['cls'] in CODE_CLASSES and not (found[2]['cls'] == 'third-party'
+                                                               and 'nvapi' not in found[2]['provider']):
+            return found
+        i = bisect.bisect_right(self.extra_starts, a) - 1
+        if i >= 0 and self.extra[i][0] <= a < self.extra[i][1]:
+            return self.extra[i]
+        return None
+
+    def need(self, a, why):
+        """The name of code at a, from an island; None when no out-of-scope item holds a."""
+        found = self.item_at(a)
+        if not found:
+            return None
+        s, e, it = found
+        if s in self.refused:
+            return None
+        if s not in self.items:
+            self.items[s] = (e, it)
+            self.why[s] = why
+            self.pending.append(s)
+        self.exports.setdefault(a, code_name(a))
+        return self.exports[a]
+
+    def need_trap(self):
+        """A trap for references the link must satisfy but nothing can reach (INT3)."""
+        self.trap = '_fnv_unreachable'
+        return self.trap
+
+    def close(self):
+        """Decode pending items until every branch and pointer out of an island lands on something provided."""
+        while self.pending:
+            s = self.pending.pop()
+            e, it = self.items[s]
+            try:
+                self.decoded[s] = self._decode(s, e)
+            except DecodeError as ex:
+                self.refused[s] = str(ex)
+                continue
+            for kind, site, target in self.decoded[s]['outside']:
+                if self.sv.region(target) == 'text':
+                    if (self.resolve_code(target) is None
+                            and self.need(target, 'referenced by island %s' % hx(s)) is None):
+                        self.refused.setdefault(s, 'points at %s, which nothing provides' % hx(target))
+                elif kind == 'dir32':
+                    self.data_needs.add(target)
+
+    def _decode(self, s, e):
+        prog = self.prog
+        code = prog.read(s, e - s)
+        sites = set(prog.sites_in(s, e))
+        out = dict(internal=[], outside=[], rel32=[], table_from=None)
+        i = 0
+        while i < len(code):
+            if s + i in sites:          # a base relocation at an instruction boundary: a jump table from here
+                out['table_from'] = s + i
+                break
+            n, branch = decode_one(code, i)
+            for x in sites:
+                if s + i < x < s + i + n and x + 4 > s + i + n:
+                    raise DecodeError('a relocated dword straddles the instruction at %s' % hx(s + i))
+            if branch:
+                off, size = branch
+                field = s + i + off
+                disp = int.from_bytes(code[i + off:i + off + size], 'little', signed=True)
+                target = (s + i + n + disp) & 0xffffffff
+                if not s <= target < e:
+                    if size == 1:
+                        raise DecodeError('a short branch at %s leaves the island for %s' % (hx(s + i), hx(target)))
+                    out['outside'].append(('rel32', field, target))
+                    out['rel32'].append((field, target))
+            i += n
+        if out['table_from'] is not None:
+            for a in range(out['table_from'], e, 4):
+                if a not in sites and any(b != 0xcc for b in code[a - s:a - s + 4]):
+                    raise DecodeError('bytes after the jump table at %s are neither entries nor padding' % hx(a))
+        for x in sorted(sites):
+            v = prog.u32(x)
+            if v is None:
+                continue
+            if s <= v < e:
+                out['internal'].append((x, v))
+            else:
+                out['outside'].append(('dir32', x, v))
+        return out
+
+    # -- the object -------------------------------------------------------------------------------------------------
+    def islands(self):
+        """Merge touching items into islands: [(start, end, [item starts])]."""
+        out = []
+        for s in sorted(self.items):
+            if s in self.refused:
+                continue
+            e = self.items[s][0]
+            if out and out[-1][1] == s:
+                out[-1][1] = e
+                out[-1][2].append(s)
+            else:
+                out.append([s, e, [s]])
+        return out
+
+    def emit(self, path, init_table=None, thunks=()):
+        prog = self.prog
+        w = CoffWriter()
+        w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
+        stats = collections.Counter()
+        isl = self.islands()
+        starts = [x[0] for x in isl]
+        layout = []
+        for s, e, members in isl:
+            base = s & ~(ISLAND_ALIGN - 1)
+            data = bytearray(b'\xcc' * (s - base)) + bytearray(prog.read(s, e - s))
+            number, symindex = w.section('.text$fnv%08x' % s, CODE_FLAGS | align_flag(ISLAND_ALIGN), data, len(data))
+            layout.append((s, e, base, number, symindex, data, members))
+            stats['bytes'] += e - s
+
+        def island_of(v):
+            i = bisect.bisect_right(starts, v) - 1
+            if i >= 0 and v < isl[i][1]:
+                return layout[i]
+            return None
+
+        own = {}                        # names this object defines -> symbol index (never also an external)
+        for a, name in sorted(self.exports.items()):
+            lay = island_of(a)
+            if lay is None:
+                continue
+            own[name] = w.symbol(name, a - lay[2], lay[3], 0x20, 2)
+        if self.trap:
+            number, _ = w.section('.text$fnvtrap', CODE_FLAGS | align_flag(16), bytearray(b'\xcc' * 16), 16)
+            own[self.trap] = w.symbol(self.trap, 0, number, 0x20, 2)
+
+        def ref(name):
+            return own[name] if name in own else w.external(name)
+        self.unresolved = []
+        for s, e, base, number, symindex, data, members in layout:
+            for m in members:
+                d = self.decoded[m]
+                for x, v in d['internal']:
+                    struct.pack_into('<I', data, x - base, (v - base) & 0xffffffff)
+                    w.reloc(number, x - base, symindex, coff_lib.DIR32)
+                    stats['internal'] += 1
+                for kind, x, v in d['outside']:
+                    other = island_of(v)
+                    if other is not None:           # another island of this object: its section symbol + offset
+                        sym, addend = other[4], v - other[2]
+                    else:
+                        target = self.resolve_code(v) if self.sv.region(v) == 'text' else self.resolve_data(v)
+                        if target is None:
+                            self.unresolved.append((hx(x), hx(v)))
+                            continue
+                        sym, addend = ref(target[0]), target[1]
+                    if kind == 'rel32':
+                        struct.pack_into('<i', data, x - base, addend)
+                        w.reloc(number, x - base, sym, coff_lib.REL32)
+                        stats['rel32'] += 1
+                    else:
+                        struct.pack_into('<I', data, x - base, addend & 0xffffffff)
+                        w.reloc(number, x - base, sym, coff_lib.DIR32)
+                        stats['dir32'] += 1
+        for name, target in thunks:     # a game definition of a runtime name the runtime defines as "any" COMDAT:
+            data = bytearray(bytes.fromhex('e900000000'))   # linked before the libraries it wins; jmp to the game
+            number, _ = w.section('.text$fnvthunk', CODE_FLAGS | align_flag(16), data, len(data), comdat=2)
+            w.symbol(name, 0, number, 0x20, 2)
+            struct.pack_into('<i', data, 1, target[1])
+            w.reloc(number, 1, ref(target[0]), coff_lib.REL32)
+            stats['thunks'] += 1
+        if init_table:
+            for section, slots in init_table:
+                data = bytearray(4 * len(slots))
+                number, _ = w.section(section, CRT_FLAGS | align_flag(4), data, len(data))
+                for i, target in enumerate(slots):
+                    if target is None:
+                        continue
+                    name, addend = target
+                    struct.pack_into('<I', data, 4 * i, addend & 0xffffffff)
+                    w.reloc(number, 4 * i, ref(name), coff_lib.DIR32)
+                    stats['init_entries'] += 1
+        # what code.obj defines must not also be one of its own externals (a refused island defines nothing)
+        defined = {n for a, n in self.exports.items() if island_of(a) is not None}
+        defined |= ({self.trap} if self.trap else set()) | {n for n, _ in thunks}
+        for name in list(w.externals):
+            if name in defined:
+                raise SystemExit('gen_code: %s is both defined and referenced by code.obj' % name)
+        self.defined = defined
+        w.write(path)
+        stats['islands'] = len(isl)
+        stats['items'] = sum(len(x[2]) for x in isl)
+        stats['exports'] = len(self.exports)
+        return stats
+
+    def manifest(self):
+        rows = []
+        for s, e, members in self.islands():
+            for m in members:
+                end, it = self.items[m]
+                rows.append(dict(start=hx(m), end=hx(end), bytes=end - m, cls=it['cls'], provider=it['provider'],
+                                 needed_by=self.why.get(m), island=hx(s),
+                                 exports=[n for a, n in sorted(self.exports.items()) if m <= a < end]))
+        return rows

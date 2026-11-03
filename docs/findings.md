@@ -329,3 +329,55 @@ in `docs/undefined_symbols.md`; per-name data in `tools/out/undefined.json` and 
   - One class of the original is several classes in the objects. 1,096 of 1,970 placed type descriptors carry two or
     more names, one has 153, and 1,214 of 2,328 vftables do the same. A relink gives each name its own vftable and RTTI,
     and RTTI compares classes by name. So a `dynamic_cast` or `catch` fails across units that named a class differently.
+
+## 13. Linking by address (Track A2.1, milestone 1)
+
+From `tools/link.py` (details, the table per step and the debt in `docs/link.md`).
+
+- **The link succeeds**: 2,988 objects, the SP1 runtime and the import libraries give `FalloutNV_relink.exe` with 0
+  unresolved externals and 0 LNK2005 (from 5,993 and 5,199). The method is to bind every relocation by the original
+  address it stands for and rewrite copies of the objects so that link.exe's by-name resolution lands there.
+- **`/OPT:REF` does not shorten the list**: link.exe reports unresolved names even from COMDATs it later discards
+  (5,982 with and without). A relink has to work out what is reachable itself.
+- **What the matcher cannot see, and a link must**:
+  - 1,839 of 2,328 placed vftables are shorter in every object than the original's (34,726 slots): the decomp
+    declares fewer virtual functions than the class has. `PlayerCharacter`'s constructor stores a vftable of 1 slot
+    where the original's has 315. The matched constructor stores the right address, so it matches; the link uses the
+    original's vftable. Before that, 13,000 listed functions (3.5 MB) reachable only through those slots were dropped.
+  - 86,000 references reach one original variable under several names that different objects define (several
+    storages). The link makes them one.
+  - 17,725 C++ initialisers run at startup in the original; the objects register only the 6,266 their units list
+    (`generated/crt_callback_status.cpp` and friends are plain functions), and a `_variant` twin registers 4,253 a
+    second time. The original's table is reproduced from the image.
+  - 12 imports are called under the name of another API (`patches/0001-*`); image binding finds 3 more in code the
+    matcher does not compare (a decomp `FreeLibrary` where the original's funclet calls `CloseHandle`).
+  - 19 runtime names the original took from game code (operator new/delete: the game's allocator; 15 basic_string
+    and locale members), 2 listed functions that are libcmt's own code, 33 names two units list at different
+    addresses.
+  - Compiler-made pieces that compile differently from the original (EH tables and funclets, atexit destructors,
+    throw infos whose type omits its base classes) are taken from the image.
+  - **Literals that stand for something else**: the matcher masks relocated fields, so a unit can point at any
+    literal and still match. `GameSettingCollection`'s vftable is the string `"\x40\x4b\x40"` (the address of its
+    first slot, nitmapbase.cpp maps `$SG2541` to 0x0101212c); other 3-character strings stand for vftables and
+    function pointers; `1.1` stands where the original reads `0.01`, `200.0` for `256.0`, and message strings differ
+    in text. 126 references are bound to the original's data; the vftable string was the crash of the first four
+    launches.
+  - **Fields the decomp relocates differently**: 88 fields in 59 listed functions hold an address of the original as
+    a plain number (`BSFile::SetEndianSwap` stores function pointers as integers, the original relocates them), and
+    57 fields relocate what the original holds as a number (`DAT_00ffffff` for the mask 0x00ffffff, a string literal
+    for a constructor's colour argument 0x7e7e7e). Both match byte for byte; linked, the first keeps a stale address
+    and the second turns a number into an address. (48 of the 57 names were already absolute symbols from A1.4.)
+  - **Global objects are stubs**: 4,666 of the decomp's global objects are declared smaller than the original's
+    (4 bytes for a 12- to 28-byte `Setting`), and some are const where the original writes them. The matched
+    constructors write the whole object, so laid out by the declarations each overwrote its neighbours. The link
+    gives every writable variable an object defines at a known address (6,390) the original's layout.
+  - **Extents**: the compiler pads string literals to 4 bytes where the original packs them, and placed items
+    whose bytes differ (a longer vftable, another class name) do not end where the original's do; read as item
+    ends, they truncated copies of the original's strings (setting names lost their `:section`).
+- **The relink runs** (launch 11): all 17,725 initialisers, Steam and Direct3D initialisation, `WinMain` up to its
+  hardware check, which sends it to `FalloutNVLauncher.exe` (the original, run the same way, passes it). Eleven
+  launches each found one of the hazards above; `docs/link.md` has the table.
+- **Debt**: 87,977 bytes of code (1,993 items: initialisers, destructors, EH, 89 small functions) come from your
+  image through `code.obj`, and 6,102 more data names through `globals.obj`; `tools/out/code_islands.json` lists them.
+- **Reached**: 65,774 of 68,655 listed functions (10.80 of 11.46 MB) are in the image. The rest are not reachable
+  from WinMain, the initialiser table or the runtime in the relink.

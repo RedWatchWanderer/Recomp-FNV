@@ -72,6 +72,7 @@ class CoffWriter:
         self.strings = bytearray()
         self.string_at = {}
         self.externals = {}         # undefined external name -> symbol index
+        self.comdat = {}            # section number -> COMDAT selection
 
     def _string(self, s):
         if s not in self.string_at:
@@ -85,8 +86,12 @@ class CoffWriter:
         self.count += 1 + len(aux) // 18
         return index
 
-    def section(self, name, flags, data, size):
-        """Add a section (data None for uninitialised) and its section symbol; returns (number, symbol index)."""
+    def section(self, name, flags, data, size, comdat=None):
+        """Add a section (data None for uninitialised) and its section symbol; returns (number, symbol index).
+        comdat: a COMDAT selection (2 = any); the next symbol defined in the section must be its COMDAT symbol."""
+        if comdat:
+            flags |= coff_lib.IMAGE_SCN_LNK_COMDAT
+            self.comdat[len(self.sections) + 1] = comdat
         self.sections.append([name, flags, data, size, []])
         number = len(self.sections)
         index = self.symbol(name, 0, number, 0, 3, bytes(18))   # aux filled in at write time
@@ -133,7 +138,7 @@ class CoffWriter:
                     body += struct.pack('<IIH', off, sym, typ)
             headers.append(struct.pack('<8sIIIIIIHHI', self._name8(name, section=True), 0, 0, size, raw_ptr, rel_ptr, 0,
                                        min(nrel, 0xffff) if nrel <= 0xffff else 0xffff, 0, flags))
-            aux_for[symindex] = struct.pack('<IHHIHBBH', size, min(nrel, 0xffff), 0, 0, 0, 0, 0, 0)
+            aux_for[symindex] = struct.pack('<IHHIHBBH', size, min(nrel, 0xffff), 0, 0, 0, self.comdat.get(number, 0), 0, 0)
         symtab = bytearray()
         index = 0
         for name, value, section, typ, storage, aux in self.symbols:
@@ -248,9 +253,11 @@ class Generator:
         sv, prog = self.sv, self.prog
         ranges = {}                 # start -> [end, kind, origin]
         covered = []                # sorted starts, for lookups while the closure runs
-        # every named address first: a pointer reaching one must not claim it with the tighter pointer bound
-        named = [(a, 'name') for a in sorted({int(r['address'], 16) for r in self.storage}, reverse=True)]
-        pointed = []
+        # every named address first: a pointer reaching one must not claim it with the tighter pointer bound (a row
+        # marked pointer_root is an address only a pointer reaches, named for another object: the pointer bound)
+        named = [(a, 'name') for a in sorted({int(r['address'], 16) for r in self.storage if not r.get('pointer_root')},
+                                             reverse=True)]
+        pointed = [(int(r['address'], 16), 'pointer') for r in self.storage if r.get('pointer_root')]
         dinput = [(s, e, it) for s, e, it in sv.scope_items if it['cls'] == 'third-party' and 'nvapi' not in it['provider']]
         self.code_targets = {}      # placeholder code name -> address
         self.raw_pointers = []      # sites left unrelocated (target outside every section)
@@ -398,7 +405,8 @@ class Generator:
                 if target is not None:
                     sym, addend = w.external(target[0]), target[1]
                     if self.target_address.setdefault(target[0], v - addend) != v - addend:
-                        raise SystemExit('%s stands for two original addresses' % target[0])
+                        raise SystemExit('%s stands for two original addresses (%s and %s, pointer at %s)' % (
+                            target[0], hx(self.target_address[target[0]]), hx(v - addend), hx(s)))
                 elif i is not None:
                     tnum, tsym, tbase = island_sym[i]
                     sym, addend = tsym, v - tbase

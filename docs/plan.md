@@ -116,10 +116,21 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
         duplicates are A2's.
 
 ### A2. First link
-- [ ] Write `tools/link.py`: order objects per A1, link with `link.exe` from VC9 SP1 against the CRT
+- [x] Write `tools/link.py`: order objects per A1, link with `link.exe` from VC9 SP1 against the CRT
       libs, `/BASE:0x400000 /SUBSYSTEM:WINDOWS /LARGEADDRESSAWARE` as the original (confirm from the PE
       header), plus the original `.res`. Goal #1 is a PE whose `.text` matches byte for byte —
       `tools/compare_builds.py` logic can be reused for the whole-image diff.
+      Done 2026-11-03 as **milestone 1 (links)**, per the milestone order above; byte identity is the next two items
+      (milestone 3). `python tools/link.py` links all 2,988 objects into `C:\fnv-toolchain\link\FalloutNV_relink.exe`
+      with **0 unresolved externals and 0 LNK2005** (from 5,993 and 5,199), `link.exe` exit 0, in about 2 minutes.
+      The header confirms the original has no LARGE_ADDRESS_AWARE: the link uses `/LARGEADDRESSAWARE:NO`, plus
+      `/FIXED:NO /DYNAMICBASE:NO /NXCOMPAT:NO /SAFESEH:NO`, entry `_WinMainCRTStartup`, the stock SP1 runtime and a
+      `.res` rebuilt from your image. How, the table per step, the debt and the hazards: `docs/link.md`; findings
+      section 13. The first source patch is `patches/0001-*` (12 imports called under another API's name; the 14
+      units still match). Eleven launches (`tools/launch_probe.py`) took it from a crash in the first initialiser to
+      all 17,725 initialisers, Steam and Direct3D start-up and `WinMain` up to its hardware check, which sends the
+      relink to `FalloutNVLauncher.exe` (the original passes it): the first lead for milestone 2. Not yet: the layout
+      (`/ORDER`), and booting (milestone 2).
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
