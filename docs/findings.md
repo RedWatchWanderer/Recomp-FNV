@@ -420,11 +420,19 @@ From `tools/launch_probe.py` runs of the relink and of your plain image side by 
   never hands over (no Direct3D, nothing of the game, in 45 s), so the earlier "the original passes the hardware
   check" had not run the game. A copy of the plain image with the real entry point (0x00ecc4db) in its header runs
   under the debugger; it is made next to the image, outside the repository.
-- **Both images run the same path deterministically**: the same heap addresses (a string's buffer at 0x0e00d0e0 in
-  both), the same stack addresses, the same order of start-up. So the first difference between two traces of the
-  same call site is the bug, and two techniques found every one: compare a function's call targets and data
-  references between the images (translated through the link map), then trace its call sites with a dump of the
-  local that goes wrong.
-- **Where it stands** (launch 29, the 15th since the hardware check, so the run stopped there): WinMain loads your
-  data files, and `TESQuest::InitItem` faults copying a script's variable list whose pointer is 0x32e3d (3.5 s).
-  The main loop is about 50 lines of WinMain further on.
+- **Both images run the same path, in the same order**: early in start-up, under the same probe settings, even
+  the heap and stack addresses agree (a string's buffer at 0x0e00d0e0 in both). That does not hold in general: the
+  heap layout shifts with the probe's own timing (each trace point slows a thread), so later objects move from run
+  to run and a heap address from one run must not be used in another. Line records up by order instead, or arm a
+  watchpoint inside the run (`--watch-arm`). The first difference between two traces of the same call site is the
+  bug, and these techniques found every one: compare a function's call targets and data references between the
+  images (translated through the link map), trace its call sites with a dump of the local that goes wrong, and
+  watch the byte that differs to name its writer.
+- **The decomp's class hierarchies are not the original's** (launch 33): of the 2,333 vftables the recipe places,
+  44 point to a hierarchy equal to the original's. A cross-cast such as `dynamic_cast<TESScriptableForm*>(form)`
+  needs the form's real bases; on the decomp's `TESQuest` (`QuestBase` where the original has `TESForm`) it returns
+  NULL, so reloading an overridden quest never reset its script component. The options are in `docs/link.md`,
+  "Decision needed".
+- **Where it stands** (launch 33): WinMain loads your data files; an overridden quest keeps a raw script ID
+  because the cross-cast above fails, and `TESQuest::InitItem` reads through it (3.5 s). The main loop is about 50
+  lines of WinMain further on.

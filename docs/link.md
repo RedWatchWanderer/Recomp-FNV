@@ -231,7 +231,9 @@ Launches 1-11 are milestone 1's; 12 on are milestone 2's.
 | 24-26 | same | the access violation it converts: `FindMITargetTypeInstance` reads a NULL base class descriptor walking `BGSTextureSet`'s hierarchy, whose `TESObject` entry points to `AED0Model`'s hierarchy (1 base) | RTTI records placed by following the original's pointers from a vftable a unit names under another class | RTTI records own an address only with the original's bytes (1,467) |
 | 27 | + RTTI records | null write in `CopyFrom` (0x00ae7990) on a sound thread at 3.9 s, called by the audio manager (`FUN_00adbb30`) with no message slot | the pool is empty and may not grow: in the original it holds 256 messages before its first use. The audio manager is the function-local static `sInstance` of `FUN_00ad9060`, in the relink a 1-byte static at an odd address whose constructor overwrote its guard | static variables get the original's layout too (486) |
 | 28 | same | main thread traced: `FUN_00866ff0` (WinMain, about 50 lines before the main loop) at 2.45 s; the crash comes first | | |
-| 29 | + statics | no sound crash; the main thread loads your data files (`TESDataHandler::LoadDataFiles`) and faults at 3.5 s in `CopyVariableList` (0x005ac020), called from `TESQuest::InitItem`: the script's variable list pointer is 0x32e3d | | open: the 15th launch since the last new stage, so the run stopped here |
+| 29 | + statics | no sound crash; the main thread loads your data files (`TESDataHandler::LoadDataFiles`) and faults at 3.5 s in `CopyVariableList` (0x005ac020), called from `TESQuest::InitItem`: the script's variable list pointer is 0x32e3d | | see 30-33 |
+| 30-31 | same, and the original | aligned by order, the 165th `CopyVariableList` gets Script 0x28050f60 in the original and 0x00032df1, a raw form ID, in the relink | | |
+| 32-33 | same, and the original (with a write watchpoint armed in the run) | the quest is loaded twice (an override). `TESScriptableForm::InitItem` resolves the ID only while its flag (+8) is 0, then sets it. In the original the reload clears the flag: `ConstructObject` → `TESQuest::ClearData` → `ClearFormData` → `FormComponentArray::InitializeFromForm` collects the form's components by `dynamic_cast` and resets each. In the relink `dynamic_cast<TESScriptableForm*>(quest)` returns NULL | the relink's `TESQuest` hierarchy is the decomp's (class `FUN_0060c4b0`, `QuestBase` where the original has `TESForm`), so the cast's source type is not in it; only 44 of 2,333 placed vftables point to the original's hierarchy | open: decision below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
 
@@ -263,9 +265,8 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
 
 - **The hardware check** (launch 11): resolved, launch 14. The adapter check was right; `_stricmp` was `_wcscoll`.
 - **The audio manager** (launch 27): resolved, launch 29 (a function-local static of 1 byte).
-- **Loading the data files** (launch 29): `TESQuest::InitItem` copies a script's variable list whose pointer is
-  0x32e3d; open. The calls of `CopyVariableList` match the original's, so the list itself (built while the script
-  forms load) is where to look, with A/B traces of the first quest's script in both images.
+- **Loading the data files** (launches 29-33): an overridden quest keeps a raw script ID because
+  `dynamic_cast<TESScriptableForm*>` fails on the relink's `TESQuest` hierarchy; open, see "Decision needed" below.
 - **What the matcher cannot see.** Every launch failure so far was the same kind of thing: the matcher compares code
   with relocated fields masked, so the decomp can name any symbol at a relocated field (a string for a vftable, a
   4-byte stub for a 28-byte object, a const for a written variable, an alias to a vftable of 1 slot), and only a
@@ -302,6 +303,35 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
 - **Layout**: nothing is at its original address; anything that relies on addresses (the game's own pointer
   arithmetic across variables, hard-coded addresses in scripts or plugins such as NVSE) will not work until milestone
   3.
+
+## Decision needed: the classes' RTTI hierarchies (launch 33)
+
+**What fails.** A quest overridden by a later plugin is cleared before it loads again: `TESQuest::ClearData` →
+`ClearFormData` → `FormComponentArray::InitializeFromForm`, which fills 38 slots with `dynamic_cast<TESAIForm*>(form)`,
+`dynamic_cast<TESScriptableForm*>(form)` and so on, then resets each component. A cross-cast like that must find
+both the source type (`TESForm`, at the form's offset 0) and the target in the complete object's hierarchy, by
+descriptor address or, failing that, by name. The relink's vftables point to the decomp's hierarchies: for
+`TESQuest` that is class `FUN_0060c4b0` with `QuestBase` where the original has `TESForm`, and the descriptor the
+code passes for `TESForm` is in none of its entries. The cast returns NULL, the script component keeps its "resolved"
+flag, the reload's raw script ID is never resolved, and `CopyVariableList` reads through it.
+
+**How wide.** Of the 2,333 vftables the recipe places, 44 point to a hierarchy that is the original's (same bases,
+offsets, and each descriptor the relink's owner of the original's); 1,050 have another number of bases, 772 the same
+number with other descriptors or offsets, 467 cannot be compared (no locator in one image). Any `dynamic_cast` or
+`catch` across classes can fail or answer wrongly; the decomp declares hierarchies its own way per unit.
+
+**Options.**
+
+| option | what | cost | identity |
+|---|---|---|---|
+| **A** (recommended) | every placed vftable's locator slot (`vftable[-1]`) points to a copy of the original's locator, hierarchy, base class arrays and descriptors (globals.obj, from your image); their type-descriptor pointers bind by original address to the descriptor the game's code already passes to `dynamic_cast` and `catch` | 8,618 records (2,400 locators, 2,294 hierarchies, 1,428 base class arrays, 2,496 base descriptors), about 180 KB of RTTI metadata from your image, as data debt; one rule in `link.py`; one relink | descriptors unchanged (one owner per original descriptor address); every placed class gets the original's hierarchy. Code reached only by name that uses its own descriptors keeps mismatching, as today |
+| B | A, narrowed to the records whose pointers do not reach what the original's reach (a recursive check) | fewer copies, but the scan says most hierarchies differ, so little saved; a more involved rule | as A |
+| C | source patches giving each class the original's bases | thousands of units, each re-matched; beyond the 20-unit guard | the decomp's classes become the original's |
+| D | leave RTTI; patch the casts that fail, one by one | hundreds of call sites, found one launch at a time | unchanged |
+
+A extends what the link already does for the 1,839 vftables every object emits too short (the original's vftable,
+locator included) to every placed vftable. It is data from your image beyond a single record and changes how classes
+are described repo-wide, so it waits for the manager's decision.
 
 ## Files
 

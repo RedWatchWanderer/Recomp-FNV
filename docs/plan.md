@@ -144,9 +144,10 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       Stopped 2026-11-03 after launch 29, the 15th since the last new stage (brief's limit): **past the hardware
       check** (it was right; the game's `_stricmp` ran `_wcscoll`, an A1.3 misidentification, now chosen by
       evidence), then four link rules (read-only constants, pointers inside an item, RTTI records, static variables).
-      WinMain now loads your data files; the open stop is `TESQuest::InitItem` copying a script variable list whose
-      pointer is 0x32e3d (`CopyVariableList` 0x005ac020), about 50 lines of WinMain before the main loop. The probe
-      runs your original too (through a real-entry copy outside the repo) and names points in both images.
+      WinMain now loads your data files; the open stop (launches 29-33) is an overridden quest whose script ID stays
+      raw because `dynamic_cast` fails on the decomp's class hierarchies (only 44 of 2,333 placed vftables have the
+      original's): a repo-wide RTTI decision is waiting for the manager (`docs/link.md`, "Decision needed"). The
+      probe runs your original too (through a real-entry copy outside the repo) and names points in both images.
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
