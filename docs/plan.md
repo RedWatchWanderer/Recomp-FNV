@@ -1,0 +1,143 @@
+# Plan
+
+Two tracks. **Track A comes first (owner's decision, 2026-11-03):** a plain rebuild that boots, and the
+scripts + docs that let anyone with a legal copy repeat it. Track B (spellcasting) follows in a separate chat
+as patches on top of that rebuild, because then its later phases are ordinary C++ work. Check items off here
+as they land; add notes under each phase rather than rewriting history.
+
+Rebuild-kit milestones for Track A, in order (each one is demonstrable on its own):
+1. **Links.** `tools/link.py` turns the 2,988 matched objects + the SP1 CRT libraries into a PE with no
+   unresolved symbols (storage for the extern-only globals generated from the user's own image).
+2. **Boots.** That PE reaches the main menu and loads a save. Correctness per function is already proven by
+   the matcher; this milestone proves the data, initialisers and out-of-scope code are right.
+3. **Byte-identical.** `.text` (then the whole image) equals the user's plain image, so a modified build
+   differs only where we changed source. Layout work (`/ORDER`, section ordering) lives here.
+4. **Shareable.** `docs/rebuild.md`: a third party with their own copy runs `setup.ps1`,
+   `tools/get_compilers.ps1`, `tools/dump_image.py` (Steam) or their GOG exe, `build_and_match.py`,
+   `tools/link.py`, and boots the result. We never distribute the image, objects or the executable.
+
+## Track A — relink the decomp into a bootable executable (nobody has done this yet)
+
+### A0. Toolchain on Windows
+- [x] Clone upstream: `setup.ps1` (puts it in `./fnv_decomp`). Done 2026-11-03, shallow clone at upstream `87eb937` (2026-11-02).
+- [x] Install VC++ 2008 Express SP1 from Microsoft's ISO (SHA-256
+      `6d3b5eedfa461969c5d645871b53002d162a2e238486900d2fdf71774d53fb91`, URL in
+      `fnv_decomp/.github/ci/compilers.sh`). Also RTM (`632318ef...`) and VC 2005 SP1 / Feb-2007 SDK
+      (`f544c8ec...`). Native Windows: no Wine needed; set `FNV_MSVC9_ROOT`, `FNV_MSVC9_RTM_ROOT`,
+      `FNV_MSVC8_ROOT` per README "Build and compare".
+      Done 2026-11-03 with `tools/get_compilers.ps1` (7-Zip + `msiexec /a`, no installer). All three unpacked
+      trees reproduce the CI digests in `match.yml` exactly (sp1 `8d83bb2b…`, rtm `3ac1c851…`, vc8 `53f5254e…`),
+      so they are byte-for-byte what CI builds with. `cl` reports 15.00.30729.01 / 15.00.21022.08 /
+      14.00.50727.762. Roots in `C:\fnv-toolchain\{sp1,rtm,vc8}`, stored as User env vars
+      (`tools/toolchain_env.ps1 -Persist`); ISOs kept in `C:\fnv-toolchain\iso`. `miscstats.cpp`,
+      `magiccaster.cpp`, one rtm unit and the vc8 unit compile with the recipe's exact commands (the half of the
+      check that needs no image).
+- [x] Extract the plain `FalloutNV.exe` from your own Steam copy (it is encrypted on disk; the game must
+      be running to capture a plain image — the README refuses to document this, so handle it yourself
+      and keep the file out of every repo). Verify: `python fnv_decomp/tools/build_and_match.py --image
+      <exe> --only miscstats` → MATCH.
+      Done 2026-11-03 with `tools/dump_image.py`. Confirmed first: the installed Steam file is 1.4.0.525 but
+      its `.text` has entropy 8.00 and fails the fingerprint check 0/16; an extra `.bind` section holds the
+      Steam stub and the entry point. All other sections are plain. The tool waits for the running game,
+      reads the 16 probes from the process until they match (16/16 after the stub ran), then splices the
+      in-memory `.text` (SizeOfRawData bytes) into a copy of the file. Output lives in
+      `C:\fnv-toolchain\image\` (outside every repo). miscstats: 5 of 5 functions, 496 of 496 bytes MATCH.
+- [x] Full build once: `build_and_match.py --image <exe>` (≈2,988 units, slow). Expect exit 0. Save
+      `results.json` outside the repo.
+      Done 2026-11-03: exit 0 in **170 s** with the default 8 jobs on this 16-thread machine (the whole tree is
+      cheap to rebuild; it costs no tokens). 2,988 units ok; functions 68,667/68,667; bytes 11,458,254/11,458,254;
+      EH tails 1,954/1,954. Results in `C:/fnv-toolchain/results/full.json` + `full.log` (outside the repo).
+      This is the baseline every patch in `patches/` is measured against.
+
+Notes (2026-11-03, first setup on the owner's Windows 11 machine):
+- Compiler ISOs (SP1 785 MB, RTM 938 MB, Feb-2007 SDK 1.24 GB) are fetched by `tools/get_compilers.ps1`, which
+  mirrors `fnv_decomp/.github/ci/compilers.sh` with 7-Zip + `msiexec /a` (administrative install = extract only,
+  no system changes). Two Windows-specific wrinkles it handles: the VS MSIs want loose files (`vcredist_x86.exe`,
+  `vcredistmin_x86.exe`) next to them that live in `WCU\` on the disc (msiexec error 1308; msitools silently
+  skips them), and an administrative install lays files out under *source* folder names (`Vc7`, not `VC`), which
+  is what the `VC:Vc7` in the upstream script refers to.
+- Fallout: New Vegas (appid 22380) is installed in `E:\SteamLibrary` (installed 2026-11-03, 9.9 GB,
+  FalloutNV.exe 1.4.0.525, Steam-encrypted `.text`; see the capture note above).
+- Python on PATH is 3.8.2; `setup.ps1` warns 3.10+ but the tools parse and `--help` runs on 3.8. Install
+  3.12 only if a real failure appears.
+- Ghidra 12.1.4 + portable Temurin JDK 21 unpacked by `tools/get_ghidra.ps1` into `%USERPROFILE%` (no
+  installer, nothing on PATH). Dot-source `tools/ghidra_env.ps1`, then `analyzeHeadless.bat` works.
+
+### A1. Inventory what the link step needs (doable without the exe)
+- [x] From `fnv_decomp/build/units.json`: list every unit, its object name, compiler, and the address
+      range of its functions → derive the original section order (`.text` is laid out in link order;
+      sort units by lowest function address). Done 2026-11-03: `tools/linkorder.py` → `tools/out/linkorder.json`.
+      **The premise failed**: units are not contiguous (17,997 runs for 2,988 units); see findings §9. The
+      inventory records the runs instead, and A2 should use `/ORDER:@file` built from the recipe's addresses.
+- [x] Dump the original PE's section table, import table, export table, resources and `.rdata`/`.data`
+      extents (Ghidra or `pefile`). Record in `tools/linkinfo.json`. Done 2026-11-03: `tools/pe_info.py` (own
+      parser, no pefile) → `tools/out/linkinfo.json` (gitignored). Facts in findings §10: linker 9.0, linked
+      2011-07-01, `/FIXED:NO` without `/DYNAMICBASE`, no LOAD_CONFIG, 17 DLLs / 280 imports, PDB path kept.
+- [ ] Enumerate what is **out of scope** (the ~2% the project excludes): CRT functions, compiler
+      helpers (`__ehhandler`, `_SEH_prolog`, `memcpy` intrinsics), thunks, padding. These must come from
+      the MSVC 2008 SP1 CRT libs (`libcmt.lib`, `libcpmt.lib`) and the linker, not from source. List
+      every out-of-scope address and what provides it.
+- [ ] Identify data the source declares `extern` but never defines (the `DAT_xxxxxxxx` globals).
+      These live in `.data`/`.rdata` in the original; for a relink they need definitions, and for
+      byte-identity they need the original initial values — which are game data we can't copy. Decide:
+      (a) a generated `globals.cpp` with zeroed/declared storage for a non-matching but bootable build,
+      or (b) a script that extracts initializers from the user's own exe at build time (keeps the repo
+      clean; mirrors the fingerprint-check philosophy). Prefer (b).
+      Survey done 2026-11-03 (findings §9): 5,648 extern-only `DAT_` names, 6,693 defined, 455 defined without
+      a declaration; the recipe's `symbols` maps hold the data-range addresses. Still to do: the generator
+      itself (`tools/gen_globals.py`) once the exe is available for initial values.
+
+### A2. First link
+- [ ] Write `tools/link.py`: order objects per A1, link with `link.exe` from VC9 SP1 against the CRT
+      libs, `/BASE:0x400000 /SUBSYSTEM:WINDOWS /LARGEADDRESSAWARE` as the original (confirm from the PE
+      header), plus the original `.res`. Goal #1 is a PE whose `.text` matches byte for byte —
+      `tools/compare_builds.py` logic can be reused for the whole-image diff.
+- [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
+      (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
+- [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
+
+### A3. Make the source semantically correct, not just byte-correct
+- [ ] Boot the identical relink (sanity).
+- [ ] Make one harmless change (add a `Warning()` in `OnActorValueStageChange`) and relink. Boot.
+      Everything that breaks is a hidden hardcoded assumption (raw offsets like `((int*)p)[1]`, fixed
+      sizes, `unkXX` padding). Fix them unit by unit; keep each fix as a patch in `patches/`.
+- [ ] Add a debug build configuration (`/Od /Zi`) — the first time this engine has ever had one.
+
+## Track B — spellcasting & spellcrafting
+
+### B1. Data only (GECK + NVSE scripts), proves the pipeline — do this first
+- [ ] Pick 6–10 archetypes to test: Paralysis, Frenzy, Calm, Invisibility, Light, Detect Life,
+      Damage Health (value modifier), Telekinesis, Summon Creature, Reanimate. Make a SPEL for each with
+      Target delivery and a projectile form using `MagicBoltProjectile`-style settings.
+- [ ] Hotkey casting via an NVSE script: `Cast <spell> <crosshairRef>` / `CastImmediateOnSelf`.
+- [ ] Spare actor value as Magicka with a regen script; cost deducted on cast.
+- [ ] Record which dormant archetypes work, half-work, or crash → `docs/archetypes.md`.
+- [ ] Lore wrapper decision: psykers / Big MT tech / holograms.
+
+### B2. Native casting (NVSE plugin, `plugin/`)
+- [ ] Hook a keybind → `MagicCaster::CastSpellAtTarget(spell, target, false)` using the signatures and
+      `SpellItem`/`MagicTarget` layouts from `fnv_decomp/include/`.
+- [ ] Magicka cost in the same call; placeholder animation (grenade throw).
+- [ ] Expose `CalcEffectCost` to scripts (call 0x6490b0 directly) so the GECK side can price spells.
+
+### B3. Spellmaking menu
+- [ ] New menu class modeled on `statsmenu.cpp` / `caravanmenu.cpp`; XML layout in `data/menus/`.
+- [ ] Known-effects list (effects the player has used), magnitude/area/duration sliders, live cost from
+      `CalcEffectCost`, Create → runtime SPEL form added to the player.
+- [ ] Wire `SHOW_SPELLMAKING_MENU` (opcode 4330) to open it. As a plugin this is a command-table patch;
+      under Track A it is a real implementation.
+
+### B4. Polish (mostly needs Track A)
+- [ ] Casting animations in the player graph; a Magic skill or reuse of Science.
+- [ ] Resurrect archetypes that failed in B1.
+- [ ] Companion casters via the fixed perk dispatcher / NPC `MagicCaster`.
+
+## Side quests worth doing when blocked
+- Save-file inspector in Python (`tools/fos_inspect.py`) from the format in findings §4 — useful on its
+  own and the groundwork for the bloat GC.
+- Symbol table export (`@fnv` address, signature, struct layout) for xNVSE developers.
+- Fuzz harness against `BGSSaveLoadGame::LoadGame` once Track A has a debug build.
+
+## Distribution rules (from CLAUDE.md, repeated because they matter)
+Ship: our plugin, our data, our tools, patches, a build script requiring the user's own game.
+Never ship: the executable, object files, game data, or any bytes of the original.

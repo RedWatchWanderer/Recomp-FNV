@@ -1,0 +1,29 @@
+# The upstream clone is a separate repository; never vendor it.
+fnv_decomp/
+
+# Never commit the game or anything derived from its bytes.
+*.exe
+*.dll
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.esm
+*.esp.bak
+*.bsa
+*.fos
+results*.json
+linkinfo.json
+image.bin
+*.dmp
+
+# Build and editor noise
+build/
+out/
+.vs/
+__pycache__/
+*.pyc
+
+# Generated per machine by tools/get_ghidra.ps1 (absolute local paths)
+tools/ghidra_env.ps1
