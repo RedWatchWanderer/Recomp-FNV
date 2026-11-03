@@ -25,8 +25,14 @@ the original the same way, for comparison):
   --trace SPEC       record each time SPEC is reached (registers, arguments, the strings they point at) and go on
   --trace-ret SPEC   the same, and also the value it returns (EAX at the return address)
   --hits N           at most N records per trace point; then it is removed (default 8)
+  --watch ADDR[:LEN] every write to these bytes (a runtime address) is recorded with the instruction after it and
+                     the call chain (a debug register on every thread)
+  --watch-arm POINT,DUMP,OFF[,LEN[,HEX@AT]]  the same, armed inside the run: the first time trace point POINT
+                     records dump DUMP whose bytes at AT are HEX, at DUMP's address + OFF. Heap addresses move with
+                     the probe's own timing, so a heap object is best watched this way
   --dump SPEC[:N]    N bytes (default 16) at SPEC, read at every stop and record, with the strings its dwords point at;
-                     @esp+0x20:28 (any register, an offset) is where the register points at that moment
+                     @esp+0x20:28 (any register, an offset) is where the register points at that moment;
+                     @[ebp-0x5c]+0x18:12 reads the dword at ebp-0x5c and dumps from it + 0x18
 
 Your plain image keeps the Steam build's stub (`.bind`) as its entry point, and started this way the stub never hands
 over: no Direct3D, no steam_api, nothing of the game runs (45 s measured). So for an image whose entry point is
@@ -64,7 +70,8 @@ DEBUG_ONLY_THIS_PROCESS = 0x2
 CREATE_UNICODE_ENVIRONMENT = 0x400
 DBG_CONTINUE = 0x00010002
 DBG_EXCEPTION_NOT_HANDLED = 0x80010001
-EXCEPTION_DEBUG_EVENT, CREATE_PROCESS_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT = 1, 3, 5
+EXCEPTION_DEBUG_EVENT, CREATE_THREAD_DEBUG_EVENT, CREATE_PROCESS_DEBUG_EVENT, EXIT_THREAD_DEBUG_EVENT = 1, 2, 3, 4
+EXIT_PROCESS_DEBUG_EVENT = 5
 LOAD_DLL_DEBUG_EVENT, OUTPUT_DEBUG_STRING_EVENT = 6, 8
 BREAKPOINTS = (0x80000003, 0x4000001F)           # int3, and WOW64's int3 of a 32-bit process
 SINGLE_STEPS = (0x80000004, 0x4000001E)          # trap flag or debug register, and WOW64's
@@ -125,6 +132,7 @@ class WOW64_CONTEXT(ctypes.Structure):
 
 
 WOW64_CONTEXT_CONTROL_INTEGER = 0x00010003
+WOW64_CONTEXT_DEBUG_REGISTERS = 0x00010010
 THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_QUERY_INFORMATION = 0x0008, 0x0010, 0x0040
 k32.OpenThread.restype = wt.HANDLE
 k32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
@@ -503,7 +511,10 @@ def snapshot(hproc, ctx, syms, text, dumps, chain=8):
                deref=deref)
     for spec, (a, n) in dumps.items():
         if isinstance(a, tuple):                    # @register+offset: where it points at this record
-            a = (getattr(ctx, a[0]) + a[1]) & 0xffffffff
+            reg, off, inner = a
+            a = (getattr(ctx, reg) + off) & 0xffffffff
+            if inner is not None:                   # @[register+offset]+inner: the dword there, plus inner
+                a = ((dword(hproc, a) or 0) + inner) & 0xffffffff
         raw = read(hproc, a, n)
         out.setdefault('dumps', {})[spec] = dict(
             address='0x%08x' % a, bytes=raw.hex(),
@@ -560,6 +571,11 @@ def main():
     ap.add_argument('--trace-ret', action='append', default=[], metavar='SPEC', help='the same, with the return value')
     ap.add_argument('--hits', type=int, default=8, help='records per trace point before it is removed')
     ap.add_argument('--dump', action='append', default=[], metavar='SPEC[:N]', help='bytes read at every record')
+    ap.add_argument('--watch', metavar='ADDR[:LEN]', help='a hardware write watchpoint: every write to these 1, 2 or 4 '
+                    'bytes (a runtime address) is recorded, with the writer')
+    ap.add_argument('--watch-arm', metavar='POINT,DUMP,OFF[,LEN[,HEX@AT]]',
+                    help='arm the watchpoint inside the run: the first time trace point POINT records dump DUMP (both '
+                         'given with --trace and --dump) whose bytes at AT are HEX, watch LEN bytes at its address + OFF')
     ap.add_argument('--entry', type=lambda s: int(s, 0), default=STEAM_REAL_ENTRY,
                     help='real entry point of an image whose header entry is outside .text (the Steam stub)')
     args = ap.parse_args()
@@ -589,7 +605,13 @@ def main():
         spec, _, n = d.partition(':')
         m = re.match(r'^@(e[a-d]x|e[sd]i|e[sb]p)([+-]0x[0-9a-fA-F]+|[+-][0-9]+)?$', spec, re.I)
         if m:
-            dumps[spec] = ((m.group(1).capitalize(), int(m.group(2) or '0', 0)), int(n, 0) if n else 16)
+            dumps[spec] = ((m.group(1).capitalize(), int(m.group(2) or '0', 0), None), int(n, 0) if n else 16)
+            continue
+        m = re.match(r'^@\[(e[a-d]x|e[sd]i|e[sb]p)([+-]0x[0-9a-fA-F]+|[+-][0-9]+)?\]([+-]0x[0-9a-fA-F]+|[+-][0-9]+)?$',
+                     spec, re.I)
+        if m:
+            dumps[spec] = ((m.group(1).capitalize(), int(m.group(2) or '0', 0), int(m.group(3) or '0', 0)),
+                           int(n, 0) if n else 16)
             continue
         a, how = syms.resolve(spec)
         if a is None:
@@ -625,6 +647,25 @@ def main():
     pending = {}                         # thread -> point address to write back after its single step
     armed = []
     throws = 0
+    watch = None
+    if args.watch:
+        a, _, n = args.watch.partition(':')
+        watch = [int(a, 16), {1: 0, 2: 1, 4: 3}[int(n or '4', 0)], [0]]
+    arming = None
+    if args.watch_arm:
+        f = args.watch_arm.split(',')
+        hexpat, _, at = (f[4] if len(f) > 4 else '').partition('@')
+        arming = dict(point=f[0], dump=f[1], off=int(f[2], 0), size={1: 0, 2: 1, 4: 3}[int(f[3], 0) if len(f) > 3 else 4],
+                      pattern=bytes.fromhex(hexpat), at=int(at or '0', 0))
+    threads = set()                      # live threads: a watchpoint is a debug register of each
+
+    def set_watch(t):
+        """Debug register 0 on thread t: break after any write to the watched bytes."""
+        ctx = get_context(t, WOW64_CONTEXT_DEBUG_REGISTERS)
+        if ctx:
+            ctx.Dr[0] = watch[0]
+            ctx.Dr[5] = 0x1 | (0x1 << 16) | (watch[1] << 18)     # Dr7: L0, break on write, length
+            set_context(t, ctx)
 
     def arm():
         for a, p in points.items():
@@ -658,6 +699,15 @@ def main():
                 if (ev.u.CreateProcessInfo.lpBaseOfImage or img.base) != img.base:
                     raise SystemExit('the image did not load at its base')
                 arm()
+                threads.add(tid)
+                if watch:
+                    set_watch(tid)
+            elif code == CREATE_THREAD_DEBUG_EVENT:
+                threads.add(tid)
+                if watch:
+                    set_watch(tid)
+            elif code == EXIT_THREAD_DEBUG_EVENT:
+                threads.discard(tid)
             elif code == LOAD_DLL_DEBUG_EVENT:
                 info = ev.u.LoadDll
                 ptr = read(pi.hProcess, info.lpImageName, 8)
@@ -697,6 +747,17 @@ def main():
                         r = dict(t=t, point=p.spec, hit=p.hits, thread=tid,
                                  **snapshot(pi.hProcess, ctx, syms, text, dumps, chain=6))
                         records.append(r)
+                        if arming and p.spec == arming['point'] and arming['dump'] in r.get('dumps', {}):
+                            dm = r['dumps'][arming['dump']]
+                            raw = bytes.fromhex(dm['bytes'])
+                            if raw[arming['at']:arming['at'] + len(arming['pattern'])] == arming['pattern']:
+                                watch = [int(dm['address'], 16) + arming['off'], arming['size'], [0]]
+                                for th in threads:
+                                    set_watch(th)
+                                events.append(dict(t=t, code='-', name='watchpoint armed at 0x%08x' % watch[0],
+                                                   address=dm['address']))
+                                print('%6.2f watchpoint armed at 0x%08x' % (t, watch[0]))
+                                arming = None
                         print('%6.2f %s #%d thread %d from %s: %s' % (
                             t, p.spec, p.hits, tid, r['caller'],
                             '; '.join('%s %s' % kv for kv in r['pointed'].items())[:300]))
@@ -716,9 +777,26 @@ def main():
                     a = pending.pop(tid)
                     if a in points and points[a].saved is not None:
                         write_byte(pi.hProcess, a, 0xcc)
+                elif exc in SINGLE_STEPS and watch and (get_context(tid, WOW64_CONTEXT_DEBUG_REGISTERS) or
+                                                         WOW64_CONTEXT()).Dr[4] & 1:
+                    ctx = get_context(tid)
+                    watch[2][0] += 1
+                    if watch[2][0] <= args.hits:
+                        r = dict(t=t, point='watch 0x%08x' % watch[0], hit=watch[2][0], thread=tid,
+                                 value=read(pi.hProcess, watch[0], 4).hex(),
+                                 **snapshot(pi.hProcess, ctx, syms, text, dumps, chain=8))
+                        records.append(r)
+                        print('%6.2f watch #%d thread %d: %s now %s, written by %s' % (
+                            t, watch[2][0], tid, '0x%08x' % watch[0], r['value'], r['eip']))
+                    dr = get_context(tid, WOW64_CONTEXT_DEBUG_REGISTERS)
+                    if dr:
+                        dr.Dr[4] = 0
+                        set_context(tid, dr)
                 elif exc in loader_breaks:        # the loader's breakpoints (64-bit, then WOW64's for 32-bit code)
                     loader_breaks.discard(exc)
                     events.append(dict(t=t, code='0x%08x' % exc, name='loader breakpoint', address='0x%08x' % addr))
+                    if watch and exc == 0x4000001F:     # the 32-bit context exists now: set it (again) there
+                        set_watch(tid)
                 else:
                     e = dict(t=t, code='0x%08x' % exc, name=NAMES.get(exc, ''),
                              address='0x%08x' % addr, first_chance=first, thread=tid,
@@ -762,7 +840,7 @@ def main():
     report = dict(note='tools/launch_probe.py: one run of the relinked executable under a minimal debugger. Addresses, '
                        'names and strings only; gitignored.', exe=exe, game=args.game, outcome=outcome,
                   prefs_backup=backup, prefs_changed=changed, started_and_closed=sorted(started.values()),
-                  points_armed=armed, points_not_placed=unresolved, records=records[:2000],
+                  points_armed=armed, points_not_placed=unresolved, records=records[:20000],
                   exceptions=events[:200],
                   dlls=dlls, debug_strings=strings[:200])
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
