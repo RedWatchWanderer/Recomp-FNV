@@ -263,3 +263,69 @@ From `tools/out_of_scope.py` (library matching, EH/initialiser walks, Ghidra bou
   Twenty more name game functions that the recipe lists as `FUN_`. Among them, `operator new`/`delete`/`new[]`/
   `delete[]` are the game's allocator at 0x00401000/0x00401030. A relink would send all of these to libcmt
   instead. `wincrt0.obj` also needs `_WinMain@16`, which no unit defines.
+
+## 12. Linking the objects: the recipe binds addresses, the linker binds names (Track A1.4)
+
+From `tools/build_objs.py`, `tools/undefined_symbols.py`, `tools/gen_globals.py` and `tools/link_check.py`. Tables are
+in `docs/undefined_symbols.md`; per-name data in `tools/out/undefined.json` and `globals_map.json` (gitignored).
+
+- **The objects reference 174,378 names that nothing defines**: 52,468 data and 121,910 functions, after the SP1
+  runtime and the import libraries. libcmt's `wincrt0.obj` adds `_WinMain@16`. The first trial link reports exactly
+  this list (LNK1120: 174,379), so the classifier misses nothing. The 5,648 extern-only `DAT_` names of the §9 survey
+  are a small part of it.
+- **Why: the recipe is checked by address, the linker resolves by name.** The matcher maps every relocation's name to
+  an address through the unit's own `symbols` map. So units reach shared things under names of their own: one global
+  is `?DAT_011dea3c@@3PAUPlayerVirtual@@A` in one unit and `?_g_thePlayer@@3PAUFUN_00950c20_self@@A` in another.
+  115,306 function names and 15,257 data names have a definition at their address under another name. 196 of those
+  function names reach it only through names that stand for other functions elsewhere. Only 36,715 data names
+  (30,443 addresses) have no definition at all.
+- **Data is solved, plan option (b).** `globals.obj` is a COFF object that `gen_globals.py` writes byte by byte from
+  the owner's image each time it runs:
+  - 4,377 islands keep the original layout: 522 KB of `.rdata`, 142 KB of `.data`, 597 KB of zero fill, 8 bytes of TLS.
+  - 39,848 DIR32 relocations come from the image's base relocations, so pointers stay right under any layout. 5,103 of
+    them name a variable an object defines, 22,391 a recipe function, 12,337 another island. 17 point at code nothing
+    defines and stay unresolved for A2 as `_fnv_code_<address>` or the recipe's name for it.
+  - 15,534 `/ALTERNATENAME` directives make the other names aliases: one variable stays one variable.
+  - 33 absolute constants and 140 zero placeholders cover the rest.
+
+  Laid out at the original addresses, the object reproduces the image byte for byte; the tool checks this on every run.
+  To know where the compiler's own vftables and RTTI records were, the classifier follows the original's pointers from
+  each vftable the recipe binds. That places 24,443 records the recipe never names.
+- **Trial link**: 2,978 objects (one per source), SP1 runtime, import libraries, `/FIXED:NO /SUBSYSTEM:WINDOWS
+  /ENTRY:WinMainCRTStartup`.
+
+  | link | unresolved | data | imports | functions |
+  |---|---:|---:|---:|---:|
+  | objects alone | 174,379 | 52,307 | 161 | 121,911 |
+  | + `globals.obj` + import libraries generated for the 7 DLLs the toolchain lacks | 121,916 | 0 | 0 | 121,916 |
+  | + function names bound by address (A2 preview) | 5,982 | 0 | 0 | 5,982 |
+
+  The import libraries come from `lib /DEF`. Each short import record's name type is then set so it imports the
+  image's exact name or ordinal: `lib /DEF` can only strip a leading underscore, and binkw32 exports decorated names.
+  XINPUT1_3 is one of the 7: the SDK's `Xinput.lib` imports XINPUT9_1_0.dll.
+- **Left for A2: functions only.** `--alias-functions` binds names by address with an object of COFF weak externals.
+  That resolves 115,110 renamed names, 823 runtime functions the decomp calls by names of its own and 11 import thunks.
+  (116,000 `/ALTERNATENAME` options on the command line kept link.exe busy for more than five minutes; the weak
+  externals link in 11 s.) The 5,982 names that remain:
+  - 5,095 names referenced only from code the recipe does not place: compiler vftable slots past the original's end,
+    unwind funclets, functions the units compile but do not list.
+  - 335 names bound to two or more addresses.
+  - 196 names defined at their address only under names that also mean other functions.
+  - 245 names at 53 addresses of unlisted game code.
+  - 83 inside recipe functions or runtime sections.
+  - 15 generated pointers to code nothing defines, 7 compiler-generated, 4 NVAPI, 1 absolute, and `_WinMain@16`.
+
+  The link also reports 5,128 names defined twice (LNK2005). 4,253 of them are global objects that both
+  `generated/global_object_initializers*.cpp` and their `_variant` twins define.
+- **Hazards a relink inherits silently.** The matcher compares addresses, so it cannot see any of these. Each needs a
+  source patch or a per-object rename:
+  - 12 imports are called under the wrong API name, which the real import library resolves: `ole32!CoInitialize` is
+    called as `GetModuleHandleA`, `binkw32!BinkPause` as kernel32's `SetThreadPriorityBoost`, and `CloseHandle` as
+    `DeleteObject`.
+  - 365 undefined names are bound to two or more addresses, and 26 defined names are bound elsewhere to other addresses.
+  - 33 constants are written as addresses of fake symbols, so the matcher sees a relocation (`?DAT_00ffdead@@3HA`
+    is the number 0x00ffdead).
+  - 109 names lie inside another object's variable and 554 sit at a unit's static. They are generated as copies.
+  - One class of the original is several classes in the objects. 1,096 of 1,970 placed type descriptors carry two or
+    more names, one has 153, and 1,214 of 2,328 vftables do the same. A relink gives each name its own vftable and RTTI,
+    and RTTI compares classes by name. So a `dynamic_cast` or `catch` fails across units that named a class differently.

@@ -95,15 +95,25 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
         `new[]` and `delete[]`. They need real names first (`docs/out_of_scope.md`, "Recipe names a relink would
         resolve differently").
       - `nvapi.lib`, `dinput8.lib` and several DirectX/Steam/Bink import libraries are not in the toolchain.
-- [ ] Identify data the source declares `extern` but never defines (the `DAT_xxxxxxxx` globals).
+- [x] Identify data the source declares `extern` but never defines (the `DAT_xxxxxxxx` globals).
       These live in `.data`/`.rdata` in the original; for a relink they need definitions, and for
       byte-identity they need the original initial values — which are game data we can't copy. Decide:
       (a) a generated `globals.cpp` with zeroed/declared storage for a non-matching but bootable build,
       or (b) a script that extracts initializers from the user's own exe at build time (keeps the repo
       clean; mirrors the fingerprint-check philosophy). Prefer (b).
       Survey done 2026-11-03 (findings §9): 5,648 extern-only `DAT_` names, 6,693 defined, 455 defined without
-      a declaration; the recipe's `symbols` maps hold the data-range addresses. Still to do: the generator
-      itself (`tools/gen_globals.py`) once the exe is available for initial values.
+      a declaration; the recipe's `symbols` maps hold the data-range addresses.
+      Done 2026-11-03 with option (b); findings §12, tables in `docs/undefined_symbols.md`.
+      - `tools/build_objs.py` keeps all 2,988 objects in `C:\fnv-toolchain\obj` (130 s).
+      - `tools/undefined_symbols.py` classifies every name the objects reference that nothing defines. There are
+        174,378: 52,468 data and 121,910 functions. Most are the same address under another name: the recipe binds
+        names to addresses per unit, and the linker binds by name.
+      - `tools/gen_globals.py` writes `globals.obj` from the owner's image, outside the repo. It holds 36,715 storage
+        names with relocated pointers and 15,534 aliases, and reproduces the image byte for byte at the original
+        addresses.
+      - `tools/link_check.py` runs trial links: 174,379 unresolved → 121,916 with `globals.obj` and generated import
+        libraries, none of them data. The functions left (5,982 once names are bound by address) and 5,128 LNK2005
+        duplicates are A2's.
 
 ### A2. First link
 - [ ] Write `tools/link.py`: order objects per A1, link with `link.exe` from VC9 SP1 against the CRT
