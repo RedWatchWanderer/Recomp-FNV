@@ -200,8 +200,8 @@ everything below except `.text` is exactly what Steam ships.
   `.rdata` 135,996, `.data` 14,169), so the link used `/FIXED:NO` without `/DYNAMICBASE`.
 - Sections (VA, virtual size, raw size): `.text` 0x401000 12,440,971/12,441,088; `.rdata` 0xfdf000
   1,716,300/1,716,736; `.data` 0x1183000 977,564/**262,656** (715 KB of zero-initialised tail = .bss merged in);
-  `.tls` 0x1272000 709/1,024; `CONST` 0x1273000 31/512 (a custom writable section, 31 bytes — find who declares
-  it); `.rsrc` 0x1274000 834,184; `.reloc` 0x1340000; then Steam's `.bind` 0x1409000 (not part of the original).
+  `.tls` 0x1272000 709/1,024; `CONST` 0x1273000 31/512 (NVAPI's `nvapi.dll` and `nvapi_QueryInterface` strings, placed there by
+  `nvapi.lib`; §11); `.rsrc` 0x1274000 834,184; `.reloc` 0x1340000; then Steam's `.bind` 0x1409000 (not part of the original).
 - Imports: 17 DLLs, 280 functions, IAT at the very start of `.rdata` (0xfdf000, 1,188 bytes): KERNEL32 138,
   USER32 37, d3dx9_38 25, WSOCK32 21, steam_api 11, binkw32 9, WINMM 8, ole32 7, ADVAPI32 6, libvorbisfile 6,
   COMCTL32 3, SHELL32 3, XINPUT1_3 2, d3d9 1, GDI32 1, DINPUT8 1, DSOUND 1. No exports.
@@ -211,8 +211,11 @@ everything below except `.text` is exactly what Steam ships.
   headers (the cookie itself still exists in `.data`; units are compiled `/GS`). Either the link used
   `/SAFESEH:NO`, or the Steam wrapper dropped the directory — check against the GOG build if one is ever seen.
 - Resources: one each of RCDATA, BITMAP, GROUP_ICON (12 ICON images), VERSION, MANIFEST → a single `.res`.
-- The header entry point (0x14092ee) is Steam's stub in `.bind`; the real `WinMainCRTStartup` is recorded
-  inside the stub's header and is still to be recovered (Ghidra on the plain image, or the stub format).
+- The header entry point (0x14092ee) is Steam's stub in `.bind`. The real entry point is libcmt's
+  `_WinMainCRTStartup` at 0x00ecc4db → `__tmainCRTStartup` 0x00ecc35d → `WinMain` 0x0086a850
+  (`src/fallout/misc/main.cpp`, listed by the recipe under a C++ name, so a relink must also provide the
+  `_WinMain@16` symbol `wincrt0.obj` imports). Resolved two ways in §11: by library matching and by reading
+  the stub's own header (SteamStub 2.x, XOR-chained with a key from its code; payload dword +0x254).
 - SECURITY directory points at file offset 0x13c7200 + 5,448 — past the end of this 16,549,704-byte file: the
   Authenticode signature of the pre-wrap build was stripped but its directory entry left behind.
 
