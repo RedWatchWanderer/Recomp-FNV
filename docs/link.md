@@ -83,7 +83,27 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      where the original has pointers, equal bytes elsewhere): a char array declared longer than the original's
      string, a vftable longer than the class's, a type descriptor of another name, a literal padded to 4 bytes (the
      original packs strings) would otherwise cut the generated copy of what follows (setting names lost their
-     `:section` part).
+     `:section` part);
+   - **at an address of the original's read-only data a definition is kept only when its bytes are the
+     original's** (21: 20 zero-filled, 1 other bytes): a unit defines a writable, zero `int DAT_010173f0` where the
+     original has the constant `basic_string::npos` (0xffffffff), every unit's `npos` had been unified onto it, and
+     `find_last_of` returned 0. globals.obj provides the original's bytes;
+   - **a pointer binds inside an object's item only as far as the item's bytes are the original's** (139
+     addresses): the decomp names classes its own way, so its type descriptor at 0x011bba44 (`.?AUFUN_00e3ed80@@`)
+     is longer than the original's, and the `hkClass` the original has right after it (0x011bba5c) had become
+     "descriptor + 0x18". Past the first differing byte a pointer gets the original's bytes;
+   - **an RTTI record (object locator, hierarchy, base class array or descriptor) owns its original address only
+     with the original's bytes over the original's extent** (1,467: 303 go to another placement there that has
+     them, 1,164 to the original's copy). The records are placed by following the original's pointers from each
+     vftable a unit binds, and a unit that names `TESObject`'s vftable `AED0Model` placed `AED0Model`'s hierarchy
+     (1 base) on `TESObject`'s (3): `dynamic_cast` walked past a 1-entry base class array. Type descriptors keep
+     their owner: RTTI identity is the descriptor's address, whatever name it carries.
+
+   Runtime code is named through the A1.3 inventory (`tools/out/out_of_scope.json`): a game call bound by address
+   to 0x00ec68e4 takes the name the inventory gives that address. Several runtime functions compile to the same
+   bytes, relocated fields aside (`_stricmp` and `_wcscoll` each call their own helpers; `_getcwd` and
+   `_wgetcwd`), and the inventory kept whichever its search tried first, so every `_stricmp` of the relink ran
+   `_wcscoll` (launch 13). `tools/out_of_scope.py` now chooses among them by evidence (findings section 11).
 3. **Code nothing defines comes from the image** (`--step code`; `tools/gen_code.py`, debt below). The original's
    C++ initialiser table is reproduced slot for slot (17,725 game initialisers; the objects register only the 6,266
    their units list, and one `_variant` twin registers 4,253 a second time): its registrations are dropped.
@@ -142,7 +162,7 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | C++ initialiser table (51,144 slots) | `code.obj` `.CRT$XCT`/`.CRT$XCV` | 17,725 entries | |
 | runtime-name thunks ("any" COMDAT) | `code.obj` | 14 | 70 |
 | data no object defines (A1.4) | `globals.obj` | 36,715 names | 0.5 MB in all |
-| data added for the link: the original's vftables, EH tables, throw infos, literals' targets | `globals.obj` | 6,102 names | |
+| data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
 | writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes) | `globals.obj` | 6,395 names | |
 | A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,081 names | |
 
@@ -181,7 +201,8 @@ every data island. Each is a place where source should replace the original's by
 `tools/launch_probe.py` starts the executable from `C:\fnv-toolchain\link` with your game folder as the working
 directory (the game finds `Data\` and its DLLs there; nothing is copied) and `SteamAppId=22380`, under a minimal
 debugger, and records the first unhandled exception with registers and the call chain read off the stack, each address
-named from the link map. Steam was running for every launch.
+named from the link map and, where known, the original address it stands for. Steam was running for every launch.
+Launches 1-11 are milestone 1's; 12 on are milestone 2's.
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -192,15 +213,35 @@ named from the link map. Steam was running for every launch.
 | 7-8 | + string extents, placement ends | same stop | the stack shows `_stricmp(NULL, name)`: the NULL is the name of an entry already in the list, `g_011c3e54`, a `FloatSetting` the decomp declares as a 4-byte stub; the next global sat 4 bytes after it and the matched constructors wrote over each other's fields. (A check of every string pointer of the listed functions also found 3 more truncated strings, fixed by the placement-end rule) | writable variables get the original's layout |
 | 9 | + original layout | access violation at 0.1 s in `NiRTTI`'s constructor (`??__Eg_011c7d74`): `this` in read-only data | the original's object there is `BSAnimGroupSequence::ms_kRTTI`, which the decomp declares const | variables the decomp declares const but the original writes get the original's layout too |
 | 10 | + const variables | 0.13 s, 58 DLLs loaded: `AbstractHeap::BaseAllocate` calls slot 5 of an object's vftable, which holds the text `"s %s"` | a constructor stores its vftable by the name `DAT_010c1604`, which A1.4 aliased to the decomp's 1-slot copy of that vftable | A1.4 aliases at a short vftable get the original's bytes |
-| 11 | + aliases | **every C++ initialiser runs and `WinMain` runs**: Steam (`steamclient.dll`, the overlay) and Direct3D (the NVIDIA driver) load, 106 DLLs; at 1.8 s `WinMain` starts `FalloutNVLauncher.exe` through `ShellExecuteA` and returns; an atexit destructor then closes an invalid handle (0xC0000008, raised only under a debugger) | `FUN_004da570` sends the game to its launcher when the adapter named in the settings (`sD3DDevice`, `"NVIDIA GeForce RTX 3080"` in FalloutPrefs.ini) is not the one Direct3D reports: in the relink they differ | open (milestone 2) |
-| original | your plain image under the same probe | still running after 12 s, no launcher, settings unchanged | | |
+| 11 | + aliases | **every C++ initialiser runs and `WinMain` runs**: Steam (`steamclient.dll`, the overlay) and Direct3D (the NVIDIA driver) load, 106 DLLs; at 1.8 s `WinMain` starts `FalloutNVLauncher.exe` through `ShellExecuteA` and returns; an atexit destructor then closes an invalid handle (0xC0000008, raised only under a debugger) | `FUN_004da570` sends the game to its launcher when the adapter named in the settings (`sD3DDevice`) is not the one Direct3D reports | see 12-13 |
+| 12 | as 11 | stopped at the comparison (`FUN_004da570+0x69`): both strings are `"NVIDIA GeForce RTX 3080"`, so the INI files were read, the `Setting` is intact and Direct3D's description arrives intact | | |
+| 13 | same | `_stricmp` returns 1 for the two equal strings: the call lands on `_wcscoll` | A1.3 placed `wcscoll.obj` at 0x00ec68e4: `_stricmp` and `_wcscoll` have the same bytes but for their call targets, its search kept the first it tried, and the link binds the game's calls by address to that name | `tools/out_of_scope.py` chooses among same-bytes runtime functions by evidence: 9 changed, `_getcwd` (was `_wgetcwd`), `_printf`, `_vprintf`, `_wcsicmp` among them |
+| 14 | + runtime identification | **past the hardware check**, no launcher; uncaught `std::length_error` at 3.0 s | | |
+| 15-17 | same | `basic_string::append("InterfaceShared0.dds", 20)` throws in the interface atlas parser (`FUN_00a06dd0`, reading `InterfaceShared.tai`): the string it appends to has a garbage size | | |
+| 18-19 | same, and the original | traced after each string call of the parser: after `find_last_of('\\')` the original has 9, the relink 0; the `npos` it reads is 0 | a unit defines a writable zero `int DAT_010173f0` where the original has the constant `basic_string::npos`; every unit's `npos` was unified onto it | read-only data keeps a definition only with the original's bytes (21) |
+| 20 | + read-only data | access violation reading 0x4040 in `hkStringMap::insert` (0x00d874d0), registering Havok's classes, at 3.8 s | | |
+| 21-22 | same, and the original | the first registrations agree; entry 232 of the class table (0x010d5430) is original 0x011bba5c, an `hkClass`, and in the relink "type descriptor 0x011bba44 + 0x18" | the decomp's descriptor there has another, longer class name, so the object after it fell inside it | a pointer binds inside an item only as far as the item's bytes are the original's (139) |
+| 23 | + item extents | uncaught `std::__non_rtti_object` ("no RTTI data") from `dynamic_cast` in `FUN_004603b0` at 5.0 s | | |
+| 24-26 | same | the access violation it converts: `FindMITargetTypeInstance` reads a NULL base class descriptor walking `BGSTextureSet`'s hierarchy, whose `TESObject` entry points to `AED0Model`'s hierarchy (1 base) | RTTI records placed by following the original's pointers from a vftable a unit names under another class | RTTI records own an address only with the original's bytes (1,467) |
+| 27 | + RTTI records | null write in `CopyFrom` (0x00ae7990) on a sound thread at 3.9 s, called by the audio manager (`FUN_00adbb30`) with no message slot | | open |
+| 28 | same | main thread traced: `FUN_00866ff0` (WinMain, about 50 lines before the main loop) at 2.45 s; the crash comes first | | |
+| original | your plain image under the same probe | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
+| original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
 
-**Where it stands**: the relink gets through the C runtime's start-up, all 17,725 game initialisers (most construct a
-global object; 4,666 of those objects were declared smaller than the original's and overwrote their neighbours until
-launch 9), Steam and Direct3D initialisation, and `WinMain`'s start-up as far as its hardware check, which the
-original passes and the relink fails. The next step (milestone 2) is to find why: the settings may not have been read
-from the INI files, or the adapter description differs. The probe supports that kind of work: `--break NAME` stops at
-any function of the map with the call chain and 64 dwords of the stack.
+**Where it stands**: the relink gets through the C runtime's start-up, all 17,725 game initialisers, Steam and
+Direct3D initialisation, the hardware check, the interface atlas, Havok's class registration and `dynamic_cast` on
+forms, to `WinMain` about 50 lines before its main loop (2.5 s); a sound thread then writes through a NULL message
+slot. Each stop since launch 12 was a binding the matcher cannot see, and each fix is a rule that changed many places
+at once (9 runtime functions, 21 constants, 139 pointers, 1,467 RTTI records).
+
+The probe (`tools/launch_probe.py`) names points by what they are in the original, so one command line runs both
+images: `--break`/`--trace`/`--trace-ret SPEC` (a recipe or map name, or an original address, `+0x<offset>`),
+`--dump SPEC[:N]` and `--dump @esp+0x154:28` (memory at each record, with the strings its dwords point at). In the
+relink a table from the link map translates original addresses (listed functions and globals.obj's islands keep
+the original's bytes and layout, so an offset inside one is the same offset). Records hold registers, 12 stack
+dwords, what registers and arguments point at, `this`, and for a C++ throw the thrown types. Comparing a function's
+call targets and data references in both images, then tracing its call sites with a dump of the local that goes
+wrong, found every stop from launch 13 on.
 
 The probe also protects your settings: the game writes `Documents\My Games\FalloutNV\*.ini` (on exit, and its launcher
 on start), so each run first copies them to `C:\fnv-toolchain\link\prefs_backup\<time>\` and reports any that changed,
@@ -212,8 +253,8 @@ safeguard existed; `FalloutPrefs.ini` was rewritten then (by the launcher or the
 
 Things the link resolves but a boot may still trip on, in rough order of likely impact:
 
-- **The hardware check** (launch 11): `WinMain` decides the adapter changed and starts the launcher instead of the
-  game. The first thing to find out for milestone 2.
+- **The hardware check** (launch 11): resolved, launch 14. The adapter check was right; `_stricmp` was `_wcscoll`.
+- **The audio manager** (launch 27): a sound thread copies a message into a NULL slot from its pool; open.
 - **What the matcher cannot see.** Every launch failure so far was the same kind of thing: the matcher compares code
   with relocated fields masked, so the decomp can name any symbol at a relocated field (a string for a vftable, a
   4-byte stub for a 28-byte object, a const for a written variable, an alias to a vftable of 1 slot), and only a
@@ -229,7 +270,10 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   owner per original vftable and type descriptor (86,263 references unified). What is left is quantified by
   `tools/rtti_split.py`: 3,520 references by name to a non-owner copy of a type descriptor (638 classes) and 131 to
   a non-owner vftable (6 classes), an upper bound (it counts sections the prune empties). Each makes a second class
-  for `dynamic_cast` and `catch`.
+  for `dynamic_cast` and `catch`. Since launch 27 the records between a vftable and its descriptors (locator,
+  hierarchy, base class array and descriptors) are the original's wherever an object's differ (1,467); the
+  descriptors themselves still carry the decomp's class names, and `dynamic_cast` compares names when two
+  descriptors of one class meet.
 - **Initialiser order**: the game's 17,725 initialisers run in the original's order, but the three libcpmt
   initialisers (`wclog`, `iosptrs`, `locale0`) run together after the first two game initialisers instead of at slots
   3, ~8,000 and ~17,700.
@@ -255,7 +299,9 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   `tools/x86_len.py`: IA-32 instruction lengths (it finds all 119,845 REL32 fields of the compiled objects).
 - Checks: `tools/check_inittab.py` (every initialiser-table entry is a function start), `tools/rtti_split.py`
   (references to a non-owner copy of a vftable or type descriptor), `tools/launch_probe.py` (one run under a minimal
-  debugger: exceptions, `--break` stops, call chains, settings backup, programs the run started).
+  debugger: exceptions, `--break` stops, `--trace`/`--trace-ret` records, dumps, call chains named in both images,
+  settings backup, programs the run started; your plain image runs through `<image>_oep.exe`, outside the repo).
+- `tools/out_of_scope.py` (A1.3) chooses among runtime functions with the same bytes by evidence (findings 11).
 - `tools/gen_globals.py` gained COMDAT sections, pointer-reached storage roots and a clearer error; it still writes
   the A1.4 `globals.obj` on its own. `tools/undefined_symbols.py`: a string literal's extent ends at its terminator.
 - `patches/0001-Call-the-API-each-IAT-slot-imports-12-imports-were-c.patch`: the first source patch (14 units and

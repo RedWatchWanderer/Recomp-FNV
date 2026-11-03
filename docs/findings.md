@@ -228,10 +228,20 @@ From `tools/out_of_scope.py` (library matching, EH/initialiser walks, Ghidra bou
 - Recipe functions cover 11,458,056 bytes of `.text`. The 1,954 listed EH tails cover 128,322 distinct bytes;
   their sizes sum to 138,526 because neighbouring tails overlap. That leaves **854,593 unlisted bytes** in 67,644
   ranges: 488,224 bytes of INT3 fill and 366,369 bytes of items, every one attributed.
-- **Runtime, 146,453 bytes**: 702 sections of 323 members (`libcmt.lib` 307, `libcpmt.lib` 16), each
+- **Runtime, 146,453 bytes**: 702 sections of 318 members (`libcmt.lib` 303, `libcpmt.lib` 15), each
   byte-identical to the stock SP1 library with every relocation consistent. They sit at 0x00ec3093..0x00ee6d86,
   libcpmt first. That span holds nothing else apart from 11 WSOCK32 import thunks and two recipe functions that
   are libcmt code (`__c_exit` and an exception destructor). A relink can use the toolchain's libraries unchanged.
+- **Same bytes, another function** (found booting the relink, §14): many runtime functions compile to the same bytes
+  once relocated fields are masked, because each calls its own helpers: `_stricmp` and `_wcscoll`, `_getcwd` and
+  `_wgetcwd`, `printf` and `wprintf`. The search kept the first it tried. `Placer.disambiguate` now scores every
+  section whose bytes fit a place by its own relocations (the import slot, the code or data each one names is there
+  byte for byte, a pointer only where the image relocates one) and by the recipe's names for the place (the game's
+  own call), and breaks a tie by contiguity (a member's sections are linked one after another). Nine placements
+  changed (`_stricmp`, `_getcwd`, `_printf`, `_vprintf` and its helper, `_wcsicmp`, `__CxxFrameHandler3`, two
+  inert ones); each corrected member is now one contiguous run (interleavings 7 to 3). 30 ties between sections
+  of other names remain recorded (`ties`): C++ exception members whose code is shared, tiny getters; game code
+  calls none of them.
 - **EH, 141,400 bytes.** 8,138 pieces belong to recipe functions. Their units already compile 7,394 of them byte
   for byte (122,691 bytes) and 744 differently (11,447). The upstream matcher only checks units that list
   `eh_tails`, and 404 of these 470 list none. The other 476 pieces (7,262 bytes) belong to unlisted
@@ -381,3 +391,35 @@ From `tools/link.py` (details, the table per step and the debt in `docs/link.md`
   image through `code.obj`, and 6,102 more data names through `globals.obj`; `tools/out/code_islands.json` lists them.
 - **Reached**: 65,774 of 68,655 listed functions (10.80 of 11.46 MB) are in the image. The rest are not reachable
   from WinMain, the initialiser table or the runtime in the relink.
+
+## 14. Booting the relink (Track A2, milestone 2)
+
+From `tools/launch_probe.py` runs of the relink and of your plain image side by side; the launch log is the
+"Launches" table of `docs/link.md` (12 on).
+
+- **Every stop so far was a binding the matcher cannot see.** The matcher compares code with relocated fields
+  masked and checks each field through the unit's own name for it, so what a field reaches is unverified in four
+  ways, each found by one stop and each fixed for every place at once:
+  - *which runtime function an address is*: A1.3 identified library code by its bytes, and runtime functions often
+    share their bytes with a sibling (narrow and wide pairs, `_stricmp` and `_wcscoll`). The link binds the game's
+    calls by address, so one wrong identification redirects every call: all of the game's `_stricmp` ran
+    `_wcscoll`, and the hardware check failed on two equal adapter names. Nine such identifications;
+  - *what a decomp variable at a read-only address holds*: a unit that defines `int DAT_010173f0;` (zero) where the
+    original has the constant `basic_string::npos` (0xffffffff) matches byte for byte; linked, every `npos` read 0.
+    Twenty-one such constants;
+  - *where an item ends*: the decomp's items are its own declarations, and a type descriptor with another class name
+    is longer than the original's, so the `hkClass` after it became an offset into it. 139 addresses;
+  - *what a placed RTTI record is*: placing compiler records by following the original's pointers from a vftable
+    trusts the unit's name for that vftable; one unit's `AED0Model` is `TESObject`, and `dynamic_cast` walked
+    `AED0Model`'s one-entry base class array as `TESObject`'s three. 1,467 records.
+- **Running your original next to the relink** needs the real entry point: started outside Steam, the Steam stub
+  never hands over (no Direct3D, nothing of the game, in 45 s), so the earlier "the original passes the hardware
+  check" had not run the game. A copy of the plain image with the real entry point (0x00ecc4db) in its header runs
+  under the debugger; it is made next to the image, outside the repository.
+- **Both images run the same path deterministically**: the same heap addresses (a string's buffer at 0x0e00d0e0 in
+  both), the same stack addresses, the same order of start-up. So the first difference between two traces of the
+  same call site is the bug, and two techniques found every one: compare a function's call targets and data
+  references between the images (translated through the link map), then trace its call sites with a dump of the
+  local that goes wrong.
+- **Where it stands**: WinMain runs to about 50 lines before its main loop (2.5 s); a sound thread then copies a
+  message into a NULL slot (`CopyFrom`, 0x00ae7990, called by the audio manager).

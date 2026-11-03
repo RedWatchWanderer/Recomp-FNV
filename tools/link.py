@@ -82,6 +82,7 @@ DIR32, REL32 = coff_lib.DIR32, coff_lib.REL32
 EXE = 'FalloutNV_relink.exe'
 LITERAL = re.compile(r'^(\$SG\d+$|\?\?_C@|__real@|__xmm@)')
 GENERATED = re.compile(r'^_fnv_(code|data)_([0-9a-f]{8})$')
+RTTI_RECORDS = ('??_R1', '??_R2', '??_R3', '??_R4')     # base class descriptor, array, hierarchy, object locator
 ORPHAN = '__fnv_unused'         # what an undefined external no relocation uses any more is renamed to
 WEAK_EXTERNAL, SEARCH_ALIAS = 105, 3
 SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
@@ -315,12 +316,33 @@ class Globals(Generator):
 
     def data_target(self, v):
         """As the generator's, except where an object's data is not the original's: a vftable every object emits
-        too short, a literal standing in for other data, and any address inside a run of vftables. A pointer there
-        gets the original's bytes."""
+        too short, a literal standing in for other data, any address inside a run of vftables, and an address inside
+        an object's item past the first byte that differs from the original's. The last: the decomp names classes
+        its own way, so a type descriptor (.?AUFUN_00e3ed80@@ at 0x011bba44) can be longer than the original's, and
+        the hkClass the original has right after it (0x011bba5c) became "descriptor + 0x18", inside the relink's own
+        descriptor: Havok's class registration read its name from there (launch 20). A pointer there gets the
+        original's bytes."""
         L = self.linker
         if L.level >= 1 and (v in L.short_vft or v in L.fake_literal_at or L.inside_vft_run(v)):
             return None
-        return super().data_target(v)
+        t = super().data_target(v)
+        if t is None or L.level < 1:
+            return t
+        if t[1] and not L.original_prefix(t[0], v - t[1], t[1]):
+            L.inner_other.add(v)
+            return None
+        if not t[1] and t[0].startswith(RTTI_RECORDS):
+            # An RTTI record placed by following the original's pointers from a vftable a unit binds under another
+            # class's name (AED0Model's hierarchy, 1 base, at TESObject's, 3): BGSTextureSet's hierarchy then led
+            # dynamic_cast past the end of a 1-entry base class array (launch 26). Such a record owns the address
+            # only with the original's bytes over the original's extent; else another placement there that has
+            # them, else the original's copy. (Type descriptors keep their owner: the decomp names classes its own
+            # way, and RTTI identity is the descriptor's address.)
+            if not L.original_whole(t[0], v):
+                alt = next((n for n in L.placed_names_at.get(v, ()) if n != t[0] and L.original_whole(n, v)), None)
+                L.rtti_other[v] = alt
+                return (alt, 0) if alt else None
+        return t
 
     def code_target(self, v):
         if self.linker.level == 0:      # the baseline links tools/gen_globals.py's own globals.obj
@@ -357,6 +379,17 @@ class Linker:
         self.vft_run_refs = set()        # addresses bound inside an original vftable (measured)
         self.fake_literal_at = set()     # original addresses a literal stood in for (bind_literal)
         self.fake_vftables = set()       # ... of them, vftables (their complete-object locator pointer comes too)
+        self.inner_other = set()         # addresses inside an object's item past its original bytes (data_target)
+        self.prefix_cache, self.moved_names = {}, set()
+        self.objs_by_rel = collections.defaultdict(list)
+        for o in objs:
+            self.objs_by_rel[o.rel].append(o)
+        self.placed_in = {(a, name): where for a, size, name, external, where in sv.data_placements() if name}
+        self.placed_names_at = collections.defaultdict(list)
+        for a, size, name, external, where in sv.data_placements():
+            if name and external:
+                self.placed_names_at[a].append(name)
+        self.rtti_other = {}             # RTTI records whose placement is not the original's -> the one used instead
         self.log('%d objects loaded [%.0fs]' % (len(objs), time.time() - self.t0))
 
     # -- owners ------------------------------------------------------------------------------------------------------
@@ -777,8 +810,12 @@ class Linker:
         where the original's object takes 12 to 28) and the matched constructors write the whole object, so laid out
         by the declarations each one overwrote its neighbours (a FloatSetting's name pointer: AddSettingKey then
         called _stricmp(NULL)). The same goes for a variable the decomp declares const where the original's is
-        writable (BSAnimGroupSequence::ms_kRTTI: its initialiser constructs it). A variable stays in its object when
-        it is a COMDAT or thread-local, or the original address is not writable data."""
+        writable (BSAnimGroupSequence::ms_kRTTI: its initialiser constructs it).
+        At an address of the original's read-only data a definition is kept only when its bytes are the original's
+        (same_structure): a unit defines a writable zero `int DAT_010173f0` where the original has the constant
+        basic_string::npos (0xffffffff), every unit's npos was unified onto it, and find_last_of returned 0 (the
+        relink threw length_error parsing InterfaceShared.tai, launch 19). A variable stays in its object when it is
+        a COMDAT or thread-local, or the original address is not data."""
         stats = collections.Counter()
         g = self.generator
         for name, ds in sorted(self.definitions().items()):
@@ -793,13 +830,28 @@ class Linker:
             if kind not in ('data', 'bss', 'rdata') or sec.is_comdat or s.aux:
                 continue
             a = self.def_address(obj, si)
-            if a is None or self.sv.region(a) not in ('data', 'bss') or a in self.lib_data_at:
+            if a is None or a in self.lib_data_at:
+                continue
+            region = self.sv.region(a)
+            if region in ('rdata', 'const'):
+                nxt = min([t.value for t in sec.symbols if t.value > s.value] or [len(sec.data or b'')])
+                if kind != 'bss' and nxt > s.value and self.same_structure(sec, s.value, a, nxt - s.value):
+                    continue
+                obj.undefine.add(si)
+                g.add_named(name, a)
+                self.moved_names.add(name)
+                if nxt > s.value:
+                    self.moved_ends.add(a + nxt - s.value)
+                stats['read-only data of other bytes than the original\'s (%s in the object)' % kind] += 1
+                continue
+            if region not in ('data', 'bss'):
                 continue
             if kind == 'rdata':     # const in the decomp, written in the original (an NiRTTI its initialiser builds)
                 kind = 'read-only'
             nxt = min([t.value for t in sec.symbols if t.value > s.value] or [len(sec.data)])
             obj.undefine.add(si)
             g.add_named(name, a)
+            self.moved_names.add(name)
             self.moved_ends.add(a + nxt - s.value)
             stats['%s variables given the original layout' % kind] += 1
         return stats
@@ -823,6 +875,69 @@ class Linker:
             if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA or not self.same_structure(sec, s.value, a, size):
                 out.add(a + size)
         return out
+
+    def original_prefix(self, name, a, off):
+        """The item an object defines under name at original address a has the original's bytes (same_structure)
+        from its start through offset off: a pointer to a + off may then be bound to name + off. A name the link
+        provides from globals.obj instead (plan_layout) has the original's layout anyway."""
+        if name in self.provided_by_globals or name in self.moved_names:
+            return True
+        key = (a, name)
+        if key not in self.prefix_cache:
+            n = None
+            for obj in self.objs_by_rel.get(self.placed_in.get(key), ()):
+                s = next((s for s in obj.coff.by_name.get(name, ()) if s.section > 0), None)
+                if s is None:
+                    continue
+                sec = obj.coff.sections[s.section]
+                n = 0 if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA or not sec.data else \
+                    self.structure_prefix(sec, s.value, a, len(sec.data) - s.value)
+                break
+            self.prefix_cache[key] = n
+        n = self.prefix_cache[key]
+        return n is None or n > off
+
+    def original_whole(self, name, a):
+        """The item an object defines under name at original address a has the original's bytes (same_structure)
+        over the whole of the original's item there (to the next address anything points at)."""
+        key = ('whole', a, name)
+        if key not in self.prefix_cache:
+            ok = True
+            for obj in self.objs_by_rel.get(self.placed_in.get((a, name)), ()):
+                s = next((s for s in obj.coff.by_name.get(name, ()) if s.section > 0), None)
+                if s is None:
+                    continue
+                sec = obj.coff.sections[s.section]
+                extent = max(self.generator.next_boundary(a, fine=True) - a, 1)
+                have = len(sec.data or b'') - s.value
+                ok = have >= extent and self.structure_prefix(sec, s.value, a, extent) >= extent
+                break
+            self.prefix_cache[key] = ok
+        return self.prefix_cache[key]
+
+    def structure_prefix(self, sec, off, a, size):
+        """How many leading bytes of the section's [off, off+size) have the original's structure at a, as
+        same_structure() judges it."""
+        orig = None
+        while size > 0 and orig is None:
+            orig = self.prog.read(a, size)
+            size = size if orig is not None else size // 2
+        if not orig:
+            return 0
+        size = min(size, len(orig))
+        relocated = {o - off: typ for o, si, typ in sec.relocs if off <= o < off + size}
+        sites = self.prog.site_set
+        i = 0
+        while i < size:
+            if i in relocated:
+                if relocated[i] != DIR32 or (a + i) not in sites:
+                    return i
+                i += 4
+                continue
+            if (a + i) in sites or sec.data[off + i] != orig[i]:
+                return i
+            i += 1
+        return size
 
     def same_structure(self, sec, off, a, size):
         """The section's bytes [off, off+size) are the original's at a: a relocated field where the original has a
@@ -1993,6 +2108,9 @@ def main():
     result['predicted_unresolved'] = len(predicted)
     result['missing_owner_addresses'] = len(L.missing)
     result['addresses inside an original vftable'] = len(L.vft_run_refs)
+    result["addresses inside an object's item past its original bytes"] = len(L.inner_other)
+    result["RTTI records placed with other bytes than the original's"] = collections.Counter(
+        'another placement there' if v else "the original's copy" for v in L.rtti_other.values())
     result['placement ends that are not the original\'s'] = len(L.false_ends)
     result['A1.4 aliases at a short vftable, given the original\'s bytes'] = L.realiased
     if not args.no_link:

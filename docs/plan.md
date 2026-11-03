@@ -81,7 +81,8 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       `tools/ghidra/analyze_image.ps1`) → `docs/out_of_scope.md` (every unlisted range of 16+ bytes, all 406 of
       them, plus every library member in link order) and findings §11. Of the 854,593 unlisted bytes:
       - 488,224 are INT3 fill.
-      - 146,453 are stock SP1 runtime (323 members, byte-exact, relocations consistent).
+      - 146,453 are stock SP1 runtime (323 members, byte-exact, relocations consistent; 318 since milestone 2
+        found nine same-bytes misidentifications, findings §11).
       - 134,138 are EH code of recipe functions. Their units already compile 122,691 bytes of it byte for byte
         (the matcher never checked them); the rest compile differently.
       - 7,278 are NVAPI and DirectInput static code.
@@ -139,6 +140,11 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       documented code island; keep the "Launches" and debt tables in `docs/link.md` current and add findings
       section 14. Hazards to expect are listed in `docs/link.md` (RTTI class identity, code reached only by name,
       initialiser order, TLS, traps, missing imports).
+      In progress (2026-11-03, launches 12-28): **past the hardware check** (it was right; the game's `_stricmp` ran
+      `_wcscoll`, an A1.3 misidentification, now chosen by evidence), then three link rules (read-only constants,
+      pointers inside an item, RTTI records). WinMain now runs to about 50 lines before its main loop; the open stop
+      is a sound thread copying a message into a NULL slot (`CopyFrom` 0x00ae7990). The probe now runs your original
+      too (through a real-entry copy outside the repo) and names points in both images.
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
