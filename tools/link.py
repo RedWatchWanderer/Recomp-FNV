@@ -664,19 +664,29 @@ class Linker:
         self.plan_original_rtti(longest)
         # A1.4 aliases a name to the object's definition at its address (?DAT_010c1604 -> ??_7FUN_00c3db60, a vftable
         # of 1 slot where the original's has 23: the constructor that stores it by that name made the game call a
-        # string). There, as canon() does, the name is the original's bytes instead.
+        # string). There, as canon() does, the name is the original's bytes instead. The same where the owner is now
+        # the original's copy (plan_original_rtti): GetSkillAttributeAndBase indexes ?DAT_0119b17c, whose address is
+        # the original's type descriptor of Sun with the table of skill settings right after it; the alias led to the
+        # object's descriptor of another name and unrelated data after it (launch 35).
         g = self.generator
-        self.realiased = 0
+        self.realiased = self.realiased_rtti = 0
+        td_owner = {}
+        for a, size, name, external, where in sv.data_placements():
+            if external and name and name.startswith('??_R0'):
+                td_owner.setdefault(a, name)
         for r in self.rows:
             if r['kind'] != 'data' or r['resolution'] != 'alias' or r['name'] not in g.aliases or not r.get('address'):
                 continue
             a = int(r['address'], 16)
-            if a in self.short_vft or self.inside_vft_run(a):
+            copied = self.rtti_vftables and (a in self.rtti_copy or (
+                a in td_owner and self.descriptor_name_differs(td_owner[a], a)))
+            if a in self.short_vft or self.inside_vft_run(a) or copied:
                 del g.aliases[r['name']]
                 g.add_named(r['name'], a)
                 if a in self.short_vft:
                     g.add_storage(a - 4)        # its complete-object locator pointer: RTTI reads vftable[-1]
                 self.realiased += 1
+                self.realiased_rtti += bool(copied)
         self.false_ends = self.placement_false_ends()
         self.moved_ends = set()          # declared ends of variables plan_layout gives the original's layout
         self.provided_by_globals = {r['name'] for r in self.rows if r['kind'] == 'data' and r['resolution'] in (
@@ -2275,6 +2285,7 @@ def main():
     result["addresses inside an object's item past its original bytes"] = len(L.inner_other)
     result["placed classes given the original's RTTI hierarchy"] = dict(
         vftables=L.rtti_vftables, records=dict(collections.Counter(L.rtti_copy.values())),
+        aliases_given_the_copy=L.realiased_rtti,
         type_descriptors=dict(collections.Counter(L.rtti_td_copy.values())))
     if L.rtti_vftables:     # the descriptors given the original's copy, for tools/rtti_classes.py's work list
         names = {a: (L.prog.read(a + 8, 160) or b'').split(bytes([0]))[0].decode('latin-1') for a in L.rtti_td_copy}
