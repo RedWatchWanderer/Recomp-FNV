@@ -78,7 +78,13 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    - **writable variables get the original's layout** (6,390 in `.bss`, 1 in `.data`, and 4 the decomp declares
      const but the original writes): the definition becomes a reference and `globals.obj` provides the
      name at its original address among its original neighbours. The decomp declares most global objects as stubs
-     (4 bytes where the original's object takes 12 to 28) and the matched constructors write the whole object;
+     (4 bytes where the original's object takes 12 to 28) and the matched constructors write the whole object.
+     The same holds for static variables (486: 478 in `.bss`, 8 in `.data`), function-local statics and their
+     guard flags among them: the audio manager is `static FUN_00ad90e0_shell sInstance`, an empty shell of 1 byte
+     where the original's object takes 0x188, and its constructor wrote over its guard and neighbours. A static
+     becomes an external name globals.obj provides; one in a COMDAT section of its own (each function-local static
+     is) keeps its definition, which names the section (LNK1143 otherwise), and the object's relocations to it
+     move to the new name;
    - **a placement ends the original's item only where the object's bytes are the original's** (relocated fields
      where the original has pointers, equal bytes elsewhere): a char array declared longer than the original's
      string, a vftable longer than the class's, a type descriptor of another name, a literal padded to 4 bytes (the
@@ -163,7 +169,7 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | runtime-name thunks ("any" COMDAT) | `code.obj` | 14 | 70 |
 | data no object defines (A1.4) | `globals.obj` | 36,715 names | 0.5 MB in all |
 | data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
-| writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes) | `globals.obj` | 6,395 names | |
+| writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | 6,881 names | |
 | A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,081 names | |
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
@@ -223,16 +229,18 @@ Launches 1-11 are milestone 1's; 12 on are milestone 2's.
 | 21-22 | same, and the original | the first registrations agree; entry 232 of the class table (0x010d5430) is original 0x011bba5c, an `hkClass`, and in the relink "type descriptor 0x011bba44 + 0x18" | the decomp's descriptor there has another, longer class name, so the object after it fell inside it | a pointer binds inside an item only as far as the item's bytes are the original's (139) |
 | 23 | + item extents | uncaught `std::__non_rtti_object` ("no RTTI data") from `dynamic_cast` in `FUN_004603b0` at 5.0 s | | |
 | 24-26 | same | the access violation it converts: `FindMITargetTypeInstance` reads a NULL base class descriptor walking `BGSTextureSet`'s hierarchy, whose `TESObject` entry points to `AED0Model`'s hierarchy (1 base) | RTTI records placed by following the original's pointers from a vftable a unit names under another class | RTTI records own an address only with the original's bytes (1,467) |
-| 27 | + RTTI records | null write in `CopyFrom` (0x00ae7990) on a sound thread at 3.9 s, called by the audio manager (`FUN_00adbb30`) with no message slot | | open |
+| 27 | + RTTI records | null write in `CopyFrom` (0x00ae7990) on a sound thread at 3.9 s, called by the audio manager (`FUN_00adbb30`) with no message slot | the pool is empty and may not grow: in the original it holds 256 messages before its first use. The audio manager is the function-local static `sInstance` of `FUN_00ad9060`, in the relink a 1-byte static at an odd address whose constructor overwrote its guard | static variables get the original's layout too (486) |
 | 28 | same | main thread traced: `FUN_00866ff0` (WinMain, about 50 lines before the main loop) at 2.45 s; the crash comes first | | |
+| 29 | + statics | no sound crash; the main thread loads your data files (`TESDataHandler::LoadDataFiles`) and faults at 3.5 s in `CopyVariableList` (0x005ac020), called from `TESQuest::InitItem`: the script's variable list pointer is 0x32e3d | | open: the 15th launch since the last new stage, so the run stopped here |
 | original | your plain image under the same probe | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
 
 **Where it stands**: the relink gets through the C runtime's start-up, all 17,725 game initialisers, Steam and
-Direct3D initialisation, the hardware check, the interface atlas, Havok's class registration and `dynamic_cast` on
-forms, to `WinMain` about 50 lines before its main loop (2.5 s); a sound thread then writes through a NULL message
-slot. Each stop since launch 12 was a binding the matcher cannot see, and each fix is a rule that changed many places
-at once (9 runtime functions, 21 constants, 139 pointers, 1,467 RTTI records).
+Direct3D initialisation, the hardware check, the interface atlas, Havok's class registration, `dynamic_cast` on
+forms and the audio manager, into `WinMain`'s loading of your data files, where the first quest's script has a
+garbage variable list (3.5 s). The main loop is about 50 lines further on. Each stop since launch 12 was a binding
+the matcher cannot see, and each fix is a rule that changed many places at once (9 runtime functions, 21 constants,
+139 pointers, 1,467 RTTI records, 486 statics).
 
 The probe (`tools/launch_probe.py`) names points by what they are in the original, so one command line runs both
 images: `--break`/`--trace`/`--trace-ret SPEC` (a recipe or map name, or an original address, `+0x<offset>`),
@@ -254,7 +262,10 @@ safeguard existed; `FalloutPrefs.ini` was rewritten then (by the launcher or the
 Things the link resolves but a boot may still trip on, in rough order of likely impact:
 
 - **The hardware check** (launch 11): resolved, launch 14. The adapter check was right; `_stricmp` was `_wcscoll`.
-- **The audio manager** (launch 27): a sound thread copies a message into a NULL slot from its pool; open.
+- **The audio manager** (launch 27): resolved, launch 29 (a function-local static of 1 byte).
+- **Loading the data files** (launch 29): `TESQuest::InitItem` copies a script's variable list whose pointer is
+  0x32e3d; open. The calls of `CopyVariableList` match the original's, so the list itself (built while the script
+  forms load) is where to look, with A/B traces of the first quest's script in both images.
 - **What the matcher cannot see.** Every launch failure so far was the same kind of thing: the matcher compares code
   with relocated fields masked, so the decomp can name any symbol at a relocated field (a string for a vftable, a
   4-byte stub for a 28-byte object, a const for a written variable, an alias to a vftable of 1 slot), and only a

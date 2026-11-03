@@ -140,11 +140,12 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       documented code island; keep the "Launches" and debt tables in `docs/link.md` current and add findings
       section 14. Hazards to expect are listed in `docs/link.md` (RTTI class identity, code reached only by name,
       initialiser order, TLS, traps, missing imports).
-      In progress (2026-11-03, launches 12-28): **past the hardware check** (it was right; the game's `_stricmp` ran
-      `_wcscoll`, an A1.3 misidentification, now chosen by evidence), then three link rules (read-only constants,
-      pointers inside an item, RTTI records). WinMain now runs to about 50 lines before its main loop; the open stop
-      is a sound thread copying a message into a NULL slot (`CopyFrom` 0x00ae7990). The probe now runs your original
-      too (through a real-entry copy outside the repo) and names points in both images.
+      Stopped 2026-11-03 after launch 29, the 15th since the last new stage (brief's limit): **past the hardware
+      check** (it was right; the game's `_stricmp` ran `_wcscoll`, an A1.3 misidentification, now chosen by
+      evidence), then four link rules (read-only constants, pointers inside an item, RTTI records, static variables).
+      WinMain now loads your data files; the open stop is `TESQuest::InitItem` copying a script variable list whose
+      pointer is 0x32e3d (`CopyVariableList` 0x005ac020), about 50 lines of WinMain before the main loop. The probe
+      runs your original too (through a real-entry copy outside the repo) and names points in both images.
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.

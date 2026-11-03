@@ -411,7 +411,10 @@ From `tools/launch_probe.py` runs of the relink and of your plain image side by 
     is longer than the original's, so the `hkClass` after it became an offset into it. 139 addresses;
   - *what a placed RTTI record is*: placing compiler records by following the original's pointers from a vftable
     trusts the unit's name for that vftable; one unit's `AED0Model` is `TESObject`, and `dynamic_cast` walked
-    `AED0Model`'s one-entry base class array as `TESObject`'s three. 1,467 records.
+    `AED0Model`'s one-entry base class array as `TESObject`'s three. 1,467 records;
+  - *how big a static is*: the layout rule for writable variables covered external names only, and a function-local
+    static (with its guard flag) is a static of its object. The audio manager is `static FUN_00ad90e0_shell
+    sInstance`, an empty shell of 1 byte where the original's object takes 0x188. 486 statics.
 - **Running your original next to the relink** needs the real entry point: started outside Steam, the Steam stub
   never hands over (no Direct3D, nothing of the game, in 45 s), so the earlier "the original passes the hardware
   check" had not run the game. A copy of the plain image with the real entry point (0x00ecc4db) in its header runs
@@ -421,5 +424,6 @@ From `tools/launch_probe.py` runs of the relink and of your plain image side by 
   same call site is the bug, and two techniques found every one: compare a function's call targets and data
   references between the images (translated through the link map), then trace its call sites with a dump of the
   local that goes wrong.
-- **Where it stands**: WinMain runs to about 50 lines before its main loop (2.5 s); a sound thread then copies a
-  message into a NULL slot (`CopyFrom`, 0x00ae7990, called by the audio manager).
+- **Where it stands** (launch 29, the 15th since the hardware check, so the run stopped there): WinMain loads your
+  data files, and `TESQuest::InitItem` faults copying a script's variable list whose pointer is 0x32e3d (3.5 s).
+  The main loop is about 50 lines of WinMain further on.

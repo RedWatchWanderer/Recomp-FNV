@@ -854,6 +854,46 @@ class Linker:
             self.moved_names.add(name)
             self.moved_ends.add(a + nxt - s.value)
             stats['%s variables given the original layout' % kind] += 1
+        # The same for static variables: a function-local static and its guard flag are statics of the object. The
+        # audio manager is `static FUN_00ad90e0_shell sInstance` in FUN_00ad9060, an empty shell of 1 byte where the
+        # original's object takes 0x188: its constructor wrote over the guard and its neighbours, and a sound thread
+        # found the message pool empty (launch 27). The static becomes an external name (renamed if taken) that
+        # globals.obj provides at its original address. (Each function-local static is a COMDAT section of its own;
+        # a static is private to its object, so no other object's copy of that COMDAT can stand in for it.)
+        for obj in self.objs:
+            for s in list(obj.coff.symbols.values()):
+                if s.storage != 3 or s.section <= 0 or s.aux or s.index in obj.undefine:
+                    continue
+                sec = obj.coff.sections[s.section]
+                kind = section_kind(sec)
+                if kind not in ('data', 'bss') or s.name == sec.name or s.name.startswith('$'):
+                    continue
+                a = self.def_address(obj, s.index)
+                if a is None or self.sv.region(a) not in ('data', 'bss') or a in self.lib_data_at:
+                    continue
+                nxt = min([t.value for t in sec.symbols if t.value > s.value] or [len(sec.data or b'')])
+                if sec.is_comdat:
+                    # the symbol names its COMDAT section and must stay (LNK1143): the object's references to it
+                    # are pointed at the name globals.obj provides instead, and the section is left to /OPT:REF
+                    name = '%s$fnv%08x' % (s.name, a)
+                    ext = obj.ext(name)
+                    for secn, rsec in enumerate(obj.coff.sections):
+                        if rsec is None or secn == 0:
+                            continue
+                        for n, (off, rsi, typ) in enumerate(rsec.relocs):
+                            tgt = obj.redirect.get((secn, n), (rsi, 0))
+                            if tgt[0] == s.index:
+                                obj.redirect[(secn, n)] = (ext, tgt[1])
+                else:
+                    name = self.owner_name(obj, s.index, a)
+                    obj.undefine.add(s.index)
+                if name in self.moved_names:
+                    continue
+                g.add_named(name, a)
+                self.moved_names.add(name)
+                if nxt > s.value:
+                    self.moved_ends.add(a + nxt - s.value)
+                stats['static %s variables given the original layout' % kind] += 1
         return stats
 
     def placement_false_ends(self):
