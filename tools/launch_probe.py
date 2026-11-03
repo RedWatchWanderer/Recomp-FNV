@@ -1,17 +1,37 @@
 #!/usr/bin/env python3
-"""Plan A2.1/A3: start the relinked executable once under a minimal debugger and record how far it gets.
+"""Plan A2: start the relinked executable (or your plain image) once under a minimal debugger and record how far it gets.
 
 It runs C:/fnv-toolchain/link/FalloutNV_relink.exe from where it is, with your game folder as the working directory
 (the game finds Data\\ and its DLLs there; nothing is copied anywhere), SteamAppId set so steam_api initialises
 without a steam_appid.txt, and Windows' crash dialogs off. Every exception is recorded with its address and the
 symbol of the link map that holds it (a name the decomp gives, an island _fnv_code_<original address>, a runtime
 function); the first unhandled one (second chance) ends the run, as does process exit or the time limit. The
-process is always terminated at the end. Results go to tools/out/launch.json (addresses and names only).
+process is always terminated at the end. Results go to tools/out/launch.json (addresses, names and the strings the
+recorded registers point at; gitignored).
 
 Some exits raise no exception: the runtime's invalid-parameter handler (_invoke_watson, exit code 0xC0000417) and
-fatal runtime errors (_amsg_exit) end the process directly. So an INT3 is written at each --break function of the map
-(by default those and ___crtExitProcess, which every runtime exit goes through); reaching one ends the run with the
-registers and the call chain at that point.
+fatal runtime errors (_amsg_exit) end the process directly. So an INT3 is written at each of those functions of the map
+and at ___crtExitProcess, which every runtime exit goes through; reaching one ends the run with the registers and the
+call chain at that point.
+
+Points name what they stand for in the original, so one command line works for both images (--exe <plain image> runs
+the original the same way, for comparison):
+  SPEC = a name of the link map or of the recipe (FUN_004da570, a decorated name), or an original address
+         (0x004da570), either optionally +0x<offset>. In the plain image a name is the recipe's address. In the relink
+         nothing is at its original address: a table built from the link map translates (every listed function and
+         every data name globals.obj places keeps the original's bytes and layout, so an offset inside one is the same
+         offset in the relink; names carrying their address, $fnv<address> and _fnv_code_/_fnv_data_<address>, too).
+  --break SPEC       stop the run when SPEC is reached (repeatable), with the call chain and 64 stack dwords
+  --trace SPEC       record each time SPEC is reached (registers, arguments, the strings they point at) and go on
+  --trace-ret SPEC   the same, and also the value it returns (EAX at the return address)
+  --hits N           at most N records per trace point; then it is removed (default 8)
+  --dump SPEC[:N]    N bytes (default 16) at SPEC, read at every stop and record, with the strings its dwords point at;
+                     @esp+0x20:28 (any register, an offset) is where the register points at that moment
+
+Your plain image keeps the Steam build's stub (`.bind`) as its entry point, and started this way the stub never hands
+over: no Direct3D, no steam_api, nothing of the game runs (45 s measured). So for an image whose entry point is
+outside `.text` the probe runs a copy that differs only in the header's entry point, set to the real one (--entry,
+default 0x00ecc4db, findings section 11): <image>_oep.exe next to the image, outside the repository, made once.
 
 The game writes your settings (Documents\\My Games\\FalloutNV\\*.ini) and can start other programs (its launcher). A
 relink with a bug could write wrong settings, so every .ini there is copied to --backup-dir/<time>/ (by default under
@@ -19,7 +39,8 @@ C:/fnv-toolchain/link/prefs_backup) before the run and the report names any that
 the game folder) that the run started is closed at the end and named in the report.
 
 usage: python tools/launch_probe.py [--exe C:/fnv-toolchain/link/FalloutNV_relink.exe]
-           [--game "E:/SteamLibrary/steamapps/common/Fallout New Vegas"] [--seconds 90] [--break NAME ...]
+           [--game "E:/SteamLibrary/steamapps/common/Fallout New Vegas"] [--seconds 90]
+           [--break SPEC ...] [--trace SPEC ...] [--trace-ret SPEC ...] [--hits 8] [--dump SPEC[:N] ...]
 """
 import argparse
 import bisect
@@ -35,6 +56,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+UNITS = os.path.join(ROOT, 'fnv_decomp', 'build', 'units.json')
+GLOBALS_MAP = os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json')
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 
 DEBUG_ONLY_THIS_PROCESS = 0x2
@@ -44,10 +67,13 @@ DBG_EXCEPTION_NOT_HANDLED = 0x80010001
 EXCEPTION_DEBUG_EVENT, CREATE_PROCESS_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT = 1, 3, 5
 LOAD_DLL_DEBUG_EVENT, OUTPUT_DEBUG_STRING_EVENT = 6, 8
 BREAKPOINTS = (0x80000003, 0x4000001F)           # int3, and WOW64's int3 of a 32-bit process
+SINGLE_STEPS = (0x80000004, 0x4000001E)          # trap flag or debug register, and WOW64's
 NAMES = {0xC0000005: 'access violation', 0x80000003: 'breakpoint', 0x4000001F: 'breakpoint (WOW64)',
          0xE06D7363: 'C++ exception', 0xC000001D: 'illegal instruction', 0xC0000094: 'integer divide by zero',
          0xC00000FD: 'stack overflow', 0xC0000409: 'stack buffer overrun (/GS)', 0x406D1388: 'thread name',
-         0xC0000135: 'DLL not found', 0xC0000139: 'entry point not found', 0x80000004: 'single step'}
+         0xC0000135: 'DLL not found', 0xC0000139: 'entry point not found', 0x80000004: 'single step',
+         0x4000001E: 'single step (WOW64)', 0xC0000008: 'invalid handle'}
+STEAM_REAL_ENTRY = 0x00ecc4db                    # libcmt _WinMainCRTStartup in the original (findings section 11)
 
 
 class EXCEPTION_RECORD(ctypes.Structure):
@@ -90,7 +116,7 @@ class DEBUG_EVENT(ctypes.Structure):
 
 
 class WOW64_CONTEXT(ctypes.Structure):
-    """The register state of a 32-bit thread (Wow64GetThreadContext)."""
+    """The register state of a 32-bit thread (Wow64GetThreadContext). Dr holds Dr0-Dr3, Dr6, Dr7."""
     _fields_ = [('ContextFlags', wt.DWORD), ('Dr', wt.DWORD * 6), ('FloatSave', ctypes.c_byte * 112),
                 ('SegGs', wt.DWORD), ('SegFs', wt.DWORD), ('SegEs', wt.DWORD), ('SegDs', wt.DWORD),
                 ('Edi', wt.DWORD), ('Esi', wt.DWORD), ('Ebx', wt.DWORD), ('Edx', wt.DWORD), ('Ecx', wt.DWORD),
@@ -99,38 +125,34 @@ class WOW64_CONTEXT(ctypes.Structure):
 
 
 WOW64_CONTEXT_CONTROL_INTEGER = 0x00010003
-THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION = 0x0008, 0x0040
+THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_QUERY_INFORMATION = 0x0008, 0x0010, 0x0040
 k32.OpenThread.restype = wt.HANDLE
 k32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 k32.Wow64GetThreadContext.argtypes = [wt.HANDLE, ctypes.POINTER(WOW64_CONTEXT)]
+k32.Wow64SetThreadContext.argtypes = [wt.HANDLE, ctypes.POINTER(WOW64_CONTEXT)]
+REGISTERS = ('Eip', 'Esp', 'Ebp', 'Eax', 'Ebx', 'Ecx', 'Edx', 'Esi', 'Edi')
 
 
-def thread_state(hproc, tid, syms, text):
-    """Registers of a stopped thread and the code addresses on its stack (return addresses, mostly): a call chain."""
-    h = k32.OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, False, tid)
+def get_context(tid, flags=WOW64_CONTEXT_CONTROL_INTEGER):
+    h = k32.OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION, False, tid)
     if not h:
         return None
     try:
         ctx = WOW64_CONTEXT()
-        ctx.ContextFlags = WOW64_CONTEXT_CONTROL_INTEGER
-        if not k32.Wow64GetThreadContext(h, ctypes.byref(ctx)):
-            return None
+        ctx.ContextFlags = flags
+        return ctx if k32.Wow64GetThreadContext(h, ctypes.byref(ctx)) else None
     finally:
         k32.CloseHandle(h)
-    regs = {r: '0x%08x' % getattr(ctx, r) for r in ('Eip', 'Esp', 'Ebp', 'Eax', 'Ebx', 'Ecx', 'Edx', 'Esi', 'Edi')}
-    raw = read(hproc, ctx.Esp, 4 * 256)
-    chain = []
-    for i in range(0, len(raw) - 3, 4):
-        v = int.from_bytes(raw[i:i + 4], 'little')
-        if text[0] <= v < text[1]:
-            w = syms.at(v)
-            chain.append(dict(stack='esp+0x%x' % i, address='0x%08x' % v,
-                              symbol=('%s+0x%x' % (w['symbol'], w['offset'])) if w else None,
-                              object=w['object'] if w else None))
-            if len(chain) >= 24:
-                break
-    words = ['0x%08x' % int.from_bytes(raw[i:i + 4], 'little') for i in range(0, min(len(raw), 4 * 64) - 3, 4)]
-    return dict(registers=regs, eip_symbol=syms.at(ctx.Eip), stack_code_addresses=chain, stack=words)
+
+
+def set_context(tid, ctx):
+    h = k32.OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION, False, tid)
+    if not h:
+        return False
+    try:
+        return bool(k32.Wow64SetThreadContext(h, ctypes.byref(ctx)))
+    finally:
+        k32.CloseHandle(h)
 
 
 class STARTUPINFO(ctypes.Structure):
@@ -213,14 +235,13 @@ def processes(names):
     return out
 
 
-def write_int3(hproc, addr):
-    """An INT3 at addr in the debuggee's code (made writable for the write); True when it is there."""
+def write_byte(hproc, addr, value):
+    """value at addr in the debuggee's code (made writable for the write); True when it is there."""
     old = wt.DWORD()
     if not k32.VirtualProtectEx(hproc, ctypes.c_void_p(addr), 1, 0x40, ctypes.byref(old)):   # PAGE_EXECUTE_READWRITE
         return False
     done = ctypes.c_size_t()
-    int3 = ctypes.c_char_p(bytes([0xcc]))
-    ok = k32.WriteProcessMemory(hproc, ctypes.c_void_p(addr), int3, 1, ctypes.byref(done))
+    ok = k32.WriteProcessMemory(hproc, ctypes.c_void_p(addr), ctypes.c_char_p(bytes([value])), 1, ctypes.byref(done))
     k32.VirtualProtectEx(hproc, ctypes.c_void_p(addr), 1, old.value, ctypes.byref(old))
     k32.FlushInstructionCache(hproc, ctypes.c_void_p(addr), 1)
     return bool(ok) and done.value == 1
@@ -234,28 +255,295 @@ def read(hproc, addr, n):
     return buf.raw[:got.value]
 
 
-class MapSymbols:
-    """Public and static symbols of the link map, by address."""
+def dword(hproc, addr):
+    raw = read(hproc, addr, 4)
+    return int.from_bytes(raw, 'little') if len(raw) == 4 else None
+
+
+def peek_string(hproc, addr, n=96):
+    """The C string at addr when it looks like one (2+ printable characters), else None."""
+    if not 0x10000 <= addr < 0x80000000:
+        return None
+    raw = read(hproc, addr, n)
+    end = raw.find(b'\0')
+    s = raw if end < 0 else raw[:end]
+    if len(s) >= 2 and all(32 <= c < 127 or c in (9, 10, 13) for c in s):
+        return s.decode('latin-1') + ('' if end >= 0 else '...')
+    return None
+
+
+def describe(hproc, value):
+    """What a register or stack value points at: a string, or the strings among the first 4 dwords it points at."""
+    s = peek_string(hproc, value)
+    if s is not None:
+        return repr(s)
+    if not 0x10000 <= value < 0x80000000:
+        return None
+    raw = read(hproc, value, 16)
+    parts = []
+    for i in range(0, len(raw) - 3, 4):
+        s = peek_string(hproc, int.from_bytes(raw[i:i + 4], 'little'))
+        if s is not None:
+            parts.append('[+%x]=%r' % (i, s))
+    return ' '.join(parts) or None
+
+
+class Symbols:
+    """Names of the running image's addresses, and where an original address is in it.
+
+    The relink is named from its link map; an original address is translated through the names that carry one: the
+    recipe's listed functions (address and size), globals.obj's data names (tools/out/link_globals_map.json: address
+    and size), $fnv<address> and _fnv_code_/_fnv_data_<address> names, and names whose own identifier is FUN_/DAT_/g_
+    <address>. Listed functions and globals.obj islands keep the original's bytes and layout, so an offset inside one
+    is the same offset in the relink. The plain image is named from the recipe and runs at the original addresses."""
+    OWN = re.compile(r'^[?_]*(?:FUN|DAT|g|UNK|SUB|LAB|PTR|fnvFloat|_fnv_code|_fnv_data|fnv_code|fnv_data)_([0-9a-f]{8})(?:@|$)')
     LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
 
-    def __init__(self, path):
+    def __init__(self, exe, relink):
+        self.relink = relink
+        self.recipe = {}                                 # symbol -> {(original address, size)}
+        self.recipe_rows = []                            # (original address, size, symbol, unit)
+        if os.path.exists(UNITS):
+            with open(UNITS, encoding='utf-8') as f:
+                for u in json.load(f)['units']:
+                    for fn in u.get('functions', []):
+                        a = int(fn['address'], 16)
+                        self.recipe.setdefault(fn['symbol'], set()).add((a, fn.get('size') or 1))
+                        self.recipe_rows.append((a, fn.get('size') or 1, fn['symbol'], u['source']))
+        self.recipe_rows.sort()
         rows = []
-        if os.path.exists(path):
-            with open(path, encoding='latin-1') as f:
-                for line in f:
-                    m = self.LINE.match(line)
-                    if m and int(m.group(2), 16):
-                        rows.append((int(m.group(2), 16), m.group(1), m.group(3)))
+        if relink:
+            path = os.path.splitext(exe)[0] + '.map'
+            if os.path.exists(path):
+                with open(path, encoding='latin-1') as f:
+                    for line in f:
+                        m = self.LINE.match(line)
+                        if m and int(m.group(2), 16):
+                            rows.append((int(m.group(2), 16), m.group(1), m.group(3)))
+        else:
+            rows = [(a, s, u) for a, n, s, u in self.recipe_rows]
         rows.sort()
         self.rows = rows
         self.starts = [r[0] for r in rows]
+        self.by_name = {}
+        for a, n, o in rows:
+            self.by_name.setdefault(n, a)
+        self._pieces = None
 
     def at(self, a):
+        """The name of the map that holds a; of several names at one address, one that stands for an original one."""
         i = bisect.bisect_right(self.starts, a) - 1
         if i < 0:
             return None
-        addr, name, obj = self.rows[i]
+        j = i
+        while self.relink and j > 0 and self.rows[j - 1][0] == self.rows[i][0] and i - j < 64:
+            if self.original_of_name(self.rows[j][1]):
+                break
+            j -= 1
+        if not self.original_of_name(self.rows[j][1]):
+            j = i
+        addr, name, obj = self.rows[j]
         return dict(symbol=name, offset=a - addr, object=obj)
+
+    def original_of_name(self, name, taken=()):
+        """(original address, size) the name stands for, or None."""
+        m = re.search(r'\$fnv([0-9a-f]{8})$', name)
+        if m:
+            base = name[:m.start()]
+            size = next((s for a, s in self.recipe.get(base, ()) if a == int(m.group(1), 16)), 1)
+            return int(m.group(1), 16), size
+        if name in self.recipe:
+            cands = sorted(self.recipe[name] - set(taken)) or sorted(self.recipe[name])
+            return cands[0]
+        g = self.globals.get(name)
+        if g:
+            return g
+        m = self.OWN.match(name)
+        if m:
+            return int(m.group(1), 16), 1
+        return None
+
+    @property
+    def globals(self):
+        if not hasattr(self, '_globals'):
+            self._globals = {}
+            if self.relink and os.path.exists(GLOBALS_MAP):
+                with open(GLOBALS_MAP, encoding='utf-8') as f:
+                    for n, v in json.load(f).get('symbols', {}).items():
+                        self._globals[n] = (int(v['address'], 16), v.get('size') or 1)
+        return self._globals
+
+    def pieces(self):
+        """Sorted (original address, size, address here, name) for every map name that stands for an original address."""
+        if self._pieces is None:
+            fnv = {}
+            for a, n, o in self.rows:
+                m = re.search(r'^(.*)\$fnv([0-9a-f]{8})$', n)
+                if m:
+                    fnv.setdefault(m.group(1), set()).add(int(m.group(2), 16))
+            out, gen = [], []
+            for a, n, o in self.rows:
+                taken = [(x, s) for x, s in self.recipe.get(n, ()) if x in fnv.get(n, ())]
+                orig = self.original_of_name(n, taken)
+                if orig:
+                    out.append((orig[0], orig[1], a, n))
+                    if o == 'globals.obj':
+                        gen.append((orig[0], a))
+            # globals.obj's islands keep the original's layout from end to end: one piece each, placed through any
+            # of its names (a name's own size says nothing about the bytes after it)
+            gen.sort()
+            starts = [p[0] for p in gen]
+            for s, e in self.islands:
+                i = bisect.bisect_left(starts, s)
+                if i < len(gen) and gen[i][0] < e:
+                    out.append((s, e - s, gen[i][1] - (gen[i][0] - s), 'island'))
+            out.sort()
+            self._pieces = out
+            self._by_here = sorted((a, size, o) for o, size, a, n in out)
+            self._here_starts = [p[0] for p in self._by_here]
+        return self._pieces
+
+    @property
+    def islands(self):
+        out = []
+        if self.relink and os.path.exists(GLOBALS_MAP):
+            with open(GLOBALS_MAP, encoding='utf-8') as f:
+                out = [(int(i['start'], 16), int(i['end'], 16)) for i in json.load(f).get('islands', [])]
+        return out
+
+    def here(self, original):
+        """The address in this image of an original address (None when the relink has nothing there)."""
+        if not self.relink:
+            return original
+        ps = self.pieces()
+        i = bisect.bisect_right(ps, (original, 1 << 40)) - 1
+        for j in range(i, max(i - 64, -1), -1):          # the nearest starts below it: one of them holds it
+            o, size, a, n = ps[j]
+            if o <= original < o + max(size, 1):
+                return a + original - o
+        return None
+
+    def original(self, a):
+        """The original address an address of this image stands for (None when unknown)."""
+        if not self.relink:
+            return a
+        self.pieces()
+        i = bisect.bisect_right(self._here_starts, a) - 1
+        best = None
+        for j in range(i, max(i - 64, -1), -1):          # the pieces starting just below it: the longest holding it
+            r, size, o = self._by_here[j]
+            if r <= a < r + max(size, 1) and (best is None or size > best[0]):
+                best = (size, o + a - r)
+        return best[1] if best else None
+
+    def resolve(self, spec):
+        """SPEC -> (address here, how it was found) or (None, why not)."""
+        m = re.match(r'^(.*?)(?:\+(0x[0-9a-fA-F]+|[0-9]+))?$', spec)
+        base, off = m.group(1), int(m.group(2), 0) if m.group(2) else 0
+        if re.match(r'^0x[0-9a-fA-F]+$', base):
+            a = self.here(int(base, 16))
+            return (a + off, 'original 0x%08x' % int(base, 16)) if a is not None else (None, 'no name here for it')
+        if base in self.by_name:
+            return self.by_name[base] + off, 'name'
+        m = self.OWN.match(base)
+        if m:
+            a = self.here(int(m.group(1), 16))
+            return (a + off, 'original 0x%s' % m.group(1)) if a is not None else (None, 'no name here for it')
+        hits = [n for n in self.by_name if n.startswith('?%s@' % base) or n == '_' + base]
+        if hits:
+            return self.by_name[hits[0]] + off, 'name %s%s' % (hits[0], ' (of %d)' % len(hits) if len(hits) > 1 else '')
+        return None, 'unknown name'
+
+    def name(self, a):
+        """'symbol+0xoff (original 0x...)' for an address of the image (None for one outside it: a DLL's)."""
+        if not getattr(self, 'lo', 0) <= a < getattr(self, 'hi', 1 << 32):
+            return None
+        w = self.at(a)
+        if not w:
+            return None
+        o = self.original(a) if self.relink else None
+        return '%s+0x%x%s' % (w['symbol'], w['offset'], ' [0x%08x]' % o if o is not None else '')
+
+
+def call_chain(hproc, ctx, syms, text, n=24):
+    raw = read(hproc, ctx.Esp, 4 * 256)
+    chain = []
+    for i in range(0, len(raw) - 3, 4):
+        v = int.from_bytes(raw[i:i + 4], 'little')
+        if text[0] <= v < text[1]:
+            chain.append(dict(stack='esp+0x%x' % i, address='0x%08x' % v, symbol=syms.name(v)))
+            if len(chain) >= n:
+                break
+    return chain
+
+
+def snapshot(hproc, ctx, syms, text, dumps, chain=8):
+    """Registers, the first 12 stack dwords, what registers and arguments point at, the dumps, the call chain."""
+    regs = {r: '0x%08x' % getattr(ctx, r) for r in REGISTERS}
+    raw = read(hproc, ctx.Esp, 4 * 64)
+    stack = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw) - 3, 4)]
+    pointed = {}
+    for r in ('Eax', 'Ecx', 'Edx', 'Ebx', 'Esi', 'Edi'):
+        d = describe(hproc, getattr(ctx, r))
+        if d:
+            pointed[r.lower()] = d
+    for i, w in enumerate(stack[:8]):
+        d = describe(hproc, w)
+        if d:
+            pointed['esp+%x' % (4 * i)] = d
+    this = read(hproc, ctx.Ecx, 32) if 0x10000 <= ctx.Ecx < 0x80000000 else b''
+    deref = {}                                      # what the first stack dwords point at: an object's vftable, ...
+    for i, w in enumerate(stack[:6]):
+        raw = read(hproc, w, 16) if 0x10000 <= w < 0x80000000 else b''
+        if raw:
+            deref['esp+%x' % (4 * i)] = ['0x%08x' % int.from_bytes(raw[j:j + 4], 'little') for j in range(0, len(raw) - 3, 4)]
+    out = dict(eip=syms.name(ctx.Eip), registers=regs, stack=['0x%08x' % w for w in stack[:12]], pointed=pointed,
+               caller=syms.name(stack[0]) if stack else None,
+               at_ecx=['0x%08x' % int.from_bytes(this[i:i + 4], 'little') for i in range(0, len(this) - 3, 4)],
+               deref=deref)
+    for spec, (a, n) in dumps.items():
+        if isinstance(a, tuple):                    # @register+offset: where it points at this record
+            a = (getattr(ctx, a[0]) + a[1]) & 0xffffffff
+        raw = read(hproc, a, n)
+        out.setdefault('dumps', {})[spec] = dict(
+            address='0x%08x' % a, bytes=raw.hex(),
+            strings={'+%x' % i: peek_string(hproc, int.from_bytes(raw[i:i + 4], 'little'))
+                     for i in range(0, len(raw) - 3, 4) if peek_string(hproc, int.from_bytes(raw[i:i + 4], 'little'))})
+    if chain:
+        out['chain'] = call_chain(hproc, ctx, syms, text, chain)
+    return out
+
+
+def real_entry_copy(exe, img, entry):
+    """<exe>_oep.exe: the image with AddressOfEntryPoint set to entry, written next to it (never in this repository)."""
+    out = os.path.splitext(exe)[0] + '_oep.exe'
+    if os.path.abspath(out).lower().startswith(ROOT.lower()):
+        raise SystemExit('refusing to write a copy of the game inside the repository: %s' % out)
+    if not os.path.exists(out) or os.path.getmtime(out) < os.path.getmtime(exe):
+        data = bytearray(img.data)
+        pe = int.from_bytes(data[0x3c:0x40], 'little')
+        data[pe + 0x28:pe + 0x2c] = (entry - img.base).to_bytes(4, 'little')
+        with open(out, 'wb') as f:
+            f.write(data)
+    return out
+
+
+def thrown_types(hproc, throw_info):
+    """The type names a C++ throw can be caught as: ThrowInfo -> CatchableTypeArray -> CatchableType -> TypeDescriptor."""
+    cta = dword(hproc, throw_info + 12)
+    n = dword(hproc, cta) if cta else None
+    out = []
+    for i in range(min(n or 0, 8)):
+        ct = dword(hproc, cta + 4 + 4 * i)
+        td = dword(hproc, ct + 4) if ct else None
+        name = peek_string(hproc, td + 8, 160) if td else None
+        out.append(name or '?')
+    return out
+
+
+class Point:
+    def __init__(self, spec, kind, limit):
+        self.spec, self.kind, self.limit, self.hits, self.saved = spec, kind, limit, 0, None
 
 
 def main():
@@ -266,18 +554,50 @@ def main():
     ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'launch.json'))
     ap.add_argument('--backup-dir', default='C:/fnv-toolchain/link/prefs_backup',
                     help='where the settings are copied before the run (outside the repository)')
-    ap.add_argument('--break', dest='breaks', action='append', metavar='NAME',
-                    help='stop at this function of the map (repeatable; default: %s)' % ', '.join(BREAK_DEFAULT))
+    ap.add_argument('--break', dest='breaks', action='append', default=[], metavar='SPEC',
+                    help='stop when SPEC is reached (repeatable; always also: %s)' % ', '.join(BREAK_DEFAULT))
+    ap.add_argument('--trace', action='append', default=[], metavar='SPEC', help='record each time SPEC is reached')
+    ap.add_argument('--trace-ret', action='append', default=[], metavar='SPEC', help='the same, with the return value')
+    ap.add_argument('--hits', type=int, default=8, help='records per trace point before it is removed')
+    ap.add_argument('--dump', action='append', default=[], metavar='SPEC[:N]', help='bytes read at every record')
+    ap.add_argument('--entry', type=lambda s: int(s, 0), default=STEAM_REAL_ENTRY,
+                    help='real entry point of an image whose header entry is outside .text (the Steam stub)')
     args = ap.parse_args()
     exe = os.path.abspath(args.exe)
-    syms = MapSymbols(os.path.splitext(exe)[0] + '.map')
-    text = (min((a for a, n, o in syms.rows), default=0), max((a for a, n, o in syms.rows), default=0))
+    relink = os.path.exists(os.path.splitext(exe)[0] + '.map')
+    syms = Symbols(exe, relink)
     sys.path.insert(0, HERE)
     from pe_info import Image
     img = Image(exe)
     sec = next((s for s in img.sections if s['name'] == '.text'), None)
-    if sec:
-        text = (img.base + sec['rva'], img.base + sec['rva'] + sec['vsize'])
+    text = (img.base + sec['rva'], img.base + sec['rva'] + sec['vsize'])
+    if not text[0] <= int(img.optional_header['entry_point'], 16) < text[1]:
+        exe = real_entry_copy(exe, img, args.entry)
+        img = Image(exe)
+    syms.lo, syms.hi = img.base, img.base + int(img.optional_header['size_of_image'], 16)
+    points, unresolved = {}, {}
+    for kind, specs in (('stop', BREAK_DEFAULT + args.breaks), ('trace', args.trace), ('trace-ret', args.trace_ret)):
+        for spec in specs:
+            a, how = syms.resolve(spec)
+            if a is None:
+                if spec not in BREAK_DEFAULT or relink:
+                    unresolved[spec] = how
+                continue
+            points[a] = Point(spec, kind, args.hits)
+    dumps = {}
+    for d in args.dump:
+        spec, _, n = d.partition(':')
+        m = re.match(r'^@(e[a-d]x|e[sd]i|e[sb]p)([+-]0x[0-9a-fA-F]+|[+-][0-9]+)?$', spec, re.I)
+        if m:
+            dumps[spec] = ((m.group(1).capitalize(), int(m.group(2) or '0', 0)), int(n, 0) if n else 16)
+            continue
+        a, how = syms.resolve(spec)
+        if a is None:
+            unresolved[d] = how
+        else:
+            dumps[spec] = (a, int(n, 0) if n else 16)
+    for spec, how in unresolved.items():
+        print('not placed: %s (%s)' % (spec, how))
     prefs = prefs_folder()
     before = prefs_digest(prefs)
     backup = None
@@ -299,14 +619,31 @@ def main():
                               ctypes.create_unicode_buffer(block), args.game, ctypes.byref(si), ctypes.byref(pi)):
         raise SystemExit('CreateProcess failed: %d' % ctypes.get_last_error())
     t0 = time.time()
-    events, dlls, strings = [], [], []
+    events, dlls, strings, records = [], [], [], []
     outcome = None
     loader_breaks = set(BREAKPOINTS)
-    by_name = {}
-    for a, n, o in syms.rows:
-        by_name.setdefault(n, a)
-    wanted = {n: by_name[n] for n in (args.breaks or BREAK_DEFAULT) if n in by_name}
-    breaks = {}                         # address in the process -> name
+    pending = {}                         # thread -> point address to write back after its single step
+    armed = []
+    throws = 0
+
+    def arm():
+        for a, p in points.items():
+            p.saved = (read(pi.hProcess, a, 1) or b'\0')[0]
+            if write_byte(pi.hProcess, a, 0xcc):
+                armed.append(p.spec)
+
+    def rewind(tid, a, step):
+        """Put the original byte back at a, run the thread from a again (one instruction when step)."""
+        p = points[a]
+        write_byte(pi.hProcess, a, p.saved)
+        ctx = get_context(tid)
+        if ctx:
+            if ctx.Eip == a + 1:
+                ctx.Eip = a
+            if step:
+                ctx.EFlags |= 0x100
+            set_context(tid, ctx)
+
     ev = DEBUG_EVENT()
     try:
         while time.time() - t0 < args.seconds:
@@ -314,13 +651,13 @@ def main():
                 continue
             status = DBG_CONTINUE
             code = ev.dwDebugEventCode
+            tid = ev.dwThreadId
             if code == CREATE_PROCESS_DEBUG_EVENT:
                 if ev.u.CreateProcessInfo.hFile:
                     k32.CloseHandle(ev.u.CreateProcessInfo.hFile)
-                delta = (ev.u.CreateProcessInfo.lpBaseOfImage or img.base) - img.base
-                for n, a in wanted.items():
-                    if write_int3(pi.hProcess, a + delta):
-                        breaks[a + delta] = n
+                if (ev.u.CreateProcessInfo.lpBaseOfImage or img.base) != img.base:
+                    raise SystemExit('the image did not load at its base')
+                arm()
             elif code == LOAD_DLL_DEBUG_EVENT:
                 info = ev.u.LoadDll
                 ptr = read(pi.hProcess, info.lpImageName, 8)
@@ -341,22 +678,60 @@ def main():
                 first = bool(ev.u.Exception.dwFirstChance)
                 exc = rec.ExceptionCode
                 addr = rec.ExceptionAddress or 0
-                if exc in BREAKPOINTS and addr in breaks:     # one of ours: where the run was to be stopped
-                    outcome = dict(kind='breakpoint', function=breaks[addr], t=round(time.time() - t0, 2),
-                                   address='0x%08x' % addr, thread=ev.dwThreadId,
-                                   thread_state=thread_state(pi.hProcess, ev.dwThreadId, syms, text))
-                    break
-                if exc in loader_breaks:        # the loader's breakpoints (64-bit, then WOW64's for 32-bit code)
+                t = round(time.time() - t0, 2)
+                if exc in BREAKPOINTS and addr in points and points[addr].saved is not None:
+                    p = points[addr]
+                    ctx = get_context(tid)
+                    if p.kind == 'stop':
+                        outcome = dict(kind='breakpoint', function=p.spec, t=t, address='0x%08x' % addr, thread=tid,
+                                       thread_state=snapshot(pi.hProcess, ctx, syms, text, dumps, chain=24))
+                        break
+                    if p.kind == 'return':
+                        records.append(dict(t=t, point=p.spec, thread=tid, returned='0x%08x' % ctx.Eax,
+                                            pointed=describe(pi.hProcess, ctx.Eax)))
+                        print('%6.2f %s -> 0x%08x %s' % (t, p.spec, ctx.Eax, records[-1]['pointed'] or ''))
+                        rewind(tid, addr, False)
+                        del points[addr]
+                    else:
+                        p.hits += 1
+                        r = dict(t=t, point=p.spec, hit=p.hits, thread=tid,
+                                 **snapshot(pi.hProcess, ctx, syms, text, dumps, chain=6))
+                        records.append(r)
+                        print('%6.2f %s #%d thread %d from %s: %s' % (
+                            t, p.spec, p.hits, tid, r['caller'],
+                            '; '.join('%s %s' % kv for kv in r['pointed'].items())[:300]))
+                        ret = int(r['stack'][0], 16)
+                        if p.kind == 'trace-ret' and ret not in points:
+                            q = Point(p.spec + ' returns', 'return', 1)
+                            q.saved = (read(pi.hProcess, ret, 1) or b'\0')[0]
+                            if write_byte(pi.hProcess, ret, 0xcc):
+                                points[ret] = q
+                        again = p.hits < p.limit
+                        rewind(tid, addr, again)
+                        if again:
+                            pending[tid] = addr
+                        else:
+                            p.saved = None
+                elif exc in SINGLE_STEPS and tid in pending:
+                    a = pending.pop(tid)
+                    if a in points and points[a].saved is not None:
+                        write_byte(pi.hProcess, a, 0xcc)
+                elif exc in loader_breaks:        # the loader's breakpoints (64-bit, then WOW64's for 32-bit code)
                     loader_breaks.discard(exc)
-                    events.append(dict(t=round(time.time() - t0, 2), code='0x%08x' % exc, name='loader breakpoint',
-                                       address='0x%08x' % addr))
+                    events.append(dict(t=t, code='0x%08x' % exc, name='loader breakpoint', address='0x%08x' % addr))
                 else:
-                    e = dict(t=round(time.time() - t0, 2), code='0x%08x' % exc, name=NAMES.get(exc, ''),
-                             address='0x%08x' % addr, first_chance=first, thread=ev.dwThreadId,
-                             where=syms.at(addr) if addr < 0x80000000 else None,
+                    e = dict(t=t, code='0x%08x' % exc, name=NAMES.get(exc, ''),
+                             address='0x%08x' % addr, first_chance=first, thread=tid,
+                             where=syms.name(addr) if addr < 0x80000000 else None,
                              info=['0x%x' % rec.ExceptionInformation[i] for i in range(min(rec.NumberParameters, 4))])
-                    if exc not in (0xE06D7363, 0x406D1388) and len(events) < 20:   # not C++ throws, thread names
-                        e['thread_state'] = thread_state(pi.hProcess, ev.dwThreadId, syms, text)
+                    if exc == 0xE06D7363 and rec.NumberParameters >= 3:   # a C++ throw: what it throws
+                        e['thrown'] = thrown_types(pi.hProcess, rec.ExceptionInformation[2])
+                        e['object'] = describe(pi.hProcess, rec.ExceptionInformation[1])
+                        throws += 1
+                    if exc != 0x406D1388 and len(events) < 20 and (exc != 0xE06D7363 or throws <= 8):
+                        ctx = get_context(tid)
+                        if ctx:
+                            e['thread_state'] = snapshot(pi.hProcess, ctx, syms, text, dumps, chain=24)
                     if len(events) < 400:
                         events.append(e)
                     if not first:
@@ -384,17 +759,28 @@ def main():
             k32.CloseHandle(h)
     after = prefs_digest(prefs)
     changed = sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
-    report = dict(note='tools/launch_probe.py: one run of the relinked executable under a minimal debugger. Addresses '
-                       'and names only; gitignored.', exe=exe, game=args.game, outcome=outcome,
+    report = dict(note='tools/launch_probe.py: one run of the relinked executable under a minimal debugger. Addresses, '
+                       'names and strings only; gitignored.', exe=exe, game=args.game, outcome=outcome,
                   prefs_backup=backup, prefs_changed=changed, started_and_closed=sorted(started.values()),
-                  exceptions=[e for e in events if e.get('name') != 'loader breakpoint'][:200],
-                  breakpoints=sorted(breaks.values()), dlls=dlls, debug_strings=strings[:200])
+                  points_armed=armed, points_not_placed=unresolved, records=records[:2000],
+                  exceptions=events[:200],
+                  dlls=dlls, debug_strings=strings[:200])
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=1)
-    print(json.dumps(outcome, indent=1))
-    print('%d exceptions, %d DLLs, %d debug strings; wrote %s' % (len(report['exceptions']), len(dlls), len(strings),
-                                                                   args.out))
+    o = dict(outcome or {})
+    ts = o.pop('thread_state', None)
+    print(json.dumps(o))
+    if ts:
+        print('at %s; caller %s' % (ts['eip'], ts['caller']))
+        for k, v in ts['pointed'].items():
+            print('  %s -> %s' % (k, v[:200]))
+        for k, v in ts.get('dumps', {}).items():
+            print('  dump %s @%s: %s %s' % (k, v['address'], v['bytes'][:64], v['strings']))
+        for c in ts.get('chain', [])[:12]:
+            print('  %s %s' % (c['stack'], c['symbol']))
+    print('%d exceptions, %d records, %d DLLs, %d debug strings; wrote %s' % (
+        len(report['exceptions']), len(records), len(dlls), len(strings), args.out))
     print('settings changed: %s (backup in %s); game programs the run started, closed: %s' % (
         ', '.join(changed) or 'none', backup, ', '.join(sorted(started.values())) or 'none'))
     return 0
