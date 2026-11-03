@@ -406,6 +406,12 @@ cannot find (the units bind their names to several addresses), and the link trea
   debugger: exceptions, `--break` stops, `--trace`/`--trace-ret` records, dumps, call chains named in both images,
   settings backup, programs the run started; your plain image runs through `<image>_oep.exe`, outside the repo).
 - `tools/out_of_scope.py` (A1.3) chooses among runtime functions with the same bytes by evidence (findings 11).
+- `tools/rtti_classes.py`: every placed class's RTTI hierarchy in a relink against the original's (categories,
+  `--offsets` for where each vftable is stored); run on a `--no-original-rtti` link it writes the work list of class
+  declarations the decomp gets wrong. `tools/rtti_split.py` now also breaks descriptor references down by where they
+  are (code, exception tables, RTTI records) and whether the descriptor carries the original's class name.
+- `tools/launch_probe.py --windowed` edits `FalloutPrefs.ini` for the run and puts it back at exit; a hard kill of the
+  probe (a shell `timeout` firing) skips that, and the copy to restore is the run's `prefs_backup\<time>\`.
 - `tools/gen_globals.py` gained COMDAT sections, pointer-reached storage roots and a clearer error; it still writes
   the A1.4 `globals.obj` on its own. `tools/undefined_symbols.py`: a string literal's extent ends at its terminator.
 - `patches/0001-Call-the-API-each-IAT-slot-imports-12-imports-were-c.patch`: the first source patch (14 units and
