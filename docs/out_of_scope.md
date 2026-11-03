@@ -16,7 +16,7 @@ Numbers from the 2026-11-03 run; the generated Totals table below is the authori
 | what | bytes | of `.text` | provided in a relink by |
 |---|---:|---:|---|
 | INT3 fill between functions | 488,224 | 3.92% | the linker (16-byte section alignment) |
-| C/C++ runtime: `libcmt.lib` (307 members) and `libcpmt.lib` (16) | 146,453 | 1.18% | the same members of the SP1 libraries |
+| C/C++ runtime: `libcmt.lib` (303 members) and `libcpmt.lib` (15) | 146,453 | 1.18% | the same members of the SP1 libraries |
 | EH funclets and stubs of recipe functions that their unit already compiles, matching | 122,691 | 0.99% | already provided: the parent's unit emits them |
 | EH of recipe functions that the unit compiles differently | 11,447 | 0.09% | the parent's unit, once it matches |
 | dynamic initialisers, atexit destructors and their EH | 73,548 | 0.59% | nothing yet (8,480 bytes compile, but differently) |
@@ -197,10 +197,10 @@ All counts are for `.text` 0x00401000..0x00fde58b minus every recipe function an
 
 | library | members | sections | bytes |
 |---|---:|---:|---:|
-| `libcpmt.lib` | 16 | 62 | 3,211 |
-| `libcmt.lib` | 307 | 640 | 143,242 |
+| `libcpmt.lib` | 15 | 61 | 3,178 |
+| `libcmt.lib` | 303 | 641 | 143,275 |
 
-Placements: 702; 202 more sections are identical copies (a COMDAT that several members define, or an `/OPT:ICF` fold) of a placed one. Relocation evidence per placed section: 382 all relocations confirmed, 240 some confirmed, 63 no relocations, 17 none confirmed.
+Placements: 702; 199 more sections are identical copies (a COMDAT that several members define, or an `/OPT:ICF` fold) of a placed one. Relocation evidence per placed section: 384 all relocations confirmed, 238 some confirmed, 63 no relocations, 17 none confirmed.
 
 ### Every unlisted range of 16 bytes or more (406)
 
@@ -264,7 +264,7 @@ Placements: 702; 202 more sections are identical copies (a COMDAT that several m
 | 0x00e2df0f | 0x00e2df20 | 17 | unlisted code 8 B (1 virtual function (vftable)); INT3 fill 9 B |
 | 0x00e3dc3e | 0x00e3dc50 | 18 | unlisted code 8 B (1 virtual function (vftable)); INT3 fill 10 B |
 | 0x00e5cee1 | 0x00e5cf00 | 31 | unlisted code 1 B (1 no references); INT3 fill 30 B |
-| 0x00ec2fed | 0x00eccf00 | 40,723 | unlisted code 163 B (1 virtual function (vftable), 1 called from recipe code); libcpmt.lib 2,875 B: 50 sections of 15 members; libcmt.lib 37,372 B: 231 sections of 119 members; INT3 fill 313 B |
+| 0x00ec2fed | 0x00eccf00 | 40,723 | unlisted code 163 B (1 virtual function (vftable), 1 called from recipe code); libcpmt.lib 2,842 B: 49 sections of 14 members; libcmt.lib 37,405 B: 232 sections of 114 members; INT3 fill 313 B |
 | 0x00eccf0f | 0x00ece2f0 | 5,089 | libcmt.lib 5,084 B: 43 sections of 25 members; INT3 fill 5 B |
 | 0x00ece2fb | 0x00ee6d86 | 101,003 | libcmt.lib 100,759 B: 365 sections of 167 members; import thunks 66 B (11 WSOCK32.dll); INT3 fill 178 B |
 | 0x00ee6e58 | 0x00ee7f10 | 4,280 | dinput8.lib c_dfDIMouse2 176 B (1); dinput8.lib c_dfDIKeyboard 4,096 B (1); INT3 fill 8 B |
@@ -615,7 +615,7 @@ Placements: 702; 202 more sections are identical copies (a COMDAT that several m
 
 The other 67,238 unlisted ranges are under 16 bytes (459,728 bytes in all). They are INT3 fill between 16-byte-aligned functions, apart from 7 small items they hold (4 library, 2 third-party, 1 initializer).
 
-### Library members in image order (323)
+### Library members in image order (318)
 
 One row per object the original link pulled from a library, in the order it sits in `.text` (link order). Ranges are first..last byte of that member's sections; `.text$x`/`.text$yc`/`.text$yd` contributions sit in their own regions after all `.text`.
 
@@ -643,8 +643,7 @@ One row per object the original link pulled from a library, in the order it sits
 | `libcmt.lib(memcpy.obj)` | 1 | 869 | .text 0x00ec44d0..0x00ec4835 |
 | `libcmt.lib(memcmp.obj)` | 1 | 5,760 | .text 0x00ec4835..0x00ec5eb5 |
 | `libcmt.lib(alloca16.obj)` | 1 | 44 | .text 0x00ec5ec0..0x00ec5eec |
-| `libcmt.lib(winxfltr.obj)` | 2 | 353 | .text 0x00ec5eec..0x00edd655 |
-| `libcmt.lib(_fpinit_.obj)` | 2 | 131 | .text 0x00ec5eed..0x00ec5f70 |
+| `libcmt.lib(_fpinit_.obj)` | 3 | 132 | .text 0x00ec5eec..0x00ec5f70 |
 | `libcmt.lib(ehvecdtr.obj)` | 2 | 193 | .text 0x00ec5f70..0x00ec6031 |
 | `libcmt.lib(_sqrt_.obj)` | 1 | 186 | .text 0x00ec6040..0x00ec60fa |
 | `libcmt.lib(purevirt.obj)` | 1 | 42 | .text 0x00ec60fa..0x00ec6124 |
@@ -657,8 +656,7 @@ One row per object the original link pulled from a library, in the order it sits
 | `libcmt.lib(strcpy_s.obj)` | 1 | 104 | .text 0x00ec65a6..0x00ec660e |
 | `libcmt.lib(cvt.obj)` | 19 | 2,943 | .text 0x00ec660e..0x00ed248e |
 | `libcmt.lib(tolower.obj)` | 2 | 321 | .text 0x00ec6695..0x00ec67d6 |
-| `libcmt.lib(stricmp.obj)` | 2 | 270 | .text 0x00ec67d6..0x00ec68e4 |
-| `libcmt.lib(wcscoll.obj)` | 1 | 82 | .text 0x00ec68e4..0x00ec6936 |
+| `libcmt.lib(stricmp.obj)` | 3 | 352 | .text 0x00ec67d6..0x00ec6936 |
 | `libcmt.lib(_floor_pentium4_.obj)` | 1 | 289 | .text 0x00ec6940..0x00ec6a61 |
 | `libcmt.lib(vsnprnc.obj)` | 3 | 369 | .text 0x00ec6a61..0x00ec6bd2 |
 | `libcmt.lib(strcat_s.obj)` | 1 | 116 | .text 0x00ec6bd2..0x00ec6c46 |
@@ -677,8 +675,7 @@ One row per object the original link pulled from a library, in the order it sits
 | `libcmt.lib(llshl.obj)` | 1 | 31 | .text 0x00ec7810..0x00ec782f |
 | `libcmt.lib(ehvecctr.obj)` | 1 | 101 | .text 0x00ec782f..0x00ec7894 |
 | `libcmt.lib(throw.obj)` | 1 | 76 | .text 0x00ec7894..0x00ec78e0 |
-| `libcmt.lib(stdexcpt.obj)` | 15 | 504 | .text 0x00ec78e0..0x00ec7af9 |
-| `libcpmt.lib(badfunction.obj)` | 1 | 33 | .text 0x00ec7a8a..0x00ec7aab |
+| `libcmt.lib(stdexcpt.obj)` | 16 | 537 | .text 0x00ec78e0..0x00ec7af9 |
 | `libcmt.lib(invarg.obj)` | 4 | 365 | .text 0x00ec7af9..0x00ec7c66 |
 | `libcmt.lib(memcpy_s.obj)` | 1 | 125 | .text 0x00ec7c66..0x00ec7ce3 |
 | `libcmt.lib(memmove_s.obj)` | 1 | 93 | .text 0x00ec7ce3..0x00ec7d40 |
@@ -709,8 +706,7 @@ One row per object the original link pulled from a library, in the order it sits
 | `libcmt.lib(fclose.obj)` | 2 | 243 | .text 0x00ec9890..0x00ec9983 |
 | `libcmt.lib(fopen.obj)` | 3 | 302 | .text 0x00ec9983..0x00ec9ab1 |
 | `libcmt.lib(_pow_.obj)` | 1 | 650 | .text 0x00ec9ac0..0x00ec9d4a |
-| `libcmt.lib(wprintf.obj)` | 1 | 175 | .text 0x00ec9d4a..0x00ec9df9 |
-| `libcmt.lib(printf.obj)` | 1 | 22 | .text 0x00ec9df9..0x00ec9e0f |
+| `libcmt.lib(printf.obj)` | 2 | 197 | .text 0x00ec9d4a..0x00ec9e0f |
 | `libcmt.lib(_ceil_pentium4_.obj)` | 1 | 285 | .text 0x00ec9e10..0x00ec9f2d |
 | `libcmt.lib(_cos_.obj)` | 1 | 297 | .text 0x00ec9f30..0x00eca059 |
 | `libcmt.lib(_sin_.obj)` | 1 | 297 | .text 0x00eca060..0x00eca189 |
@@ -737,11 +733,10 @@ One row per object the original link pulled from a library, in the order it sits
 | `libcmt.lib(mbsnbicm.obj)` | 2 | 581 | .text 0x00ecb863..0x00ecbaa8 |
 | `libcmt.lib(strupr.obj)` | 3 | 458 | .text 0x00ecbaa8..0x00ecbc72 |
 | `libcmt.lib(_log10_.obj)` | 1 | 336 | .text 0x00ecbc80..0x00ecbdd0 |
-| `libcmt.lib(vwprintf.obj)` | 2 | 172 | .text 0x00ecbdd0..0x00ecbe7c |
+| `libcmt.lib(vprintf.obj)` | 2 | 172 | .text 0x00ecbdd0..0x00ecbe7c |
 | `libcmt.lib(access.obj)` | 2 | 161 | .text 0x00ecbe7c..0x00ecbf1d |
 | `libcmt.lib(strpbrk.obj)` | 1 | 64 | .text 0x00ecbf20..0x00ecbf60 |
-| `libcmt.lib(wcsicmp.obj)` | 1 | 273 | .text 0x00ecbf60..0x00ecc071 |
-| `libcmt.lib(wcsicoll.obj)` | 1 | 147 | .text 0x00ecc071..0x00ecc104 |
+| `libcmt.lib(wcsicmp.obj)` | 2 | 420 | .text 0x00ecbf60..0x00ecc104 |
 | `libcmt.lib(fgets.obj)` | 1 | 328 | .text 0x00ecc104..0x00ecc24c |
 | `libcmt.lib(lldiv.obj)` | 1 | 170 | .text 0x00ecc250..0x00ecc2fa |
 | `libcmt.lib(llmul.obj)` | 1 | 52 | .text 0x00ecc300..0x00ecc334 |
@@ -752,8 +747,7 @@ One row per object the original link pulled from a library, in the order it sits
 | `libcmt.lib(strtok.obj)` | 1 | 193 | .text 0x00ecc6e6..0x00ecc7a7 |
 | `libcmt.lib(strncpy.obj)` | 1 | 292 | .text 0x00ecc7b0..0x00ecc8d4 |
 | `libcmt.lib(chandler4.obj)` | 1 | 396 | .text 0x00ecc8e0..0x00ecca6c |
-| `libcmt.lib(getcwd.obj)` | 2 | 368 | .text 0x00ecca6c..0x00eccbdc |
-| `libcmt.lib(wgetcwd.obj)` | 1 | 73 | .text 0x00eccbdc..0x00eccc25 |
+| `libcmt.lib(getcwd.obj)` | 3 | 441 | .text 0x00ecca6c..0x00eccc25 |
 | `libcmt.lib(crt0dat.obj)` | 14 | 809 | .text 0x00eccc25..0x00eccf5d |
 | `libcmt.lib(realloc.obj)` | 1 | 539 | .text 0x00eccf5d..0x00ecd178 |
 | `libcmt.lib(malloc.obj)` | 2 | 281 | .text 0x00ecd178..0x00ecd291 |
@@ -862,6 +856,7 @@ One row per object the original link pulled from a library, in the order it sits
 | `libcmt.lib(_log10_pentium4_.obj)` | 1 | 656 | .text 0x00edd160..0x00edd3f0 |
 | `libcmt.lib(towlower.obj)` | 1 | 181 | .text 0x00edd3f0..0x00edd4a5 |
 | `libcmt.lib(unhandld.obj)` | 2 | 80 | .text 0x00edd4a5..0x00edd4f5 |
+| `libcmt.lib(winxfltr.obj)` | 1 | 352 | .text 0x00edd4f5..0x00edd655 |
 | `libcmt.lib(wincmdln.obj)` | 1 | 95 | .text 0x00edd655..0x00edd6b4 |
 | `libcmt.lib(stdenvp.obj)` | 1 | 222 | .text 0x00edd6b4..0x00edd792 |
 | `libcmt.lib(stdargv.obj)` | 2 | 597 | .text 0x00edd792..0x00edd9e7 |

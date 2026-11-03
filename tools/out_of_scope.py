@@ -603,7 +603,121 @@ class Placer:
         # recipe names: the decomp's names for what the original calls; a hint, never a constraint
         rounds.append(('hints', self.follow(self.hints, 'recipe name', need_evidence=True)))
         rounds += self.converge(min_fixed=16)
+        rounds.append(('chosen by evidence', self.disambiguate()))
         return rounds
+
+    def evidence(self, ls, p):
+        """How strongly the image says that p holds ls, from what ls's own relocations reach: +1 for each that reaches
+        what it names (the import slot it names; a section, of its own object or of any member defining the global
+        name, whose bytes are there; its own object's data, byte for byte), -1 for each that does not, and +10 for each
+        public name of ls at p that the recipe gives p (the game's own call names it)."""
+        prog, libs = self.prog, self.libs
+        score = 0
+        for key, value in self.observed(ls, p, imports_too=True):
+            if key is None:
+                score += 1                                  # the import slot it names
+            elif key[0] == 'G' and key[1].startswith('__imp_'):
+                score -= 1
+            elif key[0] == 'S' and key in libs.by_key:
+                score += 1 if self.bytes_match(libs.by_key[key], value) else -1
+            elif key[0] == 'S' and key in libs.data_by_key:
+                # its fixed bytes, and a base relocation of the image at each pointer it holds: a pointer alone
+                # (_pwctype) matches anything without the second test, even the zeros of a .bss variable
+                data, mask = libs.data_by_key[key]
+                have = prog.read(value, len(data))
+                ptrs, i = [], 0
+                while i + 4 <= len(mask):
+                    if all(mask[i:i + 4]):
+                        ptrs.append(i)
+                        i += 4
+                    else:
+                        i += 1
+                ok = have is not None and all(m or a == b for a, b, m in zip(data, have, mask)) and \
+                    all(value + i in prog.site_set for i in ptrs)
+                score += 1 if ok else -1
+            elif key[0] == 'G' and prog.lo <= value < prog.hi and libs.defs.get(key[1]):
+                score += 1 if any(self.bytes_match(c, value - v) for c, v in libs.defs[key[1]]) else -1
+        names = self.recipe_at.get(p, set())
+        return score + 10 * sum(1 for n, v in ls.defs if v == 0 and n in names)
+
+    def neighbours(self, start, end):
+        """(address, section id) of the placed sections that end where start is (INT3 fill between allowed) or begin
+        where end is."""
+        out = []
+        for sid, q in self.placed.items():
+            e = q + len(self.libs.sections[sid].data)
+            if start - 16 <= e <= start and self.prog.text[e - self.prog.lo:start - self.prog.lo].strip(bytes([PAD])) == b'':
+                out.append((q, sid))
+            elif end <= q <= end + 16 and self.prog.text[end - self.prog.lo:q - self.prog.lo].strip(bytes([PAD])) == b'':
+                out.append((q, sid))
+        return out
+
+    def disambiguate(self):
+        """Runtime functions that compile to the same bytes, relocated fields aside, fit the same place: _stricmp and
+        _wcscoll (each calls its own helpers), _getcwd and _wgetcwd, printf and wprintf. The search keeps whichever it
+        tried first, and the link binds the game's calls by address to that name (every _stricmp call of the relink
+        ran _wcscoll, launch 13). So for each placed section with public names, every other unplaced section of
+        other names whose bytes fit there is scored by evidence(); a strictly better one takes the place. A tie goes
+        to the one alternative whose member owns a section right next to it (members are linked contiguously);
+        other ties between sections of different names are recorded (ties[]) rather than decided."""
+        recipe_at = collections.defaultdict(set)
+        for n, a in self.recipe.names.items():
+            recipe_at[a].add(n)
+            m = re.match(r'^\?([A-Za-z_][A-Za-z0-9_]*)@', n)     # a C++ declaration of a runtime function: its C name
+            if m:
+                recipe_at[a].add('_' + m.group(1))
+        self.recipe_at = recipe_at
+        index = collections.defaultdict(list)
+        for ls in self.libs.sections:
+            if ls.defs:
+                index[(len(ls.data), tuple(ls.runs))].append(ls)
+        self.chosen, self.ties = {}, {}
+        for _ in range(4):                  # again while a choice changes a neighbour (the tie-breaker reads them)
+            if not self.disambiguate_pass(index):
+                break
+        return len(self.chosen)
+
+    def disambiguate_pass(self, index):
+        changed = 0
+        self.ties = {}
+        for sid, p in sorted(self.placed.items(), key=lambda kv: kv[1]):
+            ls0 = self.libs.sections[sid]
+            if not ls0.defs:
+                continue
+            mine = {n for n, _ in ls0.defs}
+            alts = [ls for ls in index[(len(ls0.data), tuple(ls0.runs))] if ls is not ls0 and ls.id not in self.placed
+                    and not {n for n, _ in ls.defs} & mine and self.bytes_match(ls, p)]
+            if not alts:
+                continue
+            e0 = self.evidence(ls0, p)
+            scored = sorted(((self.evidence(ls, p), ls.id) for ls in alts), reverse=True)
+            best, bid = scored[0]
+            if best == e0:
+                # a tie: a member's sections are linked one after another, so the member of the section placed
+                # right before or after p decides (_vprintf_helper sits just before vprintf.obj's _vprintf)
+                near = {self.libs.label(self.libs.sections[i]) for q, i in self.neighbours(p, p + len(ls0.data))}
+                mine_near = self.libs.label(ls0) in near
+                tied = [i for e, i in scored if e == e0 and self.libs.label(self.libs.sections[i]) in near]
+                if not mine_near and len(tied) == 1:
+                    best, bid = e0 + 1, tied[0]
+            if best > e0:
+                del self.placed[sid]
+                self.placed[bid] = p
+                self.how[bid] = self.how.pop(sid)
+                self.alias_of.pop(bid, None)
+                for k, v in list(self.alias_of.items()):
+                    if v == sid:
+                        self.alias_of[k] = bid
+                self.bind[('S', self.libs.sections[bid].obj, self.libs.sections[bid].index)] = p
+                for name, value in self.libs.sections[bid].defs:
+                    self.bind[('G', name)] = p + value
+                self.chosen[bid] = self.chosen.pop(sid, (sid, e0, best))
+                changed += 1
+            else:
+                tied = [i for e, i in scored if e == e0]
+                if tied:
+                    self.ties[sid] = tied
+        return changed
 
 
 def ghidra_index(path):
@@ -764,9 +878,16 @@ def main():
         aliases[oid].append(libs.label(libs.sections[sid]))
     for sid, p in sorted(placer.placed.items(), key=lambda kv: kv[1]):
         ls = libs.sections[sid]
+        extra = {}
+        if sid in placer.chosen:
+            other, e0, e1 = placer.chosen[sid]
+            extra['chosen_over'] = '%s %s (evidence %d against %d)' % (
+                libs.label(libs.sections[other]), libs.sections[other].defs[0][0], e1, e0)
+        if sid in placer.ties:
+            extra['ties'] = ['%s %s' % (libs.label(libs.sections[i]), libs.sections[i].defs[0][0]) for i in placer.ties[sid]]
         add_item(p, p + len(ls.data), 'library', libs.label(ls), [n for n, _ in ls.defs] or ['(%s #%d)' % (ls.name, ls.index)],
                  section=ls.name, section_id=sid, relocations=len(ls.relocs), placed_by=placer.how[sid],
-                 aliases=sorted(set(aliases[sid])))
+                 aliases=sorted(set(aliases[sid])), **extra)
 
     # Import thunks, and NVAPI-style stubs that jump through a .data slot holding a .text address.
     slot_stubs = []
