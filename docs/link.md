@@ -105,6 +105,15 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      (1 base) on `TESObject`'s (3): `dynamic_cast` walked past a 1-entry base class array. Type descriptors keep
      their owner: RTTI identity is the descriptor's address, whatever name it carries.
 
+   - **every placed class gets the original's RTTI hierarchy** (option A of "RTTI hierarchies" below, decided
+     2026-11-03): for the 2,182 placed vftables whose original has a locator, that locator, its hierarchy, base
+     class arrays and base descriptors (and the hierarchies of bases) come from your image (8,601 records), and the
+     4,022 relocations that named an object's locator there point at the copy (a vftable kept from an object
+     reaches its locator by name where its piece is not verified). Type descriptors keep their owner where it
+     carries the original's class name; 1,779 owners carried another one and 71 descriptors had none, and those are
+     the original's copies, in `.data` with the first field bound to the runtime's `type_info` vftable. The 146
+     classes the original compiled without RTTI keep what they have. `--no-original-rtti` turns this off.
+
    Runtime code is named through the A1.3 inventory (`tools/out/out_of_scope.json`): a game call bound by address
    to 0x00ec68e4 takes the name the inventory gives that address. Several runtime functions compile to the same
    bytes, relocated fields aside (`_stricmp` and `_wcscoll` each call their own helpers; `_getcwd` and
@@ -171,6 +180,7 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
 | writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | 6,881 names | |
 | A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,081 names | |
+| the original's RTTI of every placed class (option A): locators, hierarchies, base class arrays and descriptors, and type descriptors whose owner was missing or of another name; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` | `globals.obj` | 8,601 records, 1,850 descriptors | about 180 KB |
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
 every data island. Each is a place where source should replace the original's bytes.
@@ -234,25 +244,33 @@ Launches 1-11 are milestone 1's; 12 on are milestone 2's.
 | 29 | + statics | no sound crash; the main thread loads your data files (`TESDataHandler::LoadDataFiles`) and faults at 3.5 s in `CopyVariableList` (0x005ac020), called from `TESQuest::InitItem`: the script's variable list pointer is 0x32e3d | | see 30-33 |
 | 30-31 | same, and the original | aligned by order, the 165th `CopyVariableList` gets Script 0x28050f60 in the original and 0x00032df1, a raw form ID, in the relink | | |
 | 32-33 | same, and the original (with a write watchpoint armed in the run) | the quest is loaded twice (an override). `TESScriptableForm::InitItem` resolves the ID only while its flag (+8) is 0, then sets it. In the original the reload clears the flag: `ConstructObject` → `TESQuest::ClearData` → `ClearFormData` → `FormComponentArray::InitializeFromForm` collects the form's components by `dynamic_cast` and resets each. In the relink `dynamic_cast<TESScriptableForm*>(quest)` returns NULL | the relink's `TESQuest` hierarchy is the decomp's (class `FUN_0060c4b0`, `QuestBase` where the original has `TESForm`), so the cast's source type is not in it; only 44 of 2,333 placed vftables point to the original's hierarchy | open: decision below |
-| 34 | same, and the original | confirmed at run time: on that quest's reload `dynamic_cast<TESScriptableForm*>` in `InitializeFromForm` returns the component in the original (then `FUN_0048cc80` writes 0, `InitItem` resolves again) and NULL in the relink (no reset; the crash follows) | | diagnostic run |
+| 34 | same, and the original | confirmed at run time: on that quest's reload `dynamic_cast<TESScriptableForm*>` in `InitializeFromForm` returns the component in the original (then `FUN_0048cc80` writes 0, `InitItem` resolves again) and NULL in the relink (no reset; the crash follows) | | diagnostic run; option A decided |
+| 35 | + the original's RTTI hierarchies (option A) | the quest stop is gone; an access violation in `GetSkillAttributeAndBase` (0x00643bf0) at 3.7 s, reading 0x55413f32 ("2?AU", descriptor text) during the NPCs' `InitItem` | `?DAT_0119b17c`, a name no object defines, is the original's type descriptor of `Sun` with the table of skill settings right after it; A1.4 aliased it to the object's descriptor of another name, followed by unrelated data | aliases at an address whose owner became the original's copy get it too (361) |
+| 36 | + those aliases | **data loading passes and the main loop runs** (its per-frame function from 4.36 s); no exception in 150 s; 141 DLLs, the last Windows' MPEG audio decoders (the title music) | | |
+| 37 | same | `InitStartMenu` (0x007cb7d0, loads `start_menu.xml`) returns true at 4.3 s; a screenshot shows the title artwork, as a corner of the screen (the probe was not DPI-aware) | | screenshots DPI-aware |
+| 38-39 | same | **frames are rendered**: Obsidian's logo at 30 s, "PLEASE STAND BY" at 35 s; later shots show the desktop: a fullscreen game minimises when it loses the focus | | `--windowed` |
+| 40 | same, in a window (`bFull Screen=0` for the run, your file put back) | **the main menu**: at 70 s the window shows the title screen with Continue, New, Load, Settings, Credits, Downloadable Content and Quit, on your installed data | | milestone 2 |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
 
-**Where it stands**: the relink gets through the C runtime's start-up, all 17,725 game initialisers, Steam and
-Direct3D initialisation, the hardware check, the interface atlas, Havok's class registration, `dynamic_cast` on
-forms and the audio manager, into `WinMain`'s loading of your data files, where the first quest's script has a
-garbage variable list (3.5 s). The main loop is about 50 lines further on. Each stop since launch 12 was a binding
-the matcher cannot see, and each fix is a rule that changed many places at once (9 runtime functions, 21 constants,
-139 pointers, 1,467 RTTI records, 486 statics).
+**Where it stands**: the relink boots to the main menu on your installed data (launch 40), through the C
+runtime's start-up, all 17,725 game initialisers, Steam and Direct3D, the hardware check, the interface atlas,
+Havok's class registration, the audio manager, the loading of the data files and the intro. Each stop since launch
+12 was a binding the matcher cannot see, and each fix is a rule that changed many places at once (9 runtime
+functions, 21 constants, 139 pointers, 1,467 RTTI records, 486 statics, the original's hierarchy for 2,182 classes,
+361 aliases). Not tried yet: loading a save, a new game, the rest of the plan's milestone 2.
 
 The probe (`tools/launch_probe.py`) names points by what they are in the original, so one command line runs both
 images: `--break`/`--trace`/`--trace-ret SPEC` (a recipe or map name, or an original address, `+0x<offset>`),
 `--dump SPEC[:N]` and `--dump @esp+0x154:28` (memory at each record, with the strings its dwords point at). In the
 relink a table from the link map translates original addresses (listed functions and globals.obj's islands keep
 the original's bytes and layout, so an offset inside one is the same offset). Records hold registers, 12 stack
-dwords, what registers and arguments point at, `this`, and for a C++ throw the thrown types. Comparing a function's
-call targets and data references in both images, then tracing its call sites with a dump of the local that goes
-wrong, found every stop from launch 13 on.
+dwords, what registers and arguments point at, `this`, and for a C++ throw the thrown types. `--watch ADDR` is a
+write watchpoint (a debug register on every thread) and `--watch-arm` arms one inside the run, the first time a
+trace point's dump matches (heap addresses move with the probe's own timing); `--shot SECONDS` takes a picture,
+and `--windowed` runs the game in a window for that (`bFull Screen=0` in `FalloutPrefs.ini` for the run only).
+Comparing a function's call targets and data references in both images, tracing its call sites with a dump of the
+local that goes wrong, and watching the byte that differs found every stop from launch 13 on.
 
 The probe also protects your settings: the game writes `Documents\My Games\FalloutNV\*.ini` (on exit, and its launcher
 on start), so each run first copies them to `C:\fnv-toolchain\link\prefs_backup\<time>\` and reports any that changed,
@@ -266,8 +284,10 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
 
 - **The hardware check** (launch 11): resolved, launch 14. The adapter check was right; `_stricmp` was `_wcscoll`.
 - **The audio manager** (launch 27): resolved, launch 29 (a function-local static of 1 byte).
-- **Loading the data files** (launches 29-33): an overridden quest keeps a raw script ID because
-  `dynamic_cast<TESScriptableForm*>` fails on the relink's `TESQuest` hierarchy; open, see "Decision needed" below.
+- **Loading the data files** (launches 29-35): resolved, launch 36 (the original's class hierarchies; aliases at
+  copied descriptors).
+- **Under a debugger**: `interface.cpp` asks `IsDebuggerPresent`; every launch ran under the probe, so a run outside
+  it may take another path there. Not looked at yet.
 - **What the matcher cannot see.** Every launch failure so far was the same kind of thing: the matcher compares code
   with relocated fields masked, so the decomp can name any symbol at a relocated field (a string for a vftable, a
   4-byte stub for a 28-byte object, a const for a written variable, an alias to a vftable of 1 slot), and only a
@@ -283,10 +303,10 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   owner per original vftable and type descriptor (86,263 references unified). What is left is quantified by
   `tools/rtti_split.py`: 3,520 references by name to a non-owner copy of a type descriptor (638 classes) and 131 to
   a non-owner vftable (6 classes), an upper bound (it counts sections the prune empties). Each makes a second class
-  for `dynamic_cast` and `catch`. Since launch 27 the records between a vftable and its descriptors (locator,
-  hierarchy, base class array and descriptors) are the original's wherever an object's differ (1,467); the
-  descriptors themselves still carry the decomp's class names, and `dynamic_cast` compares names when two
-  descriptors of one class meet.
+  for `dynamic_cast` and `catch`. Since launch 35 every placed class has the original's hierarchy and every
+  descriptor reached by address carries the original's class name (below, "RTTI hierarchies"). What is left: code
+  that names a descriptor itself (not bound by address) and gets the decomp's, 523 references, 521 of them a
+  descriptor that differs only by `struct` against `class`.
 - **Initialiser order**: the game's 17,725 initialisers run in the original's order, but the three libcpmt
   initialisers (`wclog`, `iosptrs`, `locale0`) run together after the first two game initialisers instead of at slots
   3, ~8,000 and ~17,700.
@@ -294,7 +314,8 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   structure adds its own copy; the binding sends every access to one of them. Harmless, but each thread copies it.
 - **Copies of data** (A1.4): names at an address a unit's static owns are generated copies of the original's bytes:
   right for constants, wrong if written. (A name inside another object's writable external variable now shares its
-  storage: `plan_layout` provides both from `globals.obj`.) Statics keep the decomp's declared size and layout.
+  storage: `plan_layout` provides both from `globals.obj`.) Statics at a known writable address now get the
+  original's layout too (launch 29).
 - **Traps**: 146 vftable slots and 2 table entries past the end of the original's item point at `_fnv_unreachable`
   (INT3). A crash there means the decomp's class or table is longer than the original's and something calls into the
   extra part.
@@ -305,7 +326,7 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   arithmetic across variables, hard-coded addresses in scripts or plugins such as NVSE) will not work until milestone
   3.
 
-## Decision needed: the classes' RTTI hierarchies (launch 33)
+## RTTI hierarchies: option A (decided by the manager, 2026-11-03)
 
 **What fails.** A quest overridden by a later plugin is cleared before it loads again: `TESQuest::ClearData` →
 `ClearFormData` → `FormComponentArray::InitializeFromForm`, which fills 38 slots with `dynamic_cast<TESAIForm*>(form)`,
@@ -316,23 +337,64 @@ descriptor address or, failing that, by name. The relink's vftables point to the
 code passes for `TESForm` is in none of its entries. The cast returns NULL, the script component keeps its "resolved"
 flag, the reload's raw script ID is never resolved, and `CopyVariableList` reads through it.
 
-**How wide.** Of the 2,333 vftables the recipe places, 44 point to a hierarchy that is the original's (same bases,
-offsets, and each descriptor the relink's owner of the original's); 1,050 have another number of bases, 772 the same
-number with other descriptors or offsets, 467 cannot be compared (no locator in one image). Any `dynamic_cast` or
-`catch` across classes can fail or answer wrongly; the decomp declares hierarchies its own way per unit.
+**How wide.** `tools/rtti_classes.py` compares, for each of the 2,328 vftables the link places, the relink's
+hierarchy with the original's (a base agrees when its descriptor stands for the original's, carries the original's
+class name, and sits at the same offset). On the relink before option A: 1,144 classes have another number of bases,
+1,010 the same number with other descriptors or offsets, 18 are the original's, 146 have no RTTI in the original, 10
+cannot be read on the relink's side. (A first scan said 44 equal and 467 uncomparable: it could not translate the
+units' names for vftables and descriptors, and did not compare names.) Any `dynamic_cast` or `catch` across classes
+could fail or answer wrongly.
 
 **Options.**
 
 | option | what | cost | identity |
 |---|---|---|---|
-| **A** (recommended) | every placed vftable's locator slot (`vftable[-1]`) points to a copy of the original's locator, hierarchy, base class arrays and descriptors (globals.obj, from your image); their type-descriptor pointers bind by original address to the descriptor the game's code already passes to `dynamic_cast` and `catch` | 8,618 records (2,400 locators, 2,294 hierarchies, 1,428 base class arrays, 2,496 base descriptors), about 180 KB of RTTI metadata from your image, as data debt; one rule in `link.py`; one relink | descriptors unchanged (one owner per original descriptor address); every placed class gets the original's hierarchy. Code reached only by name that uses its own descriptors keeps mismatching, as today |
+| **A** (chosen) | every placed vftable's locator slot (`vftable[-1]`) points to a copy of the original's locator, hierarchy, base class arrays and descriptors (globals.obj, from your image); their type-descriptor pointers bind by original address to the descriptor the game's code already passes to `dynamic_cast` and `catch` | 8,618 records (2,400 locators, 2,294 hierarchies, 1,428 base class arrays, 2,496 base descriptors), about 180 KB of RTTI metadata from your image, as data debt; one rule in `link.py`; one relink | descriptors unchanged (one owner per original descriptor address); every placed class gets the original's hierarchy. Code reached only by name that uses its own descriptors keeps mismatching, as today |
 | B | A, narrowed to the records whose pointers do not reach what the original's reach (a recursive check) | fewer copies, but the scan says most hierarchies differ, so little saved; a more involved rule | as A |
 | C | source patches giving each class the original's bases | thousands of units, each re-matched; beyond the 20-unit guard | the decomp's classes become the original's |
 | D | leave RTTI; patch the casts that fail, one by one | hundreds of call sites, found one launch at a time | unchanged |
 
 A extends what the link already does for the 1,839 vftables every object emits too short (the original's vftable,
-locator included) to every placed vftable. It is data from your image beyond a single record and changes how classes
-are described repo-wide, so it waits for the manager's decision.
+locator included) to every placed vftable.
+
+**Outcome** (`plan_original_rtti`, `redirect_locators`, step 2 above; launch 36 passed data loading). For the 2,182
+placed vftables whose original has a locator (the 18 equal and the 10 unreadable included, so the rule needs no
+measurement; the 146 without RTTI untouched): 2,182 locators, 2,015 hierarchies, 2,015 base class arrays and 2,389
+base descriptors come from your image, and 4,022 relocations that named an object's locator point at the copy.
+Afterwards 2,173 classes read as the original's; the other 9 are template classes whose vftable the classifier
+cannot find (the units bind their names to several addresses), and the link treats them like the rest. The checks:
+
+1. *Descriptors with no owner*: 71, copied. Every descriptor the copied hierarchies reach (2,011) sits in `.data` and
+   starts with the runtime's `type_info` vftable, which now owns the original's address of it.
+2. *Owners of another class name*: 1,779 (the decomp's `FUN_0060c4b0` for `TESQuest`, and `struct` for `class`
+   throughout), replaced by the original's descriptor; A1.4 aliases at those addresses follow (361, launch 35).
+   `tools/rtti_split.py`, before and after, references by name to a descriptor at an address several names share:
+
+   | from | before: original name | before: another name | after: original name | after: another name |
+   |---|---:|---:|---:|---:|
+   | code | 208 | 225 | 2,868 | 523 |
+   | exception tables | 0 | 11 | 0 | 21 |
+   | RTTI records | 500 | 6,407 | 1,603 | 8,358 |
+
+   The counter reads every linked object, duplicates the linker discards and the objects' own RTTI records (which
+   no vftable reaches any more) included, so it is an upper bound. What can still fail is a reference from code to a
+   descriptor of another name: 523, and 521 of them differ from the original's only by `struct` against `class`
+   (`.?AUTESForm@@` for `.?AVTESForm@@`); the decomp declares `struct` where the original has `class`.
+3. *The 10 unreadable*: listed in the work list by class (iostream templates, Havok classes, `TESIcon`); their
+   hierarchy is the original's without a cross-check.
+4. *Work list*: `tools/out/rtti_worklist.json` (`tools/rtti_classes.py --exe <a relink linked with
+   --no-original-rtti> --out tools/out/rtti_worklist.json`) gives per class the original's
+   name, the decomp's names, the category and, with `tools/out/link_rtti.json`, whether its own descriptor was
+   copied. The 2,154 classes of the first two categories are exactly the class declarations the decomp gets wrong:
+   each is a candidate source fix (option C, one class at a time), and since a class declaration does not change
+   matched function bytes, each is a candidate byte-preserving upstream change. That makes A measured debt.
+5. *Store offsets* (withdrawn as a gate): a store of a vftable at `[reg+disp]` has the locator's offset as its
+   displacement only in the class's own constructor storing into `this`. Of 5,146 stores of placed vftables, in code
+   from the original 4,717 agree, 24 cannot be judged (`this` adjusted first) and 378 differ legitimately (stores into
+   a member, `[esi+8]`, or a local, `[ebp-0x94]`); code from the original stores the original's vftable by
+   construction, so the pairing of vftable and locator is the original's. In other code 24 agree and 3 differ: two
+   `std::basic_ostream`/`basic_istream` constructors (virtual bases) and one decomp-only destructor storing into a
+   member.
 
 ## Files
 

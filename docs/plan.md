@@ -133,7 +133,7 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       relink to `FalloutNVLauncher.exe` (the original passes it; erratum: that run of the original never left its
       Steam stub, findings §14): the first lead for milestone 2. Not yet: the layout
       (`/ORDER`), and booting (milestone 2).
-- [ ] **Milestone 2 (boots)**: the relink reaches the main menu with the owner's own game data (nothing copied,
+- [x] **Milestone 2 (boots)**: the relink reaches the main menu with the owner's own game data (nothing copied,
       nothing shipped). First lead, launch 11 in `docs/link.md`: `FUN_004da570` compares the adapter named in the
       settings (`sD3DDevice`) with the one Direct3D reports and sends the relink to `FalloutNVLauncher.exe`; the
       original passes (erratum: see below). Work it with `tools/launch_probe.py --break <name>`; every failure becomes a rule in
@@ -141,13 +141,15 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       documented code island; keep the "Launches" and debt tables in `docs/link.md` current and add findings
       section 14. Hazards to expect are listed in `docs/link.md` (RTTI class identity, code reached only by name,
       initialiser order, TLS, traps, missing imports).
-      Stopped 2026-11-03 after launch 29, the 15th since the last new stage (brief's limit): **past the hardware
-      check** (it was right; the game's `_stricmp` ran `_wcscoll`, an A1.3 misidentification, now chosen by
-      evidence), then four link rules (read-only constants, pointers inside an item, RTTI records, static variables).
-      WinMain now loads your data files; the open stop (launches 29-33) is an overridden quest whose script ID stays
-      raw because `dynamic_cast` fails on the decomp's class hierarchies (only 44 of 2,333 placed vftables have the
-      original's): a repo-wide RTTI decision is waiting for the manager (`docs/link.md`, "Decision needed"). The
-      probe runs your original too (through a real-entry copy outside the repo) and names points in both images.
+      Done 2026-11-03, launch 40: **the relink boots to the main menu** (the title screen with Continue, New, Load,
+      Settings, Credits, Downloadable Content and Quit) on the owner's installed data, run in a window for the
+      screenshot. Forty launches, each stop a binding the matcher cannot see, each fixed by a general rule: the
+      hardware check was `_stricmp` running `_wcscoll` (A1.3 now chooses same-bytes runtime functions by evidence);
+      read-only constants, pointers inside an item, RTTI records, static variables, the original's class hierarchy for
+      every placed class (option A, decided by the manager; the per-class work list of declarations the decomp gets
+      wrong is `tools/out/rtti_worklist.json`), aliases at copied descriptors. `docs/link.md` has the launches, the
+      debt and the hazards, findings §14 the lessons. Not yet: loading a save and starting a game (the milestone list
+      above names a save too), and runs outside the debugger (the game asks `IsDebuggerPresent`).
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.

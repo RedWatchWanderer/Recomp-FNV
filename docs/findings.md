@@ -428,11 +428,19 @@ From `tools/launch_probe.py` runs of the relink and of your plain image side by 
   bug, and these techniques found every one: compare a function's call targets and data references between the
   images (translated through the link map), trace its call sites with a dump of the local that goes wrong, and
   watch the byte that differs to name its writer.
-- **The decomp's class hierarchies are not the original's** (launch 33): of the 2,333 vftables the recipe places,
-  44 point to a hierarchy equal to the original's. A cross-cast such as `dynamic_cast<TESScriptableForm*>(form)`
-  needs the form's real bases; on the decomp's `TESQuest` (`QuestBase` where the original has `TESForm`) it returns
-  NULL, so reloading an overridden quest never reset its script component. The options are in `docs/link.md`,
-  "Decision needed".
-- **Where it stands** (launch 33): WinMain loads your data files; an overridden quest keeps a raw script ID
-  because the cross-cast above fails, and `TESQuest::InitItem` reads through it (3.5 s). The main loop is about 50
-  lines of WinMain further on.
+- **The decomp's class hierarchies are not the original's** (launches 33-34): of the 2,328 vftables the link
+  places, 92 led to a hierarchy equal to the original's (1,144 another number of bases, 936 other descriptors or
+  offsets, 146 without RTTI in the original). A cross-cast such as `dynamic_cast<TESScriptableForm*>(form)` needs
+  the form's real bases; on the decomp's `TESQuest` (`QuestBase` where the original has `TESForm`) it returned NULL,
+  so reloading an overridden quest never reset its script component. Every placed class now gets the original's
+  hierarchy from your image (option A); the per-class list of what the decomp declares differently
+  (`tools/out/rtti_worklist.json`: 2,154 classes, most of them `struct` where the original has `class` or bases of
+  their own) is a work list of class declarations to fix in source, each a candidate byte-preserving upstream change
+  (a class declaration does not change matched function bytes).
+- **An alias can outlive its owner** (launch 35): A1.4 aliased names no object defines to the definition at their
+  address. When the link gives an address another owner (here the original's descriptor of `Sun`, whose address is
+  also the base the code indexes a table of skill settings from), the aliases there must follow, or they keep
+  reaching the old owner and whatever follows it.
+- **Where it stands** (launch 40): the relink boots to the main menu on your installed data: the intro, the loading
+  screen, then the title screen with Continue, New, Load, Settings, Credits, Downloadable Content and Quit, rendered
+  in a window (screenshots stay outside the repository). Loading a save is the next step.
