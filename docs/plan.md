@@ -131,6 +131,14 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       all 17,725 initialisers, Steam and Direct3D start-up and `WinMain` up to its hardware check, which sends the
       relink to `FalloutNVLauncher.exe` (the original passes it): the first lead for milestone 2. Not yet: the layout
       (`/ORDER`), and booting (milestone 2).
+- [ ] **Milestone 2 (boots)**: the relink reaches the main menu with the owner's own game data (nothing copied,
+      nothing shipped). First lead, launch 11 in `docs/link.md`: `FUN_004da570` compares the adapter named in the
+      settings (`sD3DDevice`) with the one Direct3D reports and sends the relink to `FalloutNVLauncher.exe`; the
+      original passes. Work it with `tools/launch_probe.py --break <name>`; every failure becomes a rule in
+      `tools/link.py`, a source patch in `patches/` (on a branch of the clone, touched units re-matched), or a
+      documented code island; keep the "Launches" and debt tables in `docs/link.md` current and add findings
+      section 14. Hazards to expect are listed in `docs/link.md` (RTTI class identity, code reached only by name,
+      initialiser order, TLS, traps, missing imports).
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
