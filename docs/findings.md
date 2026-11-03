@@ -386,7 +386,8 @@ From `tools/link.py` (details, the table per step and the debt in `docs/link.md`
     ends, they truncated copies of the original's strings (setting names lost their `:section`).
 - **The relink runs** (launch 11): all 17,725 initialisers, Steam and Direct3D initialisation, `WinMain` up to its
   hardware check, which sends it to `FalloutNVLauncher.exe` (the original, run the same way, passes it). Eleven
-  launches each found one of the hazards above; `docs/link.md` has the table.
+  launches each found one of the hazards above; `docs/link.md` has the table. *Erratum (milestone 2): the original
+  run that way never got past its Steam stub, so it passed nothing; the hardware check itself was right (§14).*
 - **Debt**: 87,977 bytes of code (1,993 items: initialisers, destructors, EH, 89 small functions) come from your
   image through `code.obj`, and 6,102 more data names through `globals.obj`; `tools/out/code_islands.json` lists them.
 - **Reached**: 65,774 of 68,655 listed functions (10.80 of 11.46 MB) are in the image. The rest are not reachable
