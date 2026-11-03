@@ -192,6 +192,12 @@ def main():
                         by_name += 1
                 if by_name:
                     stats['bases judged by name (descriptor in an unnamed island)'] += by_name
+                # the decomp declares `struct` where the original has `class` (.?AU for .?AV): a mechanical,
+                # byte-preserving source fix when it is all that differs
+                sv = [om == rm and td_name(rel, rtd).replace('.?AU', '.?AV') == td_name(orig, otd).replace('.?AU', '.?AV')
+                      for i, ((otd, om), (rtd, rm)) in enumerate(zip(o['bases'], r['bases'])) if i in bad]
+                if bad and all(sv):
+                    row['only'] = 'struct-vs-class'
                 if bad:
                     i = bad[0]
                     row.update(category='descriptors-or-offsets', first=dict(
@@ -213,6 +219,7 @@ def main():
                                      'owner of another name': 'wrong-name-owner'}.get(fixes[row['descriptor']])
             stats['own descriptor: %s' % row['descriptor_fix']] += 1
     wrong = sum(1 for r in rows if r['category'] in ('base-count', 'descriptors-or-offsets'))
+    stats['of those, only struct-vs-class'] = sum(1 for r in rows if r.get('only') == 'struct-vs-class')
     report = dict(note='tools/rtti_classes.py: the relink\'s RTTI hierarchy of every class the link places a vftable '
                        'for, against the original\'s. Addresses and names only; gitignored.',
                   exe=os.path.abspath(args.exe), summary=dict(stats), declarations_the_decomp_gets_wrong=wrong,

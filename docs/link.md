@@ -180,7 +180,7 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
 | writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | 6,881 names | |
 | A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,081 names | |
-| the original's RTTI of every placed class (option A): locators, hierarchies, base class arrays and descriptors, and type descriptors whose owner was missing or of another name; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` | `globals.obj` | 8,601 records, 1,850 descriptors | about 180 KB |
+| the original's RTTI of every placed class (option A): 2,182 locators, 2,015 hierarchies, 2,015 base class arrays and 2,389 base descriptors; 1,850 type descriptors (1,779 owners of another class name renamed to the original's, 71 that had no owner); 361 A1.4 aliases moved to the copies; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` (2,154 declarations) | `globals.obj` | 8,601 records, 1,850 descriptors, 361 names | about 180 KB |
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
 every data island. Each is a place where source should replace the original's bytes.
@@ -250,6 +250,7 @@ Launches 1-11 are milestone 1's; 12 on are milestone 2's.
 | 37 | same | `InitStartMenu` (0x007cb7d0, loads `start_menu.xml`) returns true at 4.3 s; a screenshot shows the title artwork, as a corner of the screen (the probe was not DPI-aware) | | screenshots DPI-aware |
 | 38-39 | same | **frames are rendered**: Obsidian's logo at 30 s, "PLEASE STAND BY" at 35 s; later shots show the desktop: a fullscreen game minimises when it loses the focus | | `--windowed` |
 | 40 | same, in a window (`bFull Screen=0` for the run, your file put back) | **the main menu**: at 70 s the window shows the title screen with Continue, New, Load, Settings, Credits, Downloadable Content and Quit, on your installed data | | milestone 2 |
+| 41 | same, in a window | the evidence, by code and picture: `InitStartMenu` (0x007cb7d0, reads `start_menu.xml`) called at 4.26 s from `FUN_007053f0`, returns true at 4.31 s; the main loop's per-frame function (0x0086e650) first at 4.37 s; the start menu's per-frame `Update` (its vftable slot 11, 0x007cf9a0) first at 4.58 s, called by the interface's per-frame update (`UpdateInterface`) on every frame after (4.61, 4.63, 4.64 s ...); the window at 72 s shows the menu, its background cross-fading between two images. No exception in 80 s | | |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
 
@@ -379,7 +380,12 @@ cannot find (the units bind their names to several addresses), and the link trea
    The counter reads every linked object, duplicates the linker discards and the objects' own RTTI records (which
    no vftable reaches any more) included, so it is an upper bound. What can still fail is a reference from code to a
    descriptor of another name: 523, and 521 of them differ from the original's only by `struct` against `class`
-   (`.?AUTESForm@@` for `.?AVTESForm@@`); the decomp declares `struct` where the original has `class`.
+   (`.?AUTESForm@@` for `.?AVTESForm@@`); the decomp declares `struct` where the original has `class`. That is a
+   mechanical, byte-preserving source fix (the keyword changes the class's decorated name, never a matched byte;
+   units whose symbol maps spell the old name need the new spelling), and a candidate upstream readability pull
+   request; it touches far more than 20 units, so it is not done here, and the manager decides when and how it
+   goes upstream. It is not needed to boot. In the work list, 4 classes differ by nothing else (`only`:
+   `struct-vs-class`); the others also have bases the decomp declares its own way.
 3. *The 10 unreadable*: listed in the work list by class (iostream templates, Havok classes, `TESIcon`); their
    hierarchy is the original's without a cross-check.
 4. *Work list*: `tools/out/rtti_worklist.json` (`tools/rtti_classes.py --exe <a relink linked with

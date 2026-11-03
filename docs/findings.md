@@ -441,6 +441,8 @@ From `tools/launch_probe.py` runs of the relink and of your plain image side by 
   address. When the link gives an address another owner (here the original's descriptor of `Sun`, whose address is
   also the base the code indexes a table of skill settings from), the aliases there must follow, or they keep
   reaching the old owner and whatever follows it.
-- **Where it stands** (launch 40): the relink boots to the main menu on your installed data: the intro, the loading
-  screen, then the title screen with Continue, New, Load, Settings, Credits, Downloadable Content and Quit, rendered
-  in a window (screenshots stay outside the repository). Loading a save is the next step.
+- **Where it stands** (launches 40-41): the relink boots to the main menu on your installed data: the intro, the
+  loading screen, then the title screen with Continue, New, Load, Settings, Credits, Downloadable Content and Quit,
+  rendered in a window (screenshots stay outside the repository). By code: `InitStartMenu` returns true at 4.31 s,
+  the main loop runs from 4.37 s, and the start menu's per-frame `Update` from 4.58 s, every frame. Loading a save is
+  the next step.
