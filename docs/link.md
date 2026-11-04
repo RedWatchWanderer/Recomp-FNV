@@ -401,25 +401,65 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    0x00401000's, is aligned 16, so the rule holds behind it). Stage 3b2 keys the runtime and makes K 0. Until then the
    original's code that stage provides (the runtime's sections, the 11 WSOCK32 thunks, NVAPI's stubs no island holds,
    DirectInput's data formats, the library's `.text$x`, `.text$yc` and `.text$yd` pieces) is not where the original
-   has it, and every key after such a span moves by the span's size: `--placeholders` writes an INT3 section of
-   each span's size keyed at its address instead (14, 154,144 bytes, none of your image's bytes, nothing references
-   them), so that every key sits at its original address plus K.
+   has it, and every key after such a span would move by the span's size. So `link.py` writes a placeholder there
+   instead, an INT3 section of the span's size keyed at its address (14, 154,144 bytes, none of your image's bytes,
+   nothing reaches them), and every key sits at its original address plus K. The stage's relink is the link with
+   them (the manager's decision); `--no-placeholders` leaves them out, to measure what they do.
 
-   What proves the bindings right is that byte comparison, made on the placeholders' link (`tools/layout_diff.py`,
-   `keys`, `shifted_code`): its one run is the whole of 0x00401000..0x00fde58b at the original address plus K, and every
-   byte of it equals the original's but the dwords either image relocates and the fields stage 3b2's code explains
-   (calls into a placeholder, through code.obj's runtime-name thunks, to link.exe's import thunks), and the
-   placeholders. Without placeholders the comparison runs per run of one displacement and cannot see a rel32 whose
-   original target lies in another run (a funclet's jump to a destructor), so its own 0 differing bytes prove only
-   the layout inside each run. Both links come from the same code; only code.obj's placeholders differ.
+   The placeholders (code.obj, `?fnvph_<address>@@` at each one's start; not debt: none of your image's bytes is in
+   them, only the span's address and size; stage 3b2 replaces each with its provider and has none left):
 
-   The rules the keys took, each found on a trial link (`C:/fnv-toolchain/link_m3b1/k1` to `k9`):
+   | placeholder | bytes | what the original has there | stage 3b2's provider |
+   |---|---:|---|---|
+   | 0x009feac4..0x009fead0 | 12 | NVAPI's lazily bound stubs (2) | generated `jmp dword ptr [slot]` with their `.data` slots |
+   | 0x009feadc..0x009feae2 | 6 | NVAPI's stub (1) | the same |
+   | 0x009feaee..0x009febd8 | 234 | NVAPI's stubs (39) | the same |
+   | 0x009febde..0x009ff334 | 1,878 | NVAPI's stubs (313) | the same |
+   | 0x00ec3093..0x00ee6d86 | 146,675 | libcpmt and libcmt (689 sections), the 2 listed functions libcmt owns, the 11 WSOCK32 import thunks | the 318 members extracted and keyed; the thunks generated |
+   | 0x00ee6e60..0x00ee7f10 | 4,272 | DirectInput's `c_dfDIMouse2` and `c_dfDIKeyboard` (dinput8.lib's data in code) | a code contribution from globals.obj's copy |
+   | 0x00ee7f20..0x00ee81e0 | 704 | DirectInput's `c_dfDIJoystick` | the same |
+   | 0x00f34d95..0x00f34eab | 278 | the library's `.text$x` (libcpmt `string`, `locale0` x4, `wcout`; libcmt `frame`) | the members' keyed `.text$x` |
+   | 0x00fc78bc..0x00fc78c8 | 12 | libcpmt `locale0`'s `.text$yc` | the member's keyed `.text$yc` |
+   | 0x00fc78de..0x00fc78fd | 31 | libcpmt `wclog`'s `.text$yc` | the same |
+   | 0x00fc793c..0x00fc7948 | 12 | libcpmt `iosptrs`'s `.text$yc` | the same |
+   | 0x00fde54f..0x00fde559 | 10 | `locale0`'s `.text$yd` | the member's keyed `.text$yd` |
+   | 0x00fde56d..0x00fde577 | 10 | `wclog`'s `.text$yd` | the same |
+   | 0x00fde581..0x00fde58b | 10 | `iosptrs`'s `.text$yd` | the same |
+
+   They are never reached: `check_exe` fails the gate (exit 3, `checks`, `placeholders`) when a base relocation's target
+   or a rel32 call or jump target (decoded from every symbol of the map in `.text`) lies inside one; in the stage's
+   relink none does (0 and 0, 12,612,374 bytes decoded). The code that the original calls in those spans, the runtime
+   above all, is called at the front, in plain `.text`: the 26,082 rel32 of the game's code whose original target lies
+   in a placeholder's span are bound today to the runtime at the front and to link.exe's import thunks
+   (`tools/layout_diff.py` follows each one), none to a placeholder.
+
+   What proves the bindings right is that byte comparison, made on the stage's relink (`tools/layout_diff.py`, `keys`,
+   `shifted_code`): its one run is the whole of 0x00401000..0x00fde58b (12,440,971 bytes, the original's `.text`) at
+   the original address plus K, the 74,809 keys and the 14 placeholders, 0 breaks, and every byte of it equals the
+   original's but the dwords either image relocates, the fields stage 3b2's code explains and the placeholders' bytes.
+   Those fields are the 26,082 rel32 into a placeholder's span, 128 calls through code.obj's runtime-name thunks
+   (placement `operator new` 68, `basic_string`'s members 45), and 12 calls into plain `.text`: objects call d3dx9's and libvorbisfile's functions by
+   their import names, so link.exe's own import thunks answer, where the original calls its thunks at
+   0x00ee6dc8..0x00ee6e4c and 0x00ee81ec..0x00ee81fe (keyed, listed, in their places). Every code pointer among the
+   relocated dwords (26,423) points at the original's target plus K. Without placeholders (`link_m3b1/k11`, the same
+   code: the measured reason for them) the keys fall into 16 runs with 15 breaks, all at stage 3b2's spans (NVAPI 4,
+   the runtime 1, DirectInput 2, `.text$x` 1, `.text$yc` 3, `.text$yd` 2) and 2 alignment shifts right behind them,
+   and the comparison, made per run of one displacement, cannot see a rel32 whose original target lies in another run
+   (a funclet's jump to a destructor): its 0 differing bytes (12,286,765 compared) prove only the layout inside each
+   run. Both links come from the same code; only code.obj's placeholders differ.
+
+   The rules the keys took, each found on a trial link (`C:/fnv-toolchain/link_m3b1/k1` to `k11`):
    1. **one owner per folded code piece** (`code_piece_owner`): the original's linker folded identical EH. One
       FuncInfo (0x0113f3b0) and one funclet with its handler stub (0x00eeb0f0, 38 bytes) serve 209 functions, while
       every unit compiles its own copy, each verified at the same address. The first keyed link carried 598 keys on
       2,689 sections, stacked side by side (853 breaks). The copy whose section has the most verified pieces, then
-      the first linked, owns the address; every reference of a copy goes to the owner (5,038, `bind_static` and
-      the copies rule of `plan_bindings`), and the copies' funclets and FuncInfos leave as dead pieces. A piece
+      the first linked, owns the address; every reference of a copy goes to the owner (`bind_static`, 5,038), as
+      stage 3a's copies rule of `plan_bindings` binds a call to a copy of a listed function (247 now, 244 in 3a),
+      and the copies' funclets and FuncInfos leave as dead pieces. Each of the 5,285 rebound references is checked
+      at its site (`link_keys.json`, `owner_rebinds`; `tools/layout_diff.py`): the 2,264 in kept code each reach the
+      relink's address of what the original's pointer names there, 0 elsewhere; 3,004 left the image with the
+      copies' pieces; 17 sit in kept data (vftable slots and throw infos, `.rdata` and `.xdata$x`), whose place is
+      stage 3c1's. The FuncInfo is such a data piece: its one copy is this stage's, its key and place 3c1's. A piece
       another object reaches by name is live (it had counted only for plain data).
    2. **one section per piece** (`split_plan`, `Obj.write` with `coff_edit.split_section`): a kept funclet section
       whose pieces are not all verified at one base, or that holds dead ones, is cut at its funclets and handler
@@ -442,15 +482,16 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
       functions, and one of the two adjustor thunks at 0x00631840).
    6. **an EH piece no verified table reached, at its section's base**: in an EH section whose verified pieces stand
       at one base, such a piece is the original's at that base where the inventory's EH item starts there and its
-      bytes match (`place_sections`). hkpworldoperationutil.obj's six funclets of `??1FUN_00c6aca0` (0x00f30a90 on)
+      bytes match (`place_sections`). The rule places 6 pieces, hkpworldoperationutil.obj's six funclets of
+      `??1FUN_00c6aca0` (0x00f30a90 on), which
       compile byte for byte but had been islands: the unit's FuncInfo differs, so the original's copy replaces it and
       points at the original's funclets, while the unit's stub, which the parent pushes, was verified. code.obj's EH
       islands now hold only EH the units compile differently (598) or EH of unlisted parents (476).
    7. **islands kept for identity** (`identity_islands`, once everything else has said what it needs): the
       original's code nothing references and nothing provides gets an island all the same, 3 (the 1-byte functions
-      at 0x00d96520, 0x00e2abe0 and 0x00e5cef0). The plan had counted 154 EH pieces and 38 functions: the EH pieces
-      are the units' own once split and owned, and 35 of the functions code.obj holds since 3a's kept set reaches
-      them.
+      at 0x00d96520, 0x00e2abe0 and 0x00e5cef0): the debt grows by these 3 islands only, 3 bytes, against the 192
+      of the plan's Part 3 (154 EH pieces and 38 functions). The EH pieces are the units' own once split and owned,
+      and 35 of the functions code.obj holds since 3a's kept set reaches them.
 
    **A modified build** (the plan's rule, Part 4): a changed listed function keeps its key, its original address,
    and takes the compiler's 16 where its section is another size than the recipe's (bytes past the recipe's size
@@ -557,13 +598,15 @@ every data island. Each is a place where source should replace the original's by
   Before the stage, 271: kernel32 lacked `CreateFileW` and `GlobalMemoryStatus`, user32 the six window-hook and
   window-text functions, wsock32 #12, all called from listed functions the prune left out and dead in the original
   too (`docs/image_diff/reach.md`, `pe.md`).
-- **Sections** (stage 3b1; bytes, the original's in brackets, stage 3a's in parentheses): `.text` 12,527,114
-  [12,440,971] (12,655,837; 11,762,825 before stage 3a: the folded EH's copies left with stage 3b1, and the dead
-  funclet pieces; plain `.text` holds the runtime and link.exe's import thunks, 237,930 bytes, before every key),
-  `.rdata` 1,861,422 [1,716,300] (1,963,398: the FuncInfo copies left with their funclets), `.data` 988,336 of which
-  265,216 in the file [977,564, 262,656] (988,368, 265,216), `.tls` 709 bytes as in the original (106,561 before rule
-  1), `.rsrc` 834,208 bytes [834,184: the same 17 resources, rebuilt], `.reloc` 749,564 [821,732] (764,960). No
-  `CONST` (31 bytes in the original) and no `.bind` (the Steam wrapper's).
+- **Sections** (stage 3b1's relink, with the placeholders; bytes, the original's in brackets, stage 3a's in
+  parentheses): `.text` 12,681,274 [12,440,971] (12,655,837; 11,762,825 before stage 3a: plain `.text` holds the
+  runtime and link.exe's import thunks, 237,930 bytes, before every key, and the 14 placeholders hold 154,144; without
+  them 12,527,114, since the folded EH's copies left with stage 3b1, and the dead funclet pieces), `.rdata` 1,861,422
+  [1,716,300] (1,963,398: the FuncInfo copies left with their funclets), `.data` 988,336 of which 265,216 in the
+  file [977,564, 262,656] (988,368, 265,216), `.tls` 709 bytes as in the original (106,561 before rule 1), `.rsrc`
+  834,208 bytes [834,184: the same 17 resources, rebuilt], `.reloc` 749,944 [821,732] (764,960; 749,564 without the
+  placeholders). The file: 16,395,264 bytes. No `CONST` (31 bytes in the original) and no `.bind` (the Steam
+  wrapper's).
 - **Directories**: TLS present without callbacks, resources, base relocations; no load-config or debug directory.
 - **Initialiser tables** (`tools/check_inittab.py`): `__xc_a..__xc_z` has 61,684 slots holding 17,741 entries
   (the 17,725 game initialisers, the rest the runtime libraries'), `__xi_a..__xi_z` 8; every entry is the start of a
@@ -574,6 +617,9 @@ every data island. Each is a place where source should replace the original's by
   symbols past the image). Before stage 3a, 10 code
   sections the prune emptied were in the executable anyway, identical to a kept copy (`/OPT:ICF` folded them;
   `operator delete` forwarders), and 1 data section.
+- **Placeholders** (stage 3b1, a gate like RVA 0's, exit 3): 14 of 14 in the map by their `?fnvph_` symbols, no base
+  relocation whose target lies inside one and no rel32 call or jump target inside one (`checks`, `placeholders`:
+  0 and 0, 12,612,374 bytes of `.text` decoded, from every symbol of the map to the next).
 - **Reached**: since stage 3a every listed address is placed: 68,655 by their own object's symbol (11,458,030 bytes)
   and the 2 link.py gives to libcmt by the runtime member (`listed_functions_in_image`; `tools/layout_diff.py`:
   68,657 of 68,657, 0 folds). Before it, 65,794 of the 68,657 (10.80 of 11.46 MB); of the 2,860 link.py did not place,
