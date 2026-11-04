@@ -1,0 +1,167 @@
+# The rule-3 casts in play, second form (the manager's idle comparison): the settlers at fixed cameras aimed by the
+# master file's editor positions (cell_actors.py): Chet behind the general store's counter at its shopkeeper idle
+# marker, and the Prospector Saloon's bar from the middle of the room (setpos 50 -230: the bartender's spot, the bar
+# stools, Trudy, Joe Cobb and a settler), each over several seconds; a save at the bar view, its load, the same view
+# 6, 10 and 16 s later (HighProcess::LoadGame restores the saved idles). Headings are world angles (0 = +Y).
+# A command that loads a cell (coc, load) closes the console itself; Down and Enter only with the console closed.
+# Launches 103-105 ran this script: the setpos spot (50, -230) stands against a wall, so the bar views show the wall;
+# the heading-160 view shows the room's south-east part (Sunny Smiles, Cheyenne). After `load` the console stays
+# open, so the closing qqq goes in as game keys and the probe's time limit ends the run.
+window 120
+at 64
+shot menu 2
+key grave
+wait 1
+type coc GSGeneralStore
+key enter
+wait 26
+shot store_loaded 2
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 10
+shot boxes_done 2
+# the late box (Gun Runners' Arsenal's), taken before any console command
+at 125
+key down enter
+at 135
+key down enter
+at 145
+key down enter
+at 155
+key down enter
+at 165
+key down enter
+at 175
+key down enter
+wait 2
+key grave
+wait 1
+type player.setangle x 0
+key enter
+wait 0.5
+key grave
+wait 1
+key grave
+wait 1
+type player.setangle z 270
+key enter
+wait 0.5
+key grave
+wait 2
+shot store_counter_a 2
+wait 4
+shot store_counter_b 2
+wait 4
+shot store_counter_c 2
+key grave
+wait 1
+type coc GSProspectorSaloonInterior
+key enter
+wait 15
+key down enter
+wait 1
+key down enter
+wait 2
+key grave
+wait 1
+type player.setpos x 50
+key enter
+wait 0.5
+key grave
+wait 0.5
+key grave
+wait 1
+type player.setpos y -230
+key enter
+wait 0.5
+key grave
+wait 0.5
+key grave
+wait 1
+type player.setpos z 3470
+key enter
+wait 0.5
+key grave
+wait 1
+key grave
+wait 1
+type player.setangle x 0
+key enter
+wait 0.5
+key grave
+wait 0.5
+key grave
+wait 1
+type player.setangle z 270
+key enter
+wait 0.5
+key grave
+wait 4
+shot saloon_bar_a 2
+wait 4
+shot saloon_bar_b 2
+wait 4
+shot saloon_bar_c 2
+wait 4
+shot saloon_bar_d 2
+key grave
+wait 1
+type player.setangle z 160
+key enter
+wait 0.5
+key grave
+wait 3
+shot saloon_southeast 2
+key grave
+wait 1
+type player.setangle z 270
+key enter
+wait 0.5
+key grave
+wait 2
+# the save at the bar view, and its load at once
+key grave
+wait 1
+type save fnvidles
+key enter
+waitsave fnvidles 90
+wait 2
+shot saved 2
+key grave
+wait 1
+key grave
+wait 1
+type load fnvidles
+key enter
+wait 6
+shot after_load_6s 2
+wait 4
+shot after_load_10s 2
+wait 6
+shot after_load_16s 2
+key grave
+wait 1
+type qqq
+key enter
+wait 25
