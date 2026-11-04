@@ -311,7 +311,13 @@ class Globals(Generator):
             v = self.prog.u32(s)
             if v is not None and self.sv.region(v) in DATA_REGIONS:
                 fine.add(v)
-        self.fine_bounds = sorted(fine)
+        # ... except inside a vftable run, which is one item: the original's code calls some slots directly (a
+        # destructor of FUN_00cabf50's class calls `[0x010c4660]`, slot 37 of 49), and a cut there dropped the slots
+        # after it, so the decomp's reference to the same slot, written as vftable + 0x94, landed in the next island
+        # and the game's exit called data (launch 63)
+        inside = {v for v in fine if self.linker.inside_vft_run(v)}
+        self.linker.log('vftable slots pointed at, not cutting the copy: %d' % len(inside))
+        self.fine_bounds = sorted(fine - inside)
         return super().build()
 
     def data_target(self, v):
@@ -654,8 +660,22 @@ class Linker:
         for a, size, name, external, where in sv.data_placements():
             if name and name.startswith('??_7'):
                 longest[a] = max(longest[a], size)
+        # A vftable the decomp declares as plain data is one too: hkpBvTreeStreamAgent's `static void* g_vtblAgent[4]`
+        # holds the original's first 4 slots of a vftable of 14, so its end looked like the end of the original's item,
+        # the copy stopped there, and a character proxy's collision dispatch called slot 4: address 0 (launch 57). So
+        # are other names (not literals: those have their own rule) placed where the original has a longer run of
+        # code pointers.
+        others = collections.defaultdict(int)
+        for a, size, name, external, where in sv.data_placements():
+            if name and size and a not in longest and not name.startswith(('??_7', '$SG', '?$SG', '??_C@')):
+                others[a] = max(others[a], size)
+        for a, size in others.items():
+            if self.vftable_extent(a, 1 << 16) > max(size, 4):
+                longest[a] = size
         extent = {a: self.vftable_extent(a, 1 << 16) for a in longest}
         self.short_vft = {a for a, size in longest.items() if size < extent[a]}
+        self.log('vftables shorter than the original\'s: %d, of them %d under other names than ??_7' % (
+            len(self.short_vft), len(self.short_vft & set(others))))
         # The original's vftable runs: classes compiled without RTTI have no locator between their vftables, so one
         # run can hold several classes' vftables. An address inside a run is the original's bytes there, never
         # "a compiled vftable + offset" (whose slots past its own length are something else).
@@ -784,6 +804,48 @@ class Linker:
                         continue
                     obj.redirect[(secn, n)] = (obj.ext(c[0]), c[1] + tgt[1])
                     stats['relocations naming a locator, pointed at the original\'s'] += 1
+        return stats
+
+    def redirect_descriptors(self):
+        """Every reference that names a type descriptor goes to the descriptor at its original address: there RTTI
+        identity is the address. A class the decomp spells its own way in one unit (`struct TESWorldSpace` where the
+        original has `class`) gets its own descriptor from that unit's compile, ??_R0?AUTESWorldSpace@@@8, placed at
+        the original's 0x01183fd0, where option A's hierarchies use the original's copy (.?AVTESWorldSpace@@).
+        dynamic_cast finds its target by address, then by name, so the worldspace lookup's dynamic_cast<TESWorldSpace*>
+        (0x00461cf0) returned NULL for every world and `coc` to an exterior cell did nothing (launch 47). So every
+        relocation that names a descriptor placed at one original address, where the original has a descriptor, points
+        at what the link puts at that address (the owner with the original's class name, or the original's copy)."""
+        stats = collections.Counter()
+        if not self.rtti_vftables:
+            return stats
+        at = collections.defaultdict(set)
+        for a, names in self.placed_names_at.items():
+            for n in names:
+                if n.startswith('??_R0'):
+                    at[n].add(a)
+        target = {}
+        for n, addrs in at.items():
+            a = next(iter(addrs))
+            if len(addrs) > 1 or self.prog.u32(a) != self.type_info_vftable or self.prog.read(a + 8, 3) != b'.?A':
+                stats['descriptor names left alone (placed at several addresses, or no descriptor there)'] += 1
+                continue
+            c = self.canon(a)
+            if c is not None and c != (n, 0):
+                target[n] = c
+        for obj in self.objs:
+            for secn, sec in enumerate(obj.coff.sections):
+                if secn == 0 or sec is None or not sec.relocs:
+                    continue
+                kind = 'code' if sec.is_code else 'exception tables' if sec.name.startswith('.xdata') else \
+                    'RTTI records' if sec.name.startswith(('.rdata$r', '.data$r')) else 'other data'
+                for n, (off, rsi, typ) in enumerate(sec.relocs):
+                    tgt = obj.redirect.get((secn, n), (rsi, 0))
+                    c = target.get(obj.name_of(tgt[0]))
+                    if c is None:
+                        continue
+                    obj.redirect[(secn, n)] = (obj.ext(c[0]), c[1] + tgt[1])
+                    stats['references naming a descriptor, pointed at the one at its address: %s' % kind] += 1
+        stats['descriptor names pointed at the one at their address'] = len(target)
         return stats
 
     def descriptor_name_differs(self, name, a):
@@ -1025,6 +1087,53 @@ class Linker:
                 if nxt > s.value:
                     self.moved_ends.add(a + nxt - s.value)
                 stats['static %s variables given the original layout' % kind] += 1
+        # The same for an external variable in a COMDAT section, which neither loop above takes: the static of an
+        # inline function a header unit defines, shared by every unit that inlines it. GetTaskletManager's
+        # s_TaskletManager is declared 0x44 bytes where the original's BSWin32TaskletManager takes 0x878, its guard
+        # flag sat inside it, and other functions' statics after it wrote a new handle over its job semaphore: the job
+        # threads waited on the old one, never ran the navmesh tasks a cell load waits for, and `coc` hung (launch 54).
+        # Every object's references to such a name go to a name globals.obj provides at its original address; the
+        # COMDAT definitions stay, unreferenced, for /OPT:REF (an undefined COMDAT symbol gives LNK1143).
+        moved = {}
+        for name, ds in sorted(self.definitions().items()):
+            if name in self.moved_names or name in self.sv.libdefs or name.startswith('??_R'):
+                continue                # (type descriptors are writable COMDATs too: the RTTI rules own them)
+            addrs, ends, fits = set(), set(), True
+            for obj, si in ds:
+                s = obj.sym(si)
+                sec = obj.coff.sections[s.section]
+                if not sec.is_comdat or section_kind(sec) not in ('data', 'bss') or s.aux or obj.name_of(si) != name:
+                    fits = False
+                    break
+                a = self.def_address(obj, si)
+                if a is not None:
+                    addrs.add(a)
+                    nxt = min([t.value for t in sec.symbols if t.value > s.value] or [len(sec.data or b'')])
+                    if nxt > s.value:
+                        ends.add(a + nxt - s.value)
+            if not fits or len(addrs) != 1:
+                continue
+            a = addrs.pop()
+            if self.sv.region(a) not in ('data', 'bss') or a in self.lib_data_at:
+                continue
+            moved[name] = '%s$fnv%08x' % (name, a)
+            g.add_named(moved[name], a)
+            self.moved_names.add(moved[name])
+            self.moved_ends |= ends
+            what = 'guard flags' if name.startswith('??_B') else \
+                'function-local statics' if re.search(r'@\?[0-9A-P]+@?\?\?', name) else \
+                'template static members' if '?$' in name else 'others'
+            stats['external COMDAT variables given the original layout: %s' % what] += 1
+        for obj in self.objs:
+            for secn, rsec in enumerate(obj.coff.sections):
+                if rsec is None or secn == 0 or not rsec.relocs:
+                    continue
+                for n, (off, rsi, typ) in enumerate(rsec.relocs):
+                    tgt = obj.redirect.get((secn, n), (rsi, 0))
+                    new = moved.get(obj.name_of(tgt[0]))
+                    if new:
+                        obj.redirect[(secn, n)] = (obj.ext(new), tgt[1])
+                        stats['references to them, pointed at the original layout'] += 1
         return stats
 
     def placement_false_ends(self):
@@ -2144,7 +2253,9 @@ def main():
         L.log('fields: %s' % result['fields'])
         result['bindings'] = dict(L.plan_bindings())
         result['locators'] = dict(L.redirect_locators())
+        result['descriptors'] = dict(L.redirect_descriptors())
         L.log('bindings: %s [%.0fs]' % (result['bindings'], time.time() - L.t0))
+        L.log('descriptors: %s' % result['descriptors'])
         result['layout'] = dict(L.plan_layout())
         L.log('layout: %s' % result['layout'])
     provided_by_globals = {r['name'] for r in gl.rows if r['kind'] == 'data' and r['resolution'] in (

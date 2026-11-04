@@ -1,0 +1,30 @@
+# Which keys take a message box's OK (launch 60): Down to highlight it, then Enter. Nothing here writes a save.
+window 120
+at 64
+key grave
+wait 1
+type coc Goodsprings
+key enter
+wait 26
+shot loaded
+key down enter
+wait 1.5
+shot box1
+key down enter
+wait 1.5
+shot box2
+key down enter
+wait 1.5
+shot box3
+key down enter
+wait 1.5
+shot box4
+key down enter
+wait 1.5
+shot box5
+key down enter
+wait 1.5
+shot box6
+hold w 3
+shot walked
+stop

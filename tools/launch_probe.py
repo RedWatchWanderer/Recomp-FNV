@@ -175,6 +175,37 @@ def set_context(tid, ctx):
         k32.CloseHandle(h)
 
 
+class THREADENTRY32(ctypes.Structure):
+    _fields_ = [('dwSize', wt.DWORD), ('cntUsage', wt.DWORD), ('th32ThreadID', wt.DWORD),
+                ('th32OwnerProcessID', wt.DWORD), ('tpBasePri', ctypes.c_long), ('tpDeltaPri', ctypes.c_long),
+                ('dwFlags', wt.DWORD)]
+
+
+k32.Thread32First.argtypes = [wt.HANDLE, ctypes.POINTER(THREADENTRY32)]
+k32.Thread32Next.argtypes = [wt.HANDLE, ctypes.POINTER(THREADENTRY32)]
+k32.SuspendThread.argtypes = [wt.HANDLE]
+k32.ResumeThread.argtypes = [wt.HANDLE]
+
+
+def threads_of(pid):
+    """The thread ids of process pid."""
+    out = []
+    snap = k32.CreateToolhelp32Snapshot(0x4, 0)       # TH32CS_SNAPTHREAD
+    if not snap or snap == wt.HANDLE(-1).value:
+        return out
+    try:
+        e = THREADENTRY32()
+        e.dwSize = ctypes.sizeof(e)
+        ok = k32.Thread32First(snap, ctypes.byref(e))
+        while ok:
+            if e.th32OwnerProcessID == pid:
+                out.append(e.th32ThreadID)
+            ok = k32.Thread32Next(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
 class STARTUPINFO(ctypes.Structure):
     _fields_ = [('cb', wt.DWORD), ('lpReserved', wt.LPWSTR), ('lpDesktop', wt.LPWSTR), ('lpTitle', wt.LPWSTR),
                 ('dwX', wt.DWORD), ('dwY', wt.DWORD), ('dwXSize', wt.DWORD), ('dwYSize', wt.DWORD),
@@ -200,6 +231,7 @@ k32.CloseHandle.argtypes = [wt.HANDLE]
 BREAK_DEFAULT = ['__invoke_watson', '__amsg_exit', '_abort', '___crtExitProcess']
 k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+k32.DebugActiveProcess.argtypes = [wt.DWORD]
 k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
 k32.CreateProcessW.argtypes = [wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wt.BOOL, wt.DWORD,
                                ctypes.c_void_p, wt.LPCWSTR, ctypes.POINTER(STARTUPINFO),
@@ -426,10 +458,15 @@ def write_byte(hproc, addr, value):
 
 
 def read(hproc, addr, n):
+    """n bytes at addr, or as many as there are up to the end of addr's page (the top of a new thread's stack)."""
     buf = ctypes.create_string_buffer(n)
     got = ctypes.c_size_t()
-    if not addr or not k32.ReadProcessMemory(hproc, ctypes.c_void_p(addr), buf, n, ctypes.byref(got)):
+    if not addr:
         return b''
+    if not k32.ReadProcessMemory(hproc, ctypes.c_void_p(addr), buf, n, ctypes.byref(got)):
+        n = min(n, 0x1000 - (addr & 0xfff))
+        if not k32.ReadProcessMemory(hproc, ctypes.c_void_p(addr), buf, n, ctypes.byref(got)):
+            return b''
     return buf.raw[:got.value]
 
 
@@ -663,6 +700,29 @@ def call_chain(hproc, ctx, syms, text, n=24):
     return chain
 
 
+def sample(hproc, pid, main_tid, syms, text, t):
+    """Every thread of the process stopped for a moment (no debugger needed): where it is and its call chain, read
+    off the stack. Two samples of a hang that agree name the loop or the wait."""
+    out = []
+    for tid in threads_of(pid):
+        h = k32.OpenThread(0x0002, False, tid)            # THREAD_SUSPEND_RESUME
+        if not h:
+            continue
+        try:
+            if k32.SuspendThread(h) == 0xffffffff:
+                continue
+            try:
+                ctx = get_context(tid)
+                if ctx:
+                    out.append(dict(t=t, thread=tid, main=tid == main_tid, eip=syms.name(ctx.Eip) or '0x%08x' % ctx.Eip,
+                                    chain=[c['symbol'] or c['address'] for c in call_chain(hproc, ctx, syms, text, 12)]))
+            finally:
+                k32.ResumeThread(h)
+        finally:
+            k32.CloseHandle(h)
+    return out
+
+
 def snapshot(hproc, ctx, syms, text, dumps, chain=8):
     """Registers, the first 12 stack dwords, what registers and arguments point at, the dumps, the call chain."""
     regs = {r: '0x%08x' % getattr(ctx, r) for r in REGISTERS}
@@ -855,6 +915,12 @@ def main():
                     help="copy this save into the run's save folder first (to load a save another run wrote)")
     ap.add_argument('--restore', action='store_true',
                     help='put back what an interrupted run left changed in your settings and saves, and exit')
+    ap.add_argument('--attach', type=float, metavar='SECONDS',
+                    help='start without a debugger and attach one this many seconds into the run: a double-click\'s '
+                         'heap and start-up, and the place of a crash after that (trace points arm when it attaches)')
+    ap.add_argument('--sample', type=float, action='append', default=[], metavar='SECONDS',
+                    help='this many seconds into the run, stop every thread for a moment and record where it is (a '
+                         'hang); works without the debugger')
     args = ap.parse_args()
     if args.no_debugger and (args.breaks or args.trace or args.trace_ret or args.dump or args.watch or args.watch_arm):
         ap.error('--no-debugger arms nothing: --break, --trace, --trace-ret, --dump, --watch and --watch-arm need the '
@@ -943,7 +1009,8 @@ def main():
         si.cb = ctypes.sizeof(si)
         pi = PROCESS_INFORMATION()
         cmd = ctypes.create_unicode_buffer('"%s"' % exe)
-        flags = CREATE_UNICODE_ENVIRONMENT | (0 if args.no_debugger else DEBUG_ONLY_THIS_PROCESS)
+        flags = CREATE_UNICODE_ENVIRONMENT | (0 if args.no_debugger or args.attach is not None else
+                                              DEBUG_ONLY_THIS_PROCESS)
         if not k32.CreateProcessW(exe, cmd, None, None, False, flags, ctypes.create_unicode_buffer(block), args.game,
                                   ctypes.byref(si), ctypes.byref(pi)):
             raise SystemExit('CreateProcess failed: %d' % ctypes.get_last_error())
@@ -1031,9 +1098,17 @@ def run(args, exe, img, syms, text, points, unresolved, dumps, pi, t0, player, r
     shots, shots_due = [], sorted(args.shot)
     seen, looked = {}, 0.0                       # the game's windows over the run (class, title), when first seen
     alive, final_windows = None, []
+    samples, samples_due = [], sorted(args.sample)
+    attached = False
     try:
         while time.time() - t0 < args.seconds:
             now = time.time() - t0
+            if samples_due and now >= samples_due[0]:
+                samples_due.pop(0)
+                samples += sample(pi.hProcess, pi.dwProcessId, pi.dwThreadId, syms, text, round(now, 2))
+                for s in samples:
+                    if s['main'] and s['t'] == round(now, 2):
+                        print('%6.2f sample, main thread at %s; %s' % (now, s['eip'], ' < '.join(s['chain'][:6])[:400]))
             if shots_due and now >= shots_due[0]:
                 when = shots_due.pop(0)
                 hwnd = game_window(pi.dwProcessId)
@@ -1049,7 +1124,13 @@ def run(args, exe, img, syms, text, points, unresolved, dumps, pi, t0, player, r
                 outcome = dict(kind='play script: %s' % ('stop' if not player.failed else 'failed, ' + player.failed),
                                t=round(now, 2))
                 break
-            if args.no_debugger:                    # nothing to handle: watch the process
+            if args.attach is not None and not attached and now >= args.attach:
+                if not k32.DebugActiveProcess(pi.dwProcessId):
+                    raise SystemExit('DebugActiveProcess failed: %d' % ctypes.get_last_error())
+                attached = True
+                events.append(dict(t=round(now, 2), code='-', name='debugger attached'))
+                print('%6.2f debugger attached' % now)
+            if args.no_debugger or (args.attach is not None and not attached):   # nothing to handle: watch it
                 if k32.WaitForSingleObject(pi.hProcess, 250) == 0:
                     code = wt.DWORD()
                     k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
@@ -1130,8 +1211,8 @@ def run(args, exe, img, syms, text, points, unresolved, dumps, pi, t0, player, r
                         print('%6.2f %s #%d thread %d from %s: %s' % (
                             t, p.spec, p.hits, tid, r['caller'],
                             '; '.join('%s %s' % kv for kv in r['pointed'].items())[:300]))
-                        ret = int(r['stack'][0], 16)
-                        if p.kind == 'trace-ret' and ret not in points:
+                        ret = int(r['stack'][0], 16) if r['stack'] else 0
+                        if p.kind == 'trace-ret' and ret and ret not in points:
                             q = Point(p.spec + ' returns', 'return', 1)
                             q.saved = (read(pi.hProcess, ret, 1) or b'\0')[0]
                             if write_byte(pi.hProcess, ret, 0xcc):
@@ -1199,7 +1280,7 @@ def run(args, exe, img, syms, text, points, unresolved, dumps, pi, t0, player, r
         if player:
             player.cancel.set()
         k32.TerminateProcess(pi.hProcess, 1)
-        if not args.no_debugger:            # a debuggee ends once its last events are continued
+        if not args.no_debugger and (args.attach is None or attached):   # a debuggee ends once its events are continued
             k32.ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE)
             end = time.time() + 10
             while time.time() < end and k32.WaitForDebugEvent(ctypes.byref(ev), 500):
@@ -1220,10 +1301,11 @@ def run(args, exe, img, syms, text, points, unresolved, dumps, pi, t0, player, r
                    if os.path.isfile(os.path.join(run_saves, n)))
     return dict(note='tools/launch_probe.py: one run of the relinked executable (or your image), with or without a '
                      'minimal debugger. Addresses, names and strings only; gitignored.', exe=exe, game=args.game,
-                mode='no debugger' if args.no_debugger else 'debugger', no_debug_heap=args.no_debug_heap,
+                mode='no debugger' if args.no_debugger else 'debugger' if args.attach is None else
+                'debugger attached at %g s' % args.attach, no_debug_heap=args.no_debug_heap,
                 outcome=outcome, alive_at_end=alive, windows=final_windows, windows_seen=list(seen.values()),
                 settings_for_the_run=overridden, saves_folder=run_saves, saves=saves,
-                play=player.log if player else None, started_and_closed=sorted(started.values()),
+                play=player.log if player else None, samples=samples, started_and_closed=sorted(started.values()),
                 points_armed=armed, points_not_placed=unresolved, records=records[:20000],
                 screenshots=shots + (player.shots if player else []), exceptions=events[:200],
                 dlls=dlls, debug_strings=strings[:200])
