@@ -601,6 +601,11 @@ class Check:
         self.learned_size = {}
         self._learned_index = None
         self.island_size = {}                   # (generated object, section) -> the island's own extent
+        self.island_pad = {}                    # (generated object, section) -> the padding before its first item
+        self._by_offset = None
+        self.past_end_fields = collections.Counter()   # (X, Y) -> fields bound past the end of another placement
+        self.past_end_sites = collections.defaultdict(list)
+        self.past_end_what = {}
         self.inv_names = collections.defaultdict(set)
         for it in inputs.inventory['items']:
             if it['cls'] == 'library':
@@ -693,6 +698,7 @@ class Check:
                 elif end is None:
                     self.problems['island the link\'s tables do not list'] += 1
                 self.island_size[(gname, sec.index)] = size
+                self.island_pad[(gname, sec.index)] = pad
                 self.places.add(first, size, g[0] + pad, kind, sec.name, gname)
         # 3. the runtime's sections, through the A1.3 inventory's names
         self._place_libraries(libraries)
@@ -905,7 +911,7 @@ class Check:
             if exp or x in self.known.functions:
                 if self.dry:
                     return ('C', 'reaches another function')
-                self.c_cases.append((x, y))
+                self.c_cases.append((x, y, site))
                 same = self.code_same(x, y)
                 tail = '; %s' % same if same else '; other code'
                 if exp:
@@ -919,6 +925,19 @@ class Check:
             if not self.dry:
                 self.alternates.add(x)
             return 'alternate'
+        past = self.past_end(x, y, hint) if typ == DIR32 else None
+        if past is not None:
+            p, dist = past
+            other = ', '.join(sorted({'%s %s' % (r[3], r[4]) for o, r in stands})[:1]) or \
+                'storage no placement stands for'
+            what = '%s (original %s..%s)' % (p[4], hx(p[0]), hx(p[1])) if p[0] != 'section' else \
+                'a symbol of its own section (%s, %#x bytes)' % (p[1], p[3])
+            if not self.dry:
+                self.past_end_fields[(x, y)] += 1
+                self.past_end_sites[(x, y)].append(site)
+                self.past_end_what[(x, y)] = (what, dist)
+            return ('C', 'bound as %s plus an offset that runs %d bytes past its end: lands on %s, where the relink '
+                         'places %s at %s' % (what, dist, other, hx(x), hx(exp[0]) if exp else 'nothing'))
         if x in self.o.iat:
             imp = self.o.iat[x]
             return ('C', 'reaches %s where the original reads the import slot of %s!%s'
@@ -930,6 +949,34 @@ class Check:
         return 'pending'
 
     OWN_NAME = re.compile(r'(?:^|[?@_])(?:FUN|DAT|LAB|SUB|UNK|fnv_code|fnv_data|g)_[0-9a-f]{8}')
+
+    def past_end(self, x, y, hint):
+        """(what, distance) when the object's relocation names a symbol whose own storage ends before the symbol plus
+        the field's addend (W1's "previous island plus its size"): in the original the bytes there are the next
+        item, in the relink padding or whatever the linker put next. what is the placement row holding the named
+        symbol, or the object section for a symbol the object defines itself."""
+        if not hint:
+            return None
+        if hint[0] == 'ext':
+            _, name, addend = hint
+            rows = self.map.pub.get(name, ())
+            if len(rows) != 1 or addend <= 0 or rows[0][0] + addend != y:
+                return None
+            m = rows[0][0]
+            stands = self.places.standing(m)
+            if not stands:
+                return None
+            o, p = max(stands, key=lambda t: t[1][1] - t[1][0])
+            end = p[2] + (p[1] - p[0])
+            return (p, y - end) if y >= end else None
+        if hint[0] == 'local':
+            _, key, sec_i, value, addend, typ, n = hint
+            if (key, sec_i) in self.island_size:
+                # an island section ends in padding: the island's own end is what the original's layout covers
+                n = self.island_pad[(key, sec_i)] + self.island_size[(key, sec_i)]
+            if typ == DIR32 and addend > 0 and value + addend >= n:
+                return (('section', key, sec_i, n), value + addend - n)
+        return None
 
     @staticmethod
     def empty_function(pe, a):
@@ -1081,7 +1128,7 @@ class Check:
             elif s.section > 0:
                 hint = ('local', key, s.section, s.value, addend, typ, len(obj.sections[s.section].data))
             else:
-                hint = ('ext', s.name)
+                hint = ('ext', s.name, addend if typ == DIR32 else 0)
             out.append((off - value, typ, hint))
         return out
 
@@ -1191,6 +1238,9 @@ class Check:
         if cls == 'B':
             return 'note' if kind == 'string' else 'stop'
         if cls == 'C':
+            m = re.search(r'(?:the placement for|its listed function at) (0x[0-9a-f]{8})', why)
+            if m and int(m.group(1), 16) in VERIFIED:
+                return VERIFIED[int(m.group(1), 16)][0]
             if 'its code is the original\'s' in why or 'the same function by name' in why:
                 return 'note'
             return 'note' if 'copies' in why and not self.o.is_writable(x) else 'stop'
@@ -1360,13 +1410,15 @@ class Check:
         unit = key if not key.startswith('lib:') else key[4:]
         row = self.piece(x, y, size, fields, kind, name or pname, unit, own, 'followed')
         other = self.neighbour.get((x, y))
-        if other is not None and row['class'] != 'OK':
+        if other is not None and (row['class'] != 'OK' or self.o.is_writable(x)):
             # the storage at y is the one the relink places for another original address: the field reaches a
-            # neighbour, not a copy of its own target
+            # neighbour, not a copy of its own target (writable: even with equal bytes, a write lands on the
+            # neighbour)
             row.update({'class': 'C', 'why': 'neighbour', 'severity': 'stop',
-                        'detail': 'reaches the storage the relink places for %s (%s) whose bytes are not the '
-                                  'original\'s at %s; %s' % (hx(other), self.known.name(other) or '?', hx(x),
-                                                             row.get('detail', ''))})
+                        'detail': 'reaches the storage the relink places for %s (%s)%s at %s; %s' % (
+                            hx(other), self.known.name(other) or '?',
+                            ' whose bytes are not the original\'s' if row['class'] != 'OK' else
+                            ', writable, instead of the original\'s item', hx(x), row.get('detail', ''))})
         site = self.sites.get((x, y))
         if site is not None and row['class'] != 'OK':
             row['detail'] = row.get('detail', '') + '; first reached from the original\'s %s' % hx(site)
@@ -1638,6 +1690,8 @@ class Check:
                                                           '' if same else ', other bytes'))
             why = 'split-other' if other or writable else 'split-copies'
             sev = 'stop' if other or writable else 'note'
+            if code and x in VERIFIED:
+                sev, why = VERIFIED[x][0], 'verified'
             if sev == 'note':
                 self.notes['identity: %s reached at several storages with the original\'s bytes' % kind] += 1
             row = self.row(x, main, self.known.extent(x),
@@ -1707,7 +1761,76 @@ class Check:
             else:
                 traps['where the original has no pointer'] += 1
         out['relink fields holding _fnv_unreachable'] = dict(traps)
+        pe = self.past_end_fields
+        out['fields bound as a name plus an offset past its placement\'s end'] = dict(
+            fields=sum(pe.values()), original_addresses=len({x for x, y in pe}),
+            by_section=dict(collections.Counter(self.o.section_name(x) for x, y in pe)),
+            writable=len({x for x, y in pe if self.o.is_writable(x)}),
+            each=['%s -> %s: %d fields, first from the original\'s %s' % (
+                hx(x), hx(y), n, hx(self.sites[(x, y)]) if self.sites.get((x, y)) else '?')
+                for (x, y), n in sorted(pe.items())])
+        tls = {x: ys for x, ys in self.reach.items() if self.o.section_name(x) == '.tls'}
+        out['TLS'] = dict(original_offsets_reached=len(tls),
+                          relink_offsets=len({y for ys in tls.values() for y in ys}),
+                          original_offsets_reached_at_several=sum(1 for ys in tls.values() if len(ys) > 1),
+                          fields=sum(sum(ys.values()) for ys in tls.values()))
         out['D rows'] = dict(collections.Counter(r.get('why', '')[:60] for r in self.rows if r['class'] == 'D'))
+        return out
+
+    RULES = {
+        'bind-call-by-address': 'a call or reference whose original target has a storage in the relink binds to '
+                                'that storage (identity by address, as type descriptors are bound now); by name only '
+                                'where no original address is known',
+        'bind-offset-by-address': 'a reference written as a name plus an offset that runs past the end of the '
+                                  'name\'s island binds by the original address it stands for, not by the name',
+    }
+
+    def groups(self, verified):
+        """The findings of the fields of code, grouped by (original target, relink target), each with the rule that
+        would fix it, its fields, the functions they are in, and a severity by behaviour: verified[original address]
+        gives (severity, reason) where the behaviour was checked; else equal code or the same function by name is a
+        note and other code a stop until checked."""
+        starts = sorted(self.known.functions)
+
+        def owner(site):
+            i = bisect.bisect_right(starts, site) - 1
+            if i >= 0 and site < starts[i] + self.known.functions[starts[i]]:
+                return starts[i]
+            return site
+
+        def side(a, pe, names):
+            return dict(address=hx(a), names=names[:3])
+
+        out = []
+        by = collections.defaultdict(list)
+        for x, y, site in self.c_cases:
+            by[(x, y)].append(site)
+        for (x, y), sites in sorted(by.items(), key=lambda kv: -len(kv[1])):
+            exp = self.expected(x)
+            evidence = self.code_same(x, y) or 'other code'
+            sev, reason = verified.get(x, ('note' if evidence != 'other code' else 'stop',
+                                           evidence if evidence != 'other code' else 'other code, behaviour not checked'))
+            out.append(dict(rule='bind-call-by-address', fields=len(sites),
+                            from_code=sum(1 for s in sites if s is not None and self.o.is_code(s)),
+                            functions=len({owner(s) for s in sites if s is not None}),
+                            original=side(x, self.o, sorted(n for n in self.known.names.get(x, ()))),
+                            relink=side(y, self.r, self.map.names_at(y)),
+                            expected=hx(exp[0]) if exp else '', severity=sev, reason=reason,
+                            sites=[hx(s) for s in sorted({s for s in sites if s is not None})]))
+        for (x, y), sites in sorted(self.past_end_sites.items(), key=lambda kv: -len(kv[1])):
+            what, dist = self.past_end_what[(x, y)]
+            exp = self.expected(x)
+            out.append(dict(rule='bind-offset-by-address', fields=len(sites),
+                            from_code=sum(1 for s in sites if s is not None and self.o.is_code(s)),
+                            functions=len({owner(s) for s in sites if s is not None}),
+                            original=side(x, self.o, sorted(self.known.names.get(x, ()))),
+                            relink=side(y, self.r, self.map.names_at(y)),
+                            expected=hx(exp[0]) if exp else '', severity='stop' if self.o.is_writable(x) or
+                            not self.same_bytes(x, y) else 'note',
+                            reason='bound as %s plus an offset that runs %d bytes past its end; %s' % (
+                                what, dist, 'writable: reads and writes go past the island' if self.o.is_writable(x)
+                                else 'read-only: what lies past the island in the relink is read'),
+                            sites=[hx(s) for s in sorted({s for s in sites if s is not None})]))
         return out
 
     # -- results ----------------------------------------------------------------------------------------------
@@ -1730,6 +1853,45 @@ class Check:
                 best['copies'] = len({r['relink_addr'] for r in rows if r['relink_addr']})
             out.append(best)
         return out
+
+
+# Behaviour of the calls that reach other code, checked by hand (docs/image_diff/bytes.md, "The calls that reach
+# other code"): original target -> (severity, reason). tools/image_diff/bytes_calls.py prints the evidence (what each
+# call site does with the result, what each side calls).
+_STD = ('note', 'the same std template member compiled by the game and by libcpmt: both call the same routines '
+                '(ios_base::_Init, widen, clear; ios_base\'s destructor), and the relink\'s operator delete is the '
+                'game\'s allocator (listed FUN_00401030), so either copy frees what the game allocated')
+_STRING = ('note', 'std::basic_string<char>::~basic_string, the game\'s copy and libcpmt\'s: both call _Tidy, which '
+                   'frees through operator delete, the game\'s allocator in the relink')
+_EXC = ('note', 'a std exception member, the game\'s copy and the runtime\'s: both run the base std::exception '
+                'destructor and, deleting, the game\'s operator delete')
+VERIFIED = {
+    0x00406d00: ('note', 'both end in libcmt\'s _vsprintf_s_l(buffer, size, format, NULL, arguments): the game\'s '
+                         'wrapper through _vsprintf_s, the relink\'s sprintf_s directly; truncation, the '
+                         'invalid-parameter handler and the return value are that one routine\'s, at every site'),
+    0x00ec61c0: ('note', 'the decomp\'s byte loop compiles (at /O2) to a call of the runtime\'s memset and returns '
+                         'destination: memset\'s contract, size 0 included (nothing written); the original\'s memset '
+                         'only adds a faster SSE2 path, and no call site reads the return value'),
+    0x00ec67aa: ('stop', 'HashString (0x00ec1d50, blk_00ec0000_od.cpp) uses the result: the relink\'s __tolower (C '
+                         '_tolower) returns c - \'A\' + \'a\' for every character where the original\'s tolower '
+                         'changes only A..Z, so the hash of a string with any lowercase letter, digit or '
+                         'punctuation differs from the original\'s; harmless only if every insert and lookup of that '
+                         'table goes through this function and nothing keeps or orders by the hashes. Source fix: '
+                         'the unit declares _tolower where the original calls tolower'),
+    0x0044a540: _STRING, 0x00b09f70: _STRING,
+    0x00ad0470: _STD, 0x00aca4b0: _STD, 0x00acdfa0: _STD, 0x00ac9c30: _STD, 0x00acdf60: _STD,
+    0x0044a380: ('note', 'std::logic_error::what, the game\'s copy and libcpmt\'s: both return the message string\'s '
+                         'c_str()'),
+    0x00aca1e0: ('note', 'std::logic_error::what, the game\'s copy and libcpmt\'s: both return the message string\'s '
+                         'c_str()'),
+    0x0044d710: _EXC, 0x0044d6f0: _EXC, 0x00b09780: _EXC, 0x00aca220: _EXC, 0x0044a420: _EXC, 0x00b3c3f0: _EXC,
+    0x0044a400: _EXC, 0x00b3c3b0: _EXC, 0x0044a3d0: _EXC, 0x0044dd10: _EXC, 0x00aca270: _EXC, 0x0044a9a0: _EXC,
+    0x0044a450: _EXC, 0x00b3c440: _EXC,
+    0x00dd55a0: ('stop', 'slot 0 of the decomp\'s 1-slot ??_7SpawnedBase@@6B@ (stored by FUN_00dd52a0_cls::'
+                         'InitFromSource) reaches an empty function (ret, ICF-folded destructors) where the original\'s '
+                         'slot holds CpuObject\'s deleting destructor, which destroys a member, frees the object and '
+                         'makes a virtual call: the relink neither destroys nor frees it'),
+}
 
 
 def gate(chk):
@@ -1778,6 +1940,7 @@ def main():
     if os.environ.get('W5_ROWS'):
         with open(os.environ['W5_ROWS'], 'w', encoding='utf-8', newline='\n') as f:
             json.dump(chk.rows, f, indent=0)
+    groups = chk.groups(VERIFIED)
     items = chk.items()
     counts = collections.Counter(i['class'] for i in items)
     m = re.search(r'tools/link.py last changed in commit: (\w+)', inputs.snapshot_txt)
@@ -1787,7 +1950,7 @@ def main():
            'counts': {k: counts.get(k, 0) for k in ('A', 'B', 'C', 'D', 'E', 'F', 'OK')},
            'stage': a.stage, 'gate': g1, 'acceptance': acc, 'notes': dict(chk.notes), 'problems': dict(chk.problems),
            'problem_examples': dict(chk.problem_examples),
-           'counts_by_origin': dict(chk.counts)}
+           'counts_by_origin': dict(chk.counts), 'rules': Check.RULES, 'groups': groups}
     rows = [{k: v for k, v in i.items() if k not in ('why', 'origin')} for i in items]
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     with open(a.out, 'w', encoding='utf-8', newline='\n') as f:
@@ -1803,7 +1966,7 @@ def main():
     print('written %s (%.0f s in all)' % (a.out, time.time() - t0))
     if os.environ.get('W5_DEBUG'):
         causes = collections.Counter()
-        for x, y in chk.c_cases:
+        for x, y, _ in chk.c_cases:
             names = lmap.names_at(y)
             causes[(hx(x), chk.known.name(x)[:50], names[0][:60] if names else hx(y))] += 1
         for k, n in causes.most_common(40):
