@@ -39,9 +39,10 @@ refuses an output folder inside the repository, and `tools/dump_image.py` refuse
 **What your link copies from your own executable.** The decomp does not yet provide everything a whole program needs.
 At link time `tools/link.py` takes the rest from your plain image and writes it into two generated objects:
 `code.obj` and `globals.obj`. It also writes a resource file rebuilt from your image's 17 resources. This is "the
-debt"; each row is a place where source should one day replace your bytes. The `code.obj` rows were counted by the
-kit trial in its own link's `tools/out/code_islands.json` (the two exception-handling rows by their sum, 1,080 items
-and 17,164 bytes); the other rows are [unverified: `docs/link.md`, "The debt" and the link options]:
+debt"; each row is a place where source should one day replace your bytes. The kit trial counted the `code.obj` rows
+in its own link's `tools/out/code_islands.json`: the items and bytes of the first five rows (the two exception-handling
+rows by their sum, 1,080 items and 17,164 bytes), the initialiser table's 17,725 entries and the 14 thunks, not the
+table's slots or the thunks' bytes; the rest is [unverified: `docs/link.md`, "The debt" and the link options]:
 
 | what | where | count | bytes |
 |---|---|---:|---:|
