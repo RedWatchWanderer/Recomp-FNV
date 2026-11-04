@@ -82,7 +82,7 @@ holds 737,610 bytes of your image in 2,033 islands (`docs/link.md`, "The debt").
 | Visual C++ 2005 **SP1** (from the Feb 2007 Vista SDK) | `cl` 14.00.50727.762, builds 1 unit | `tools/get_compilers.ps1` |
 | the decomp | `momusdigital/fnv_decomp` at upstream **`87eb937`** (2026-11-02), with this project's `patches/` applied | `setup.ps1` |
 | your plain executable | made from your running game | `tools/dump_image.py` |
-| Ghidra (optional) | 12.1.4 with a portable Temurin JDK 21.0.13: two zips, each checked against a pinned SHA-256, unpacked into `%USERPROFILE%` | `tools/get_ghidra.ps1`. Used by `tools/ghidra/analyze_image.ps1`, whose function list `tools/out_of_scope.py` reads when present, and by the Ghidra check of section 5 (three other checks read its export when present) |
+| Ghidra (optional) | 12.1.4 with a portable Temurin JDK 21.0.13: two zips, each checked against a pinned SHA-256, unpacked into `%USERPROFILE%` | `tools/get_ghidra.ps1`. Used by `tools/ghidra/analyze_image.ps1`, which writes the function list `tools/out_of_scope.py` reads when present (`tools/out/ghidra_functions.json`, step 6), and by the Ghidra check of section 5 (three other checks read its export when present) |
 
 The unit counts are the ones `setup.ps1` and `tools/toolchain_env.ps1` print; the three `cl` versions and `link.exe`
 9.00.30729.01 were read from the tools' banners on the project's machine.
@@ -207,8 +207,10 @@ diff of the project's clone's commit `269ce01` on top of `87eb937`.
    `build_objs.py` writes the 2,988 objects to `C:\fnv-toolchain\obj` (about 2 minutes [unverified: `docs/link.md`]).
    `out_of_scope.py` writes `tools/out/out_of_scope.json`: what your image holds besides the decomp's functions (the
    C and C++ runtime, matched byte for byte against the SP1 libraries; import thunks; NVAPI's and DirectInput's static
-   code; exception handling; initialisers). It reads Ghidra's function list when present and runs without it; whether
-   the inventory, and so the link, comes out the same without it was not tested [unverified]. This step is required:
+   code; exception handling; initialisers). It reads Ghidra's function list, `tools/out/ghidra_functions.json`, when
+   present, and runs without it. With Ghidra (section 2), `powershell -File tools\ghidra\analyze_image.ps1` writes
+   that file (about 20 minutes on 8 cores [unverified: `tools/ghidra/README.md`]), so run it before `out_of_scope.py`.
+   Whether the inventory, and so the link, comes out the same without it was not tested [unverified]. This step is required:
    `undefined_symbols.py` and `link.py` open that file and stop without it. `undefined_symbols.py` writes
    `tools/out/undefined.json`. Pass neither tool `--doc`: it rewrites part of a tracked document.
 
