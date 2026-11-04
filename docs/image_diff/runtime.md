@@ -332,6 +332,9 @@ every relink save carries them; where the two programs part is traced in the nex
 
 ## Where the changed forms part (follow-up: seven runs, no fix)
 
+Two questions: where the relink and the original part for the extra records, and whether `hkpBvTreeStreamAgent`'s
+deleting destructor, which stores a 4-slot static vftable, runs at all.
+
 One of the 390, `0x00103e19` (a placed reference of `FalloutNV.esm`), followed through the round trip of your
 autosave in each program (runs F3): every `NotifyFormIDChanged` (0x0084a690) for it, the calling thread's save-load
 flag word read where each program's code keeps it, the call chain, and `ShouldSaveForm`'s answer (`al` where
@@ -373,14 +376,17 @@ reference as a 0-based index, one entry off (the counts were not affected; the f
 matches were, corrected above). F2 still shows the start-up case: a reference load notifies with both of the relink's
 words clear, and `ShouldSaveForm` refuses for another reason than the thread word.
 
-**The destructor** of `hkpBvTreeStreamAgent` that stores the 4-slot vftable (relink 0x00b67723, original 0x00d2eae5),
-armed in five runs: F1 in both programs (the load, 40 s in game, the save), the milestone's Goodsprings play in both
-(`coc`, about 60 s of walking, a save, the game's own quit: the relink up to `__crtExitProcess`, after the static
-destructors; the original to exit code 0) and F2 (start-up to the main menu). Never hit, in either program.
+**The destructor** of `hkpBvTreeStreamAgent` that stores the 4-slot vftable: the store is `mov dword ptr [esi],
+vftable` at +0x3 of the function at 0x00d2eae0, original 0x00d2eae3, relink 0x00b67723. **Not measured yet:** my
+breakpoint went to +0x5 (0x00d2eae5, which the probe placed at relink 0x00b67725), the first byte of that
+instruction's immediate, where an INT3 is never executed. So the five runs that armed it (F1 in both programs, the
+milestone's Goodsprings play with its walk, save and quit in both, F2) say nothing about whether the destructor runs.
+Had it run, the store would have written a vftable pointer with that byte changed into an object being destroyed; no
+run crashed.
 
-**The counts one lower at p2** (stage 2): neither the trace nor the breakpoint shows an object whose creation fails or
-is deferred in the relink (the trace's difference is a record in the change map; the destructor never runs), so this
-follow-up does not account for them.
+**The counts one lower at p2** (stage 2): the trace shows no object whose creation fails or is deferred in the relink
+(its difference is a record in the change map), so it does not account for them; the destructor's breakpoint, above,
+answers nothing yet.
 
 ## The environment: the compatibility layer (A/B)
 
