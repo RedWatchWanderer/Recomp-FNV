@@ -119,7 +119,9 @@ differs when a field is stable over the original's runs, stable over the relink'
 | p2 after loading your autosave | 30,889 | 238,513 | 810 | 46 | 73 | 250 |
 | p3 after saving it again | 30,889 | 238,513 | 909 | 52 | 62 | 233 |
 
-903 items have no relink storage at all and are not compared. Over all points, **108 items are class E** (22 stop,
+(The masked counts here are smaller than the gate's, 677 against 706 at p1: the same rule over fewer bytes, since an
+item is compared only as far as the relink has storage for it.) 903 items have no relink storage at all and are not
+compared. Over all points, **108 items are class E** (22 stop,
 86 note) and **9 import slots class D**; 31,052 items are OK. Grouped by what they are:
 
 | category | items | severity | points | suggested link rule |
@@ -248,9 +250,11 @@ among them, armed at its lookup).
 
 The same relink bytes from the snapshot folder (no `HIGHDPIAWARE` layer) against the link folder (with it), each run
 twice: at p1 6 items differ (17 fields: the random generator, the audio manager, two function pointers at 0x0126f0dc),
-at p2 14 (112 fields), at p3 51 (199 fields), plus the window size and the two `apphelp` imports. And one effect on a
-play: from the snapshot folder one of two saves failed (`SaveManager` returned at once, `CanSave` refusing while a box
-was up), which never happened from the link folder. For milestone 4's kit: a test of a rebuilt executable must give it
+at p2 14 (112 fields), at p3 17 (154 fields; against the snapshot-folder play whose save succeeded, since the other's
+p3 was taken after its failed save), plus the window size and the two `apphelp` imports. And one effect on a play:
+from the snapshot folder one of two saves failed (`SaveManager` returned at once, most likely `CanSave` refusing while
+a message was still pending; its picture shows the Gun Runners' Arsenal notice), which never happened from the link
+folder. For milestone 4's kit: a test of a rebuilt executable must give it
 the same compatibility treatment as the original (or none to both), or the comparison measures Windows.
 
 ## Acceptance (spec)
