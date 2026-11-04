@@ -1999,6 +1999,30 @@ class Linker:
                             work.append((t.section, cuts[i], cuts[i + 1], at + cuts[i], False))
                     else:
                         work.append((t.section, t.value, None, at, False))
+            # stage 3b1: in an EH section whose verified pieces stand at one base, a piece no verified table reached
+            # (the unit's FuncInfo differs, so the original's copy replaces it and points at the original's funclets)
+            # is the original's piece at that base where the inventory's item starts there and the bytes match:
+            # hkpworldoperationutil.obj's six funclets of ??1FUN_00c6aca0 at 0x00f30a90, which islands had copied
+            for secn in list(obj.places):
+                sec = coff.sections[secn]
+                bases = {a - s for s, e, a, ok in obj.places[secn]}
+                if not sec.is_code or secn not in obj.assoc or len(bases) != 1:
+                    continue
+                base = next(iter(bases))
+                have = {s for s, e, a, ok in obj.places[secn]}
+                cuts = sorted({0, len(sec.data)} | {x.value for x in sec.symbols if x.value < len(sec.data)
+                                                     and x.storage != LABEL})
+                for lo, hi in zip(cuts, cuts[1:]):
+                    a = base + lo
+                    item = sv.scope_item(a)
+                    if lo in have or not item or item[0] != a or item[2]['cls'] != 'eh' or \
+                            self.ends_inside_an_item(a, hi - lo) or not self.piece_matches(sec, lo, hi, a):
+                        continue
+                    obj.places[secn].append((lo, hi, a, True))
+                    stats['EH pieces placed at their section\'s base by the inventory\'s item'] += 1
+                    at_start = [x for x in sec.symbols if x.value == lo and x.storage in (2, 3)]
+                    if at_start:
+                        self.piece_owner[a].append((obj, secn, max(at_start, key=lambda x: x.storage).index))
             for secn in obj.places:
                 obj.places[secn].sort()
         return stats
