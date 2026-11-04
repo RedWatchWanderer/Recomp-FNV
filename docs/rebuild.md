@@ -580,8 +580,13 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   a few items one check's method reads differently.
 - **The debt** of section 1: code and data from your own executable.
 - **Tested on one machine only:** Windows 11, one GPU and driver (an NVIDIA GeForce RTX 3080 [unverified:
-  `docs/link.md`, launch 12]), the Steam copy with ten plugins installed [unverified: `runtime.md`]. Other setups are
-  untested, and so is a run of the relink by hand.
+  `docs/link.md`, launch 12]), the Steam copy with ten plugins installed [unverified: `runtime.md`]. The kit trial
+  followed this document from a fresh clone, with a toolchain root on another drive, but on the same machine, Windows
+  and GPU, with the same game. Other setups are untested, and so are a run of the relink by hand, a GOG copy, and
+  `tools/get_ghidra.ps1`.
+- **Without Ghidra, another relink.** Step 6 without Ghidra's function list gives a relink that boots, plays and saves
+  (the kit trial's), but not the project's: none of the checkpoints of steps 6 and 7 holds for it, and the static
+  checks' numbers of section 5 describe the project's.
 
 ## 8. Files and where everything goes
 
