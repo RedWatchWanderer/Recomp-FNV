@@ -674,10 +674,11 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   owner per folded code piece (the original folded identical EH: 598 keys had carried 2,689 sections), one section
   per funclet piece, a label starts no piece, a code piece verified only as a whole, the objects' verified code before
   islands (3a's 7 deferred code sections: 4 back, 3 copies), an EH piece no verified table reached placed at its
-  section's base by the inventory (6), islands kept for identity. Stage 3a's leftovers: the
-  765 unverified funclets all left (each a unit's copy that differs; the original's piece comes from an island
-  already counted or the owner's copy: no original EH piece is without a key); of the 343 dead-piece relocations 338
-  left with their pieces, 1 restored, 4 in `.data` (3c1's); the only original code no key covers is 3b2's. link.exe 0
+  section's base by the inventory (6), islands kept for identity. Stage 3a's leftovers: of the
+  765 unverified funclets 6 keyed at their original addresses and 759 left (each a unit's copy that differs; the
+  original's piece comes from an island already counted or the owner's copy: no original EH piece is without a key);
+  of the 343 dead-piece relocations 334 left with their pieces, 5 restored, 4 in `.data` (3c1's); the only original
+  code no key covers is 3b2's. link.exe 0
   unresolved, 0 LNK2005, 8 LNK4078; the RVA-0 gate, the TLS check and `check_inittab.py` (61,684 slots, 17,741
   entries) as in 3a. Static checks (snapshot `snapshot_3b1`): W1 4 / 270 / 4,269 / 144,421, W5 6 / 3 / 1,190 /
   172,891, W7 2 / 1 / 350 / 48,977, W8 0 / 146 / 177 / 85,367 (stop / debt / note / OK; 3a's 4 / 270 / 4,878, 6 / 3

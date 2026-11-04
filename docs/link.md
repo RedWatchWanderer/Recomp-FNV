@@ -459,12 +459,13 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    every key and moves nothing while `.text` stays within its last page (none in this build; no modified build is
    linked in the stage).
 
-   Stage 3a's leftovers in code: the 765 funclets no verified place covered all left, as dead pieces of split
-   sections or with the folded copies: each is a unit's copy whose bytes differ from the original's, and the
-   original's piece at its address comes from an island already counted (the EH tails of listed functions whose
-   compiled EH differs) or from the owner's verified copy; no original EH piece is without a key. Of the 343
-   dead-piece relocations, 338 left with their pieces, 1 is restored (now bound to the owner of what the original's
-   pointer names there) and 4 are in `.data` (stage 3c1's). The only original code no key covers is stage 3b2's:
+   Stage 3a's leftovers in code: of the 765 funclets no verified place covered, 6 are verified and keyed at their
+   original addresses (the six of `??1FUN_00c6aca0`, rule 6) and 759 left, as dead pieces of split sections or with
+   the folded copies: each is a unit's copy whose bytes differ from the original's, and the original's piece at its
+   address comes from an island already counted (the EH tails of listed functions whose compiled EH differs) or from
+   the owner's verified copy; no original EH piece is without a key. Of the 343 dead-piece relocations, 334 left with
+   their pieces, 5 are restored (now bound to the owner of what the original's pointer names there) and 4 are in
+   `.data` (stage 3c1's). The only original code no key covers is stage 3b2's:
    the runtime's 702 sections with the 2 listed functions it owns, the 11 import thunks, NVAPI's 355 stubs and
    DirectInput's 3 tables.
 
