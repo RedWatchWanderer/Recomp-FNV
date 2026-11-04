@@ -67,28 +67,78 @@ images' bytes [unverified: `compiled.md`, "The wrong-class casts"]) [the effect 
 ## Suggested fix (byte-preserving)
 
 Name `TESIdleForm` in the source, and bind `??_R0?AVTESIdleForm@@@8` to the same address, so the relocation target does
-not move. Per unit (each `units.json` change is in that unit's `symbols`):
+not move. Per unit, with each `units.json` change in that unit's `symbols`:
 
-1. `highprocess.cpp`. The cast changes; the redundant `(TESIdleForm*)` before it stays:
+1. `highprocess.cpp:338`. The cast changes; the redundant `(TESIdleForm*)` before it stays:
 
    ```diff
    -        iAnimationStateCode = (TESIdleForm*)dynamic_cast<TESObjectANIO*>(
    +        iAnimationStateCode = (TESIdleForm*)dynamic_cast<TESIdleForm*>(
    ```
 
-   Removing that cast as well renumbers the unit's string literals: we measured 7 of the unit's 352 functions then
-   failing on `$SG` names. Map: `"??_R0?AVTESObjectANIO@@@8"` becomes `"??_R0?AVTESIdleForm@@@8"`, same address.
-2. `bgsidlecollection.cpp`: the local `TESObjectANIO* idle;` becomes `TESIdleForm* idle;` and the cast
-   `dynamic_cast<TESIdleForm*>(...)`. Map: the same rename.
-3. `packageeventaction.cpp`: `TESIdleForm* idle = dynamic_cast<TESIdleForm*>(GetFormByID(id));`. The unit's header
-   `packageeventaction_decls.h` declares the cast's class as an empty stub, `class TESObjectANIO : public TESForm {};`,
-   used by nothing else; the stub is renamed `TESIdleForm`. Map: the same rename.
-4. `tesidleform.cpp`: `TESIdleForm* idle = dynamic_cast<TESIdleForm*>(array->FUN_00877a30(i));`. Map: the
-   `??_R0?AVTESObjectANIO@@@8` entry goes, since the unit already binds `??_R0?AVTESIdleForm@@@8` to `0x01186a18`.
-5. `tesobjectanio.cpp`: `pObject = dynamic_cast<TESIdleForm*>(...)`, and the raw form ID that `Load` stores in the
-   same field (line 57) becomes `pObject = (TESIdleForm*)formID;`. In `tesobjectanio_decls.h`, the field becomes
-   `TESIdleForm* pObject;`, with an empty `class TESIdleForm : public TESForm {};` declared before `TESObjectANIO`.
-   Map: the same rename. The two other units that include this header still match.
+   That cast is needed: removing it as well renumbers the unit's string literals, and we measured 7 of the unit's 352
+   functions then failing on `$SG` names. Map (line 64887): `"??_R0?AVTESObjectANIO@@@8"` becomes
+   `"??_R0?AVTESIdleForm@@@8"`, same address.
+2. `bgsidlecollection.cpp:18` and `:26`; map (line 153356): the same rename.
+
+   ```diff
+   -    TESObjectANIO* idle;
+   +    TESIdleForm* idle;
+   ```
+
+   ```diff
+   -        idle = dynamic_cast<TESObjectANIO*>(TESFormInitFlag::GetFormByID(formID));
+   +        idle = dynamic_cast<TESIdleForm*>(TESFormInitFlag::GetFormByID(formID));
+   ```
+
+3. `packageeventaction.cpp:16`, and the unit's header, whose empty stub class for the cast is used by nothing else;
+   map (line 195273): the same rename.
+
+   ```diff
+   -    TESObjectANIO* idle = dynamic_cast<TESObjectANIO*>(GetFormByID(id));
+   +    TESIdleForm* idle = dynamic_cast<TESIdleForm*>(GetFormByID(id));
+   ```
+
+   ```diff
+   -class TESObjectANIO : public TESForm
+   +class TESIdleForm : public TESForm
+   ```
+
+4. `tesidleform.cpp:132`; map (line 235073): the `??_R0?AVTESObjectANIO@@@8` entry goes, since the unit already binds
+   `??_R0?AVTESIdleForm@@@8` to `0x01186a18`.
+
+   ```diff
+   -        TESIdleForm* idle = dynamic_cast<TESObjectANIO*>(array->FUN_00877a30(i));
+   +        TESIdleForm* idle = dynamic_cast<TESIdleForm*>(array->FUN_00877a30(i));
+   ```
+
+5. `tesobjectanio.cpp:15` and `:57`, and `tesobjectanio_decls.h`; map (line 243495): the same rename. The field
+   `pObject` becomes a `TESIdleForm*`, with an empty `class TESIdleForm : public TESForm {};` declared before
+   `TESObjectANIO`. The raw form ID that `Load` stores in the same field must follow the new type: that line is
+   needed too.
+
+   ```diff
+   -        pObject = dynamic_cast<TESObjectANIO*>(TESForm::GetFormByID(formID));
+   +        pObject = dynamic_cast<TESIdleForm*>(TESForm::GetFormByID(formID));
+   ```
+
+   ```diff
+   -            pObject = (TESObjectANIO*)formID;
+   +            pObject = (TESIdleForm*)formID;
+   ```
+
+   ```diff
+   +class TESIdleForm : public TESForm
+   +{
+   +};
+    class TESObjectANIO : public TESForm, public TESModelTextureSwap
+    {
+      public:
+   -    TESObjectANIO* pObject;
+   +    TESIdleForm* pObject;
+   ```
+
+   The two other units that include this header still match.
 
 **Compiled and matched byte for byte with this change**, at `87eb937`:
 
@@ -101,175 +151,8 @@ not move. Per unit (each `units.json` change is in that unit's `symbols`):
 | `fallout_shared/tesobjectanio.cpp` | 6 of 6 | 1,010 of 1,010 | 1 of 1 |
 | `fallout_shared/tesobjectanio_iso_variant.cpp`, `_o2_variant.cpp` (they share the header) | 2 of 2, 1 of 1 | 173, 8 | |
 
-<details><summary>The exact patch we compiled, against <code>87eb937</code> (it applies with <code>git apply</code>)</summary>
-
-```diff
-diff --git a/build/units.json b/build/units.json
-index 3e1811b..9778493 100644
---- a/build/units.json
-+++ b/build/units.json
-@@ -64884,7 +64884,7 @@
-     "?originalRuntimeFloatSetting106@@3V?$SettingT@VGameSettingCollection@@@@A": "0x011cd45c",
-     "?g_011cdf10@@3VGlobalObject_0040e0b0@@A": "0x011cdf10",
-     "?Float@?$SettingT@VGameSettingCollection@@@@QAEPATSETTING_VALUE@@XZ": "0x00403e20",
--    "??_R0?AVTESObjectANIO@@@8": "0x01186a18",
-+    "??_R0?AVTESIdleForm@@@8": "0x01186a18",
-     "?GetItem@?$BSSimpleList@PAVTESTopicInfo@@@@QAEAAPAVTESTopicInfo@@XZ": "0x006815c0",
-     "?GetNext@?$BSSimpleList@PAVTESTopicInfo@@@@QAEPAV1@XZ": "0x00726070",
-     "?RemoveAll@?$BSSimpleList@PAVTESTopicInfo@@@@QAEXXZ": "0x00470470",
-@@ -153353,7 +153352,7 @@
-     "_kBGSIdleCollectionMissingIdle": "0x0101aaa8",
-     "_kBGSIdleCollectionMissingAnim": "0x0101aae8",
-     "??_R0?AVTESForm@@@8": "0x01183028",
--    "??_R0?AVTESObjectANIO@@@8": "0x01186a18",
-+    "??_R0?AVTESIdleForm@@@8": "0x01186a18",
-     "?GetChunkID@TESFile@@QAEIXZ": "0x004726b0",
-     "?GetChunkSize@TESFile@@QAEIXZ": "0x00401660",
-     "?GetChunkData@TESFile@@QAE_NPAXI@Z": "0x00472890",
-@@ -195270,7 +195268,7 @@
-     "?GetFile@TESForm@@QAEPAVTESFile@@H@Z": "0x00484e60",
-     "___RTDynamicCast": "0x00ec43fb",
-     "??_R0?AVTESForm@@@8": "0x01183028",
--    "??_R0?AVTESObjectANIO@@@8": "0x01186a18",
-+    "??_R0?AVTESIdleForm@@@8": "0x01186a18",
-     "??_R0?AVTESTopic@@@8": "0x01184720",
-     "?HasNameForWarning@BGSCameraPath@@QAEHXZ": "0x00474cb0",
-     "?GetFormID@TESForm@@QAEIXZ": "0x0084e3a0",
-@@ -235070,7 +235068,6 @@
-     "?Compact@NiFormArray@@QAEXXZ": "0x0061bdc0",
-     "___RTDynamicCast": "0x00ec43fb",
-     "??_R0?AVTESForm@@@8": "0x01183028",
--    "??_R0?AVTESObjectANIO@@@8": "0x01186a18",
-     "___security_cookie": "0x011c16bc",
-     "??_C@_0CI@EJPHFPHF@MASTERFILE?3?5Multiple?5next?5idles?5@": "0x01049f9c",
-     "?GetFormID@TESForm@@QAEIXZ": "0x0084e3a0",
-@@ -243492,7 +243489,7 @@
-     "?InitItem@TESModelTextureSwap@@QAEXPAVTESForm@@@Z": "0x0048aa80",
-     "?GetFile@TESForm@@QAEPAVTESFile@@H@Z": "0x00484e60",
-     "___RTDynamicCast": "0x00ec43fb",
--    "??_R0?AVTESObjectANIO@@@8": "0x01186a18",
-+    "??_R0?AVTESIdleForm@@@8": "0x01186a18",
-     "??_R0?AVTESForm@@@8": "0x01183028",
-     "__security_cookie": "0x011c16bc",
-     "?GetTESForm@TESFile@@QAEEXZ": "0x00472660",
-diff --git a/src/fallout/ai/highprocess.cpp b/src/fallout/ai/highprocess.cpp
-index 03b3e65..6db473e 100644
---- a/src/fallout/ai/highprocess.cpp
-+++ b/src/fallout/ai/highprocess.cpp
-@@ -335,7 +335,7 @@ void HighProcess::LoadGame(BGSLoadFormBuffer* buffer)
-         buffer->ReadFormIdentifier(&m_pFadeReference);
-         buffer->ReadFormIdentifier(&coordinate);
-         buffer->ReadFormIdentifier(&m_pSavedReference);
--        iAnimationStateCode = (TESIdleForm*)dynamic_cast<TESObjectANIO*>(
-+        iAnimationStateCode = (TESIdleForm*)dynamic_cast<TESIdleForm*>(
-             (TESForm*)TESForm::GetFormByID((unsigned int)buffer->BGSLoadGameBuffer::ReadFormIdentifier()));
-         if (buffer->GetVersion() >= 14)
-             buffer->ReadFormIdentifier(&m_pTrackedReference);
-diff --git a/src/fallout_shared/bgsidlecollection.cpp b/src/fallout_shared/bgsidlecollection.cpp
-index 2f3600d..9eb6314 100644
---- a/src/fallout_shared/bgsidlecollection.cpp
-+++ b/src/fallout_shared/bgsidlecollection.cpp
-@@ -15,7 +15,7 @@ void BGSIdleCollection::InitializeComponent()
- // @fnv 0x00479b00
- void BGSIdleCollection::InitItem(TESForm* form)
- {
--    TESObjectANIO* idle;
-+    TESIdleForm* idle;
- 
-     idle = 0;
-     for (unsigned int index = 0; index < m_ucPickType; ++index)
-@@ -23,7 +23,7 @@ void BGSIdleCollection::InitItem(TESForm* form)
-         unsigned int formID;
-         formID = reinterpret_cast<unsigned int>(m_ppIdleForms[index]);
-         TESForm::RemapFormIDForFile(formID, form->GetFile(-1));
--        idle = dynamic_cast<TESObjectANIO*>(TESFormInitFlag::GetFormByID(formID));
-+        idle = dynamic_cast<TESIdleForm*>(TESFormInitFlag::GetFormByID(formID));
-         if (idle)
-         {
-             if (static_cast<TESIdleForm*>(idle)->IsIdleFile())
-diff --git a/src/fallout_shared/packageeventaction.cpp b/src/fallout_shared/packageeventaction.cpp
-index 379a255..817d609 100644
---- a/src/fallout_shared/packageeventaction.cpp
-+++ b/src/fallout_shared/packageeventaction.cpp
-@@ -13,7 +13,7 @@ void PackageEventActionData::InitItem(TESForm* owner)
- {
-     unsigned int id = (unsigned int)m_item;
-     TESForm::RemapFormIDForFile(id, owner->GetFile(-1));
--    TESObjectANIO* idle = dynamic_cast<TESObjectANIO*>(GetFormByID(id));
-+    TESIdleForm* idle = dynamic_cast<TESIdleForm*>(GetFormByID(id));
-     if (idle)
-         m_item = idle;
-     else if (id)
-diff --git a/src/fallout_shared/packageeventaction_decls.h b/src/fallout_shared/packageeventaction_decls.h
-index 1860b1e..9380614 100644
---- a/src/fallout_shared/packageeventaction_decls.h
-+++ b/src/fallout_shared/packageeventaction_decls.h
-@@ -12,7 +12,7 @@ class PerkEntryConditionSet;
- #include "Script.h"
- #include "ScriptVariableInfo.h"
- #include "ScriptReferencedObject.h"
--class TESObjectANIO : public TESForm
-+class TESIdleForm : public TESForm
- {
- };
- class TESTopic : public TESForm
-diff --git a/src/fallout_shared/tesidleform.cpp b/src/fallout_shared/tesidleform.cpp
-index 6bf7e3c..e9a58d5 100644
---- a/src/fallout_shared/tesidleform.cpp
-+++ b/src/fallout_shared/tesidleform.cpp
-@@ -129,7 +129,7 @@ void TESIdleForm::BuildIdleParentPath(NiFormArray* array)
-     orderState.next = 0;
-     for (unsigned int i = 0; i < orderState.size; ++i)
-     {
--        TESIdleForm* idle = dynamic_cast<TESObjectANIO*>(array->FUN_00877a30(i));
-+        TESIdleForm* idle = dynamic_cast<TESIdleForm*>(array->FUN_00877a30(i));
-         if (idle)
-         {
-             if (idle == this)
-diff --git a/src/fallout_shared/tesobjectanio.cpp b/src/fallout_shared/tesobjectanio.cpp
-index a3b3337..4b89868 100644
---- a/src/fallout_shared/tesobjectanio.cpp
-+++ b/src/fallout_shared/tesobjectanio.cpp
-@@ -12,7 +12,7 @@ void TESObjectANIO::InitItem()
-     {
-         unsigned int formID = (unsigned int)pObject;
-         TESForm::RemapFormIDForFile(formID, GetFile(-1));
--        pObject = dynamic_cast<TESObjectANIO*>(TESForm::GetFormByID(formID));
-+        pObject = dynamic_cast<TESIdleForm*>(TESForm::GetFormByID(formID));
-     }
-     SetInitializationState(true);
- }
-@@ -54,7 +54,7 @@ bool TESObjectANIO::Load(TESFile* file)
-         case 0x41544144: {
-             unsigned int formID = 0;
-             file->GetChunkData(&formID);
--            pObject = (TESObjectANIO*)formID;
-+            pObject = (TESIdleForm*)formID;
-             break;
-         }
-         }
-diff --git a/src/fallout_shared/tesobjectanio_decls.h b/src/fallout_shared/tesobjectanio_decls.h
-index 42b58f8..ebbba15 100644
---- a/src/fallout_shared/tesobjectanio_decls.h
-+++ b/src/fallout_shared/tesobjectanio_decls.h
-@@ -131,10 +131,13 @@ class TESModelTextureSwap : public TESModel
-     bool ParseTextureSwapData(void*, unsigned int, unsigned int);
- };
- 
-+class TESIdleForm : public TESForm
-+{
-+};
- class TESObjectANIO : public TESForm, public TESModelTextureSwap
- {
-   public:
--    TESObjectANIO* pObject;
-+    TESIdleForm* pObject;
-     virtual void InitItem();
-     virtual bool Load(TESFile*);
- };
-```
-
-</details>
+The full patch, with the `units.json` hunks, applies forward at `87eb937` (checked with `git apply --check`)
+and is available on request.
 
 ## Evidence
 
