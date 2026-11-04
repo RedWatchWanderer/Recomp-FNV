@@ -20,15 +20,16 @@ Stage 1 (the gate) measures and lists:
 Stage 2 collapses the rows per original address and asks what the relink gives that address. The map names every
 public symbol, globals.obj's islands keep the original's layout, but the map lists no static data and a name can
 stand for several addresses, so the storage is read where the relink's references actually point: for each of the
-original's relocations that holds the address, the same field in the relink's copy of the listed function (its
-instruction checked byte for byte against the original's, relocated fields aside) or of globals.obj's copy of the
-original's data. Each storage reached gets its size (an island to its end, an object's symbol to the end of what
-its object declares) and, for the class, the evidence of the original's code at those sites (operand width,
-indexing, stores, address taken; tools/x86_len.py finds the instructions). Classes, in this order: the slot of
-another import (C), a reference that reaches another item (C: the bytes of another address, past an island's end,
-a type descriptor of another class), a used storage whose bytes are not the original's over what the code reads
-(B), a storage shorter than the original's item (A), several storages written (C), a vftable whose slots trap or
-that has no locator (D), else OK (debt when globals.obj provides it).
+original's relocations that holds the address, the same field in the relink's copy of the listed function (the
+whole function compared with the original's first, outside the fields either image or the function's own object
+relocates and the relative branches) or of globals.obj's copy of the original's data. Each storage reached gets its
+size (an island to its end, an object's symbol to the end of what its object declares) and, for the class, the
+evidence of the original's code at those sites (operand width, indexing, stores, address taken; tools/x86_len.py
+finds the instructions). Classes, in this order: nothing in the relink reaches it while the original does (F), the
+slot of another import (C), a reference that reaches another item (C: the bytes of another address, past an
+island's end, a type descriptor of another class), a used storage whose bytes are not the original's over what the
+code reads (B), a storage shorter than the original's item (A), several storages written (C), a vftable whose slots
+trap or that has no locator (D), else OK (debt when globals.obj provides it).
 
 Inputs, all read-only: the recipe (through the fnv_decomp junction), the objects tools/build_objs.py built
 (C:/fnv-toolchain/obj, objs.json says which unit each is), the original image, the snapshot of the link
@@ -360,6 +361,7 @@ class Objects:
         if bad:
             raise SystemExit('%d objects missing or failed (first: %s); run tools/build_objs.py' % (len(bad), bad[0]))
         self.rows = []
+        self.fn_relocs = {}         # listed function's address -> offsets of the fields its object relocates (any type)
         self.referenced = collections.defaultdict(set)   # name -> oids that reference it without defining it
         self.defined = set()                             # every name an object defines (any section)
         self.commons = []
@@ -379,6 +381,16 @@ class Objects:
 
     def scan(self, oid, e, unit, o, recipe):
         umap = unit['symbols']
+        # the fields each listed function's object relocates (DIR32, REL32, SECREL for TLS offsets ...): stage 2
+        # compares the relink's copy of a function with the original's everywhere else
+        for fn in unit['functions']:
+            d = next((s for s in o.by_name.get(fn['symbol'], ()) if s.section > 0), None)
+            if d is None:
+                continue
+            sec = o.sections[d.section]
+            self.fn_relocs.setdefault(int(fn['address'], 16), tuple(
+                (off - d.value, coff_lib.RELOC_WIDTH.get(typ, 4)) for off, _, typ in sec.relocs
+                if d.value <= off < d.value + fn['size']))
         for s in o.symbols.values():
             if s.storage == 2 and s.section == 0:
                 if s.value:                     # a COMMON symbol: the linker allocates value bytes in .bss
@@ -546,8 +558,9 @@ class Access:
     """For a relocation site in the original's .text: the listed function holding it and how its instruction uses
     the address (the function is decoded from its start with tools/x86_len.py; cached)."""
 
-    def __init__(self, prog, recipe, relink, unit_objects):
+    def __init__(self, prog, recipe, relink, unit_objects, fn_relocs=None):
         self.prog = prog
+        self.fn_relocs = fn_relocs or {}
         spans = []
         for ui, u in enumerate(recipe.units):
             for fn in u['functions']:
@@ -583,17 +596,53 @@ class Access:
     def decoded(self, s, e):
         if s not in self.cache:
             code = self.prog.text[s - self.prog.lo:e - self.prog.lo]
-            starts, i = [], 0
+            starts, branches, i = [], [], 0
             try:
                 while i < len(code):
-                    ln, _ = x86_len.decode_one(code, i)
+                    ln, br = x86_len.decode_one(code, i)
                     starts.append(i)
+                    if br:
+                        branches.append((i + br[0], br[1]))
                     i += ln
             except x86_len.DecodeError:
                 pass
             starts.append(i)            # the end of the last instruction decoded
-            self.cache[s] = (code, starts)
-        return self.cache[s]
+            self.cache[s] = (code, starts, branches)
+        return self.cache[s][:2]
+
+    def function_ok(self, s, e):
+        """The relink's copy of the listed function at s is the original's, byte for byte, except where either image
+        has a relocation (the relink's mapped back by the same offset: a field the link gave a relocation) and the
+        relative branches' fields; over what decodes. Cached."""
+        key = ('ok', s)
+        if key not in self.cache:
+            va = self.where.get(s)
+            code, starts = self.decoded(s, e)
+            branches = self.cache[s][2]
+            n = starts[-1]
+            mine = self.relink.read(va, n) if va is not None else None
+            ok = mine is not None and len(mine) == n
+            if ok:
+                masked = bytearray(n)
+                for site in self.prog.sites_in(s - 3, s + n):
+                    for k in range(max(0, site - s), min(n, site - s + 4)):
+                        masked[k] = 1
+                for site in self.relink.relink_prog.sites_in(va - 3, va + n):
+                    for k in range(max(0, site - va), min(n, site - va + 4)):
+                        masked[k] = 1
+                for off, size in branches + list(self.fn_relocs.get(s, ())):
+                    for k in range(max(0, off), min(n, off + size)):
+                        masked[k] = 1
+                ok = all(masked[k] or code[k] == mine[k] for k in range(n))
+            self.cache[key] = ok
+        return self.cache[key]
+
+    def verified(self, site):
+        """The relink has the listed function holding site, and its copy is the original's (function_ok)."""
+        f = self.function(site)
+        if f is None or self.relink_va(site) is None:
+            return False
+        return self.function_ok(f[0], f[1])
 
     def instruction(self, site):
         """(start, length) of the original's instruction holding site, or None."""
@@ -927,7 +976,8 @@ def stage2(args, ctx, log):
     log('relink: %d publics, %d statics, %d islands; island addresses checked against the map: %d, %d differ [%.0fs]'
         % (len(rl.publics), len(rl.statics), len(rl.islands), checked, bad, time.time() - t0))
     manifest, units = objs.manifest, recipe.units
-    access = Access(orig.prog, recipe, rl, {e['unit']: coff_lib.basename(e['object']) for e in manifest})
+    access = Access(orig.prog, recipe, rl, {e['unit']: coff_lib.basename(e['object']) for e in manifest},
+                    objs.fn_relocs)
     # what each object declares under each name: the bytes up to the next symbol of its section (the linker keeps a
     # section's layout, so that is the storage the name has in the relink; what follows belongs to another symbol,
     # a static the map does not list among them)
@@ -950,8 +1000,10 @@ def stage2(args, ctx, log):
         rec = record(a, by_addr[a], orig, rl, access, manifest, units)
         rec['verdict'] = classify(rec, orig)
         recs.append(rec)
-    log('stage 2: %d original addresses with a declaration; %d functions decoded [%.0fs]' % (
-        len(recs), len(access.cache), time.time() - t0))
+    checked = [v for k, v in access.cache.items() if isinstance(k, tuple) and k[0] == 'ok']
+    log('stage 2: %d original addresses with a declaration; %d listed functions compared with the relink\'s copy, '
+        '%d differ; %d references not followed for that [%.0fs]' % (
+            len(recs), len(checked), checked.count(False), sum(r['unverified'] for r in recs), time.time() - t0))
     summary = collections.Counter()
     for rec in recs:
         v = rec['verdict']
@@ -1029,8 +1081,9 @@ def record(a, rows, orig, rl, access, manifest, units):
             ins = access.instruction(s) if p is not None else None
             if p is None:
                 continue
-            # the relink's instruction must be the original's but for its relocated fields, or the offset is wrong
-            if ins is None or not same_code(prog, rl, ins[0], ins[1], p - s):
+            # the relink's copy of the function must be the original's but for relocated and branch fields, or the
+            # offset says nothing (and the instruction itself, as a second check)
+            if ins is None or not access.verified(s) or not same_code(prog, rl, ins[0], ins[1], p - s):
                 unverified += 1
                 continue
         else:
@@ -1183,11 +1236,20 @@ def classify(rec, orig):
     out['declared_cmp'] = cmp
     head = '%s declares the %s at %d bytes' % (d0['unit'].rsplit('/', 1)[-1], what, declared)
     if not stores:
-        out.update(cls='OK', severity='note', category='unreferenced',
-                   detail='nothing the relink has refers to this address (%s); %s' % (
-                       {'globals.obj': 'globals.obj provides it anyway', 'object': 'an object\'s copy is linked',
-                        'island': 'its bytes are in a globals.obj island'}.get(rec.get('unreferenced'),
-                                                                                'no storage'), head))
+        where = {'globals.obj': 'globals.obj provides it anyway', 'object': 'an object\'s copy is linked',
+                 'island': 'its bytes are in a globals.obj island'}.get(rec.get('unreferenced'), 'no storage')
+        ev = rec['evidence']
+        reach = ev.get('code sites', 0) + rec['data_refs']
+        if reach:
+            # the original reaches it and nothing in the relink does: the code that reached it is not there (W8's)
+            out.update(cls='F', severity='note', category='not reached',
+                       detail='the original points here from %d places (%d in listed functions the relink does not '
+                              'have, %d in code no unit lists, %d in data), nothing in the relink does (%s); %s' % (
+                                  reach, ev.get('in functions the relink does not have', 0),
+                                  ev.get('outside listed functions', 0), rec['data_refs'], where, head))
+        else:
+            out.update(cls='OK', severity='note', category='unreferenced',
+                       detail='nothing in either image refers to this address (%s); %s' % (where, head))
         return out
     out['relink_addr'] = lead['va']
     total = sum(s['refs'] for s in stores)

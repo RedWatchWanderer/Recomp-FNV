@@ -55,8 +55,11 @@ layout, but two things make the map alone unreliable: it lists no static data (i
 functions), and a name can stand for several addresses (a unit binds `??_R0?AVTESFaction@@@8` to TESNPC's descriptor).
 So stage 2 reads where the relink's references actually point. For each of the original's relocations that holds the
 address, the same field in the relink: in the relink's copy of the listed function that holds the site (a listed
-function has the original's bytes, so the offset is the same; the instruction is compared with the original's, its
-relocated fields aside, and all 80,497 matched), or in globals.obj's copy of the original's data (4,467 pointers).
+function has the original's bytes, so the offset is the same), or in globals.obj's copy of the original's data (4,467
+pointers). The offset is only as good as the function's placement, so every such function is compared whole with the
+relink's copy first: 28,254 functions, and outside the fields that either image or the function's own object
+relocates (base relocations, the link's added ones, SECREL offsets into the TLS block, which the relink lays out
+otherwise) and the relative branches, none differs. A function that differed would have its sites left out.
 The map then says what each target is: an island (it stands for an original address, its size is the rest of the
 island), an object's public symbol (its size is what that object declares, since the linker never resizes a
 section), a static (not in the map and not inside a declared public: its size is what its object declares), a
@@ -110,7 +113,9 @@ shorter 8,819, longer 594. With the coarse boundaries (names only) 9,110 are sho
 18,152 original addresses an object declares (in a data region), each classed once, by the storages the relink's
 references reach (84,964 references translated: 80,497 from listed functions the relink has, 4,467 from globals.obj's
 copies of the original's data; 1,267 sites in code no unit lists and 2,840 in listed functions the relink does not
-have are not followed). 354 addresses no reference of the relink reaches.
+have are not followed). 354 addresses nothing in the relink reaches: 326 the original reaches, only from code the
+relink does not have or no unit lists (F, note: whether that code should be there is W8's question), 28 nothing in
+either image reaches (OK).
 
 | class | stop | debt | note | what |
 |---|---:|---:|---:|---|
@@ -118,19 +123,21 @@ have are not followed). 354 addresses no reference of the relink reaches.
 | B content | 2 | | | a reference reaches a storage whose bytes, as far as the code reads them, are not the original's |
 | C identity | 4 | | 824 | a reference reaches another item (4), or one item has several storages (824, all read-only copies or never both used) |
 | D trapped | 2 | 115 | | a vftable with no RTTI locator at slot -1 (115: the original has none either) |
-| OK | | 8,763 | 8,402 | debt: globals.obj gives the original's layout (4,871 of them declared shorter); note: the object's own storage covers the item (8,046), unreferenced (354), the IAT (2) |
+| F reach | | | 326 | the original reaches it, nothing in the relink does |
+| OK | | 8,763 | 8,076 | debt: globals.obj gives the original's layout (4,871 of them declared shorter); note: the object's own storage covers the item (8,046), unreferenced in both (28), the IAT (2) |
 
-By kind: strings 7,302 (590 C, 1 B), data 7,036 (25 A, 50 C, 1 B), vftables 2,365 (7 A, 6 C, 117 D), statics 1,114
-(8 A, 175 C), type descriptors 295 (5 C), TLS 27, tables 11 (2 C), IAT slots 2.
+By kind: strings 7,302 (590 C, 1 B, 257 F), data 7,036 (25 A, 50 C, 1 B, 17 F), vftables 2,365 (7 A, 6 C, 117 D,
+23 F), statics 1,114 (8 A, 175 C, 26 F), type descriptors 295 (5 C), TLS 27 (1 F), tables 11 (2 C, 2 F), IAT slots 2.
 
 **Declared short: relayed or still short.** 5,047 addresses are declared shorter than the original's item. The link
 already relays 4,871 of them (globals.obj, the original's layout); 39 are still short (A), 117 are relayed vftables
-without their locator (D), 18 are not referenced by the relink, one reaches another item, one reads other bytes.
+without their locator (D), 15 are not reached in the relink (F), 3 in neither image, one reaches another item, one
+reads other bytes.
 
 | declared shorter | addresses | relayed (OK) | still short (A) | other |
 |---|---:|---:|---:|---|
-| variables (global object stubs) | 3,106 | 3,102 | | 4 unreferenced |
-| vftables | 1,837 | 1,704 | 3 | 116 D no locator, 14 unreferenced |
+| variables (global object stubs) | 3,106 | 3,102 | | 1 F, 3 unreferenced |
+| vftables | 1,837 | 1,704 | 3 | 116 D no locator, 14 F |
 | vftables declared as plain data | 36 | 32 | 3 | 1 D no locator |
 | constants | 26 | | 25 | 1 C |
 | function-local statics | 24 | 23 | 1 | |
@@ -157,9 +164,18 @@ field points at.
 | 10 | 0x01183a1c | C | TESNPC's type descriptor: `BipedAnim::QueueBipedObjectLoads` and `LowProcess::ResolvePackageTarget` pass TESFaction's to `dynamic_cast` |
 | 11 | 0x011861dc | C | BGSPerk's: `TESTopicInfo::InitItem` passes ActorValueInfo's |
 | 12 | 0x01186a18 | C | TESIdleForm's: `BGSIdleCollection::InitItem`, `TESObjectANIO::InitItem`, `TESIdleForm::BuildIdleParentPath`, `PackageEventActionData::InitItem`, `HighProcess::LoadGame` pass TESObjectANIO's |
-| 13 | 0x010cb448 | C | a byte table read as `[reg + 0x010cb448]`, which a unit writes as `?DAT_010cb442@@3QBCB + 6`: the reference lands one byte past the end of globals.obj's 16-byte island 0x010cb438, in section padding (zeros); the other reference, a double, reaches the object's literal correctly |
+| 13 | 0x010cb448 | C | a byte table read as `[reg + 0x010cb448]`, which a unit writes as `?DAT_010cb442@@3QBCB + 6`: the reference lands at the first byte past the end of globals.obj's 16-byte island 0x010cb438, in section padding (zeros); the other reference, a double, reaches the object's literal correctly |
 | 14 | 0x010664c4 | D | a 7-slot vftable (a unit's `$SG6086`) relayed from the vftable's own address: no locator at slot -1, where the original has one |
 | 15 | 0x010c771c | D | `SpawnedObject`'s 58-slot vftable, relayed the same way: no locator |
+
+**A second storage only an initializer touches** is classed as not used (a dynamic initializer, `??__E`, constructs a
+storage; the code reads the other). That is harmless only while the initializer's copy is never read, so the 11
+addresses are named here rather than left among the notes: ten read-only strings (0x0101b7dc, 0x0105ac24,
+0x0105afd0, 0x0105c2c8, 0x0105c30c, 0x0105c3b0, 0x0105e724, 0x01060314, 0x01064cdc, 0x0108b5bc), where an
+initializer passes globals.obj's copy of the text to a setting's constructor and the code reads an object's copy of
+the same bytes; and `std::codecvt<char,char,int>::id` (0x011c33e0), where the game's initializer constructs
+globals.obj's copy and every read and the one write (`use_facet`'s id assignment, `FUN_00ad4fd0`) reach libcpmt's
+own `id`. One storage per item would remove the question.
 
 Whether the game ever runs these paths is W6 and W8's question. Stops 2-4 sit in one function, stops 1 and 7 mostly in
 Havok's visual-debugger viewers and spawn code. Stops 10-12 change what `dynamic_cast` answers: an idle collection
@@ -221,7 +237,7 @@ built through stop 12 would find no `TESIdleForm`. Stop 8 changes a constant tha
    vftable slot within the original's extent traps. The 8 missing imports are not visible to a method that starts
    from declarations (2 IAT slots are declared; both reach the right import): W7's.
 3. *Calibration (stage 1 gate):* the three measured cases exact; the 244 not reproduced, by definition (above).
-4. *Everything new:* the 15 stops, the 33 A notes and 824 C notes in the JSON, with the rules above.
+4. *Everything new:* the 15 stops, the 33 A notes, 824 C notes and 326 F notes in the JSON, with the rules above.
 
 ## What this method cannot see
 
