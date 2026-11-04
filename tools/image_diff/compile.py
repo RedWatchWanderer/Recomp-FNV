@@ -43,8 +43,10 @@ TOOLS = os.path.dirname(HERE)
 ROOT = os.path.dirname(TOOLS)
 OUT_DIR = os.path.join(ROOT, 'tools', 'out')
 UNITS = os.path.join(ROOT, 'fnv_decomp', 'build', 'units.json')
-EXPORT = 'C:/fnv-toolchain/ghidra_relink/export/original'
-SNAPSHOT = 'C:/fnv-toolchain/image_diff/snapshot'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+EXPORT = TOOLCHAIN + '/ghidra_relink/export/original'
+SNAPSHOT = TOOLCHAIN + '/image_diff/snapshot'
 DOC = os.path.join(ROOT, 'docs', 'image_diff', 'compiled.md')
 EXTRACT = os.path.join(OUT_DIR, 'image_diff_compile_extract.json')
 COMPILED = os.path.join(OUT_DIR, 'image_diff_compiled.json')
@@ -931,7 +933,7 @@ def listed_functions():
     return entries, units
 
 
-OBJ_DIR = 'C:/fnv-toolchain/obj'        # the built objects (unedited), as tools/build_objs.py writes them
+OBJ_DIR = TOOLCHAIN + '/obj'            # the built objects (unedited), as tools/build_objs.py writes them
 
 
 def original_section(a):

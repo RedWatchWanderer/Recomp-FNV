@@ -35,10 +35,12 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import ghidra_translate  # noqa: E402
 
-EXPORT = 'C:/fnv-toolchain/ghidra_relink/export'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+EXPORT = TOOLCHAIN + '/ghidra_relink/export'
 SNAPSHOT = ghidra_translate.SNAPSHOT
 OUT = os.path.join(ROOT, 'tools', 'out', 'image_diff_ghidra.json')
-ORIGINAL_IMAGE = 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'
+ORIGINAL_IMAGE = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
 RELINK_IMAGE = os.path.join(SNAPSHOT, 'FalloutNV_relink.exe')
 TRAP = '_fnv_unreachable'
 CODE_TYPES = set('cCjJ')

@@ -133,12 +133,19 @@ game executable: keep it out of every repository and never share it.
 Each step gives the command, the time it took on the project's machine (16 threads), and what success looks like.
 Paths are this project's defaults; pass your own where yours differ (your game folder in particular). Run every
 command from the repository's root folder: several tools take relative default paths (`tools/out/...`). A fresh clone
-has no `tools/out/` (git ignores it); the first tool that writes there creates it. Some paths are constants rather than
-options: the toolchain root `C:\fnv-toolchain` and the image path in `tools/undefined_symbols.py` (which
-`tools/link.py` and others import), the probe's folders under `C:\fnv-toolchain\link\`, and the static checks' snapshot
-folder. The simplest course is to keep this project's layout (section 8). The commands of steps 1 and 4 were not run
-for this revision [unverified]; the patch of step 4 is, byte for byte, the diff of the project's clone's commit
-`269ce01` on top of `87eb937`.
+has no `tools/out/` (git ignores it); the first tool that writes there creates it.
+
+**The toolchain root.** Every default path outside the repository (the compilers, your image, the objects, the link,
+the probe's folders, the static checks' snapshot) lies under one folder: the environment variable `FNV_TOOLCHAIN` when
+it is set, `C:\fnv-toolchain` when it is not (section 8). The steps below write the default. To use another root, set
+the variable in the shell you run the tools from: `$env:FNV_TOOLCHAIN = 'D:\fnv-toolchain'` in PowerShell,
+`set FNV_TOOLCHAIN=D:\fnv-toolchain` in cmd, `export FNV_TOOLCHAIN=D:/fnv-toolchain` in Git Bash. Dot-sourcing
+`tools\toolchain_env.ps1 -Root D:\fnv-toolchain` sets it together with the three compiler variables, and `-Persist`
+stores all four for your user. An option you pass still wins over the root (`--image`, `--objs`, `--out-dir`, `--exe`,
+`--backup-dir` and the others). The usage lines that `--help` prints name the default root.
+
+The commands of steps 1 and 4 were not run for this revision [unverified]; the patch of step 4 is, byte for byte, the
+diff of the project's clone's commit `269ce01` on top of `87eb937`.
 
 1. **Get the decomp.** `powershell -File setup.ps1`. It clones `https://github.com/momusdigital/fnv_decomp` into
    `fnv_decomp\` (depth 50), lists the compiler variables as `[OK]` or `MISSING`, and prints the upstream HEAD. Then
@@ -453,6 +460,7 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 | `tools/`, `patches/`, `tools/play/`, `docs/`, `setup.ps1` | this project's own work | yes |
 | `fnv_decomp/` | the upstream clone, on its patch branch | no (cloned by `setup.ps1`, ignored by git) |
 | `tools/out/` | JSON the tools write: addresses, names and counts only | no (ignored by git) |
+| `FNV_TOOLCHAIN` (an environment variable) | the toolchain root: every folder below lies under it; when it is not set, the root is `C:\fnv-toolchain`, the one the rows name (section 3) | no (set per shell, or stored by `toolchain_env.ps1 -Persist`) |
 | `C:\fnv-toolchain\iso`, `sp1`, `rtm`, `vc8` | the compiler ISOs and unpacked trees | no |
 | `C:\fnv-toolchain\image\` | your plain executable and its `_oep.exe` copy | no, never |
 | `C:\fnv-toolchain\obj\` | the 2,988 objects | no, never |

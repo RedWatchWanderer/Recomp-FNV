@@ -47,18 +47,20 @@ sys.path.insert(0, TOOLS)
 import launch_probe as probe            # noqa: E402  (tools/launch_probe.py, used as it is)
 from pe_info import Image, imports     # noqa: E402
 
-SNAP = 'C:/fnv-toolchain/image_diff/snapshot'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+SNAP = TOOLCHAIN + '/image_diff/snapshot'
 RELINK = SNAP + '/FalloutNV_relink.exe'
 # The relink runs from the link folder, where the same bytes sit (checked against SNAPSHOT.txt before each run):
 # Windows keeps a compatibility layer (HIGHDPIAWARE, HKCU AppCompatFlags\Layers) for that path and for the original's
 # _oep.exe, not for the snapshot's. Run from the snapshot's path the relink got DPI virtualisation (another window
 # size) and two user32 imports bound through apphelp.dll's shims: the environment, not the link. --image relinkS runs
 # the snapshot's own path, for that A/B.
-RELINK_RUN = 'C:/fnv-toolchain/link/FalloutNV_relink.exe'
-ORIGINAL = 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'
-ORIGINAL_RUN = 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain_oep.exe'     # the real entry point (findings 14)
+RELINK_RUN = TOOLCHAIN + '/link/FalloutNV_relink.exe'
+ORIGINAL = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
+ORIGINAL_RUN = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain_oep.exe'         # the real entry point (findings 14)
 GLOBALS_MAP = SNAP + '/tools_out/link_globals_map.json'
-DUMPS = 'C:/fnv-toolchain/image_diff/runtime'
+DUMPS = TOOLCHAIN + '/image_diff/runtime'
 OUT = os.path.join(ROOT, 'tools', 'out', 'image_diff_runtime.json')
 UNITS = os.path.join(ROOT, 'fnv_decomp', 'build', 'units.json')
 OWNER_SAVES = probe.OWNER_SAVES_COPY

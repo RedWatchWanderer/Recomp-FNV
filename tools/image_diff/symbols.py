@@ -62,7 +62,8 @@ import coff_lib                     # noqa: E402  (the COFF parser the other too
 import x86_len                      # noqa: E402  (instruction lengths, to find the instruction holding an address)
 from out_of_scope import Program    # noqa: E402  (the PE reader: sections, base relocations, IAT)
 
-TOOLCHAIN = 'C:/fnv-toolchain'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
 IMAGE = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
 OBJS = TOOLCHAIN + '/obj'
 SNAPSHOT = TOOLCHAIN + '/image_diff/snapshot'
@@ -362,7 +363,7 @@ class Original:
 
 
 # -- a Ghidra analysis of the original -------------------------------------------------------------------------------
-GHIDRA = 'C:/fnv-toolchain/ghidra_relink/export/original'
+GHIDRA = TOOLCHAIN + '/ghidra_relink/export/original'
 POINTER_TYPES = ('undefined *', 'pointer', 'pointer32', 'addr')
 
 

@@ -48,10 +48,12 @@ import pe_info          # noqa: E402
 import x86_len          # noqa: E402
 import launch_probe     # noqa: E402  (for its Symbols class only)
 
-SNAP = 'C:/fnv-toolchain/image_diff/snapshot'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+SNAP = TOOLCHAIN + '/image_diff/snapshot'
 RELINK = SNAP + '/FalloutNV_relink.exe'
-ORIGINAL = 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'
-ORIGINAL_OEP = 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain_oep.exe'   # the same image, the real entry point
+ORIGINAL = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
+ORIGINAL_OEP = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain_oep.exe'       # the same image, the real entry point
 OUT = os.path.join(ROOT, 'tools', 'out', 'image_diff_pe.json')
 
 RUNTIME_SPAN = (0x00ec3093, 0x00ee6d86)      # the original's libcpmt and libcmt members (findings section 11)

@@ -29,13 +29,15 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WORK = 'C:/fnv-toolchain/ghidra_relink'
-IMAGES = {'relink': 'C:/fnv-toolchain/image_diff/snapshot/FalloutNV_relink.exe',
-          'original': 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'}
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+WORK = TOOLCHAIN + '/ghidra_relink'
+IMAGES = {'relink': TOOLCHAIN + '/image_diff/snapshot/FalloutNV_relink.exe',
+          'original': TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'}
 PROJECTS = {'relink': (WORK, 'relink', 'FalloutNV_relink.exe'),
             'original': (WORK, 'original', 'FalloutNV_1.4.0.525_plain.exe'),
             'original_fnv': (os.path.join(WORK, 'original_fnv_copy'), 'fnv', 'FalloutNV_1.4.0.525_plain.exe')}
-FNV_PROJECT = ('C:/fnv-toolchain/ghidra', 'fnv')
+FNV_PROJECT = (TOOLCHAIN + '/ghidra', 'fnv')
 
 
 def headless(args, log_name, heap):

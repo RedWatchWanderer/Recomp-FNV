@@ -22,10 +22,13 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import coff_lib     # noqa: E402
 
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--rsp', default='C:/fnv-toolchain/link/FalloutNV_relink.rsp')
+    ap.add_argument('--rsp', default=TOOLCHAIN + '/link/FalloutNV_relink.rsp')
     ap.add_argument('--undefined', default=os.path.join(ROOT, 'tools', 'out', 'undefined.json'))
     args = ap.parse_args()
     with open(args.undefined, encoding='utf-8') as f:

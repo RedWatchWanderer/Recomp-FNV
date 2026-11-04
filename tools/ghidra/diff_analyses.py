@@ -45,6 +45,9 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 from out_of_scope import Program, scan_branches, hx       # noqa: E402
 
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+
 FUNCLET = re.compile(r'^(Unwind|Catch|Catch_All)@')
 DEFAULT = re.compile(r'^(?:thunk_)?FUN_[0-9a-f]{8}$')
 TOP = 15
@@ -384,7 +387,7 @@ def main():
     ap.add_argument('--old-scope', default=os.path.join(out_dir, 'out_of_scope.json'))
     ap.add_argument('--new-scope', default=os.path.join(out_dir, 'out_of_scope_v2.json'))
     ap.add_argument('--islands', default=os.path.join(out_dir, 'code_islands.json'))
-    ap.add_argument('--image', default='C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe')
+    ap.add_argument('--image', default=TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe')
     ap.add_argument('--out', default=os.path.join(out_dir, 'ghidra_reanalysis_diff_v2.json'))
     a = ap.parse_args()
     old, new = load_ghidra(a.old_ghidra), load_ghidra(a.new_ghidra)

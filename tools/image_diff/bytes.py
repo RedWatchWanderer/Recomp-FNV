@@ -51,7 +51,8 @@ ROOT = os.path.dirname(TOOLS)
 sys.path.insert(0, TOOLS)
 from coff_lib import CoffObject, Archive       # noqa: E402
 
-TOOLCHAIN = 'C:/fnv-toolchain'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
 SNAPSHOT = TOOLCHAIN + '/image_diff/snapshot'
 IMAGE = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
 LINK = TOOLCHAIN + '/link'

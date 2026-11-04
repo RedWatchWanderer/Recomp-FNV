@@ -29,7 +29,7 @@
 # usage: powershell -File tools\ghidra\analyze_image.ps1 [-Image <exe>] [-ProjectDir <dir>] [-Out <json>]
 #        [-Legacy] [-Reanalyze] [-MaxCpu 12] [-TimeoutSeconds 7200] [-HeapSize 12G]
 param(
-    [string]$Image = 'C:\fnv-toolchain\image\FalloutNV_1.4.0.525_plain.exe',
+    [string]$Image = $(if ($env:FNV_TOOLCHAIN) { $env:FNV_TOOLCHAIN } else { 'C:\fnv-toolchain' }) + '\image\FalloutNV_1.4.0.525_plain.exe',
     [string]$ProjectDir = '',
     [string]$ProjectName = 'fnv',
     [string]$Out = '',
@@ -41,7 +41,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
-if (-not $ProjectDir) { $ProjectDir = if ($Legacy) { 'C:\fnv-toolchain\ghidra_legacy' } else { 'C:\fnv-toolchain\ghidra_v2' } }
+$toolchain = if ($env:FNV_TOOLCHAIN) { $env:FNV_TOOLCHAIN } else { 'C:\fnv-toolchain' }
+if (-not $ProjectDir) { $ProjectDir = if ($Legacy) { "$toolchain\ghidra_legacy" } else { "$toolchain\ghidra_v2" } }
 if (-not $Out) {
     $Out = Join-Path $root ('tools\out\' + $(if ($Legacy) { 'ghidra_functions_legacy.json' } else { 'ghidra_functions_v2.json' }))
 }

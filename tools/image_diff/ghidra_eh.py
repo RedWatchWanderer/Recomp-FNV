@@ -22,6 +22,8 @@ import re
 import stat
 import sys
 
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
 ARRAY = re.compile(r'^(\w+?)(?:\[(\d+)\])?$')
 
 
@@ -116,5 +118,5 @@ def main(d):
 
 
 if __name__ == '__main__':
-    for arg in sys.argv[1:] or ['C:/fnv-toolchain/ghidra_relink/export/original', 'C:/fnv-toolchain/ghidra_relink/export/relink']:
+    for arg in sys.argv[1:] or [TOOLCHAIN + '/ghidra_relink/export/original', TOOLCHAIN + '/ghidra_relink/export/relink']:
         main(arg)

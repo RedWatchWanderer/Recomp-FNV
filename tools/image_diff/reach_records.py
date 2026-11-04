@@ -28,8 +28,10 @@ import reach                                    # noqa: E402
 from reach import hx, log                       # noqa: E402
 from coff_lib import CoffObject                 # noqa: E402
 
-OBJ = r'C:/fnv-toolchain/obj'
-EDITED = r'C:/fnv-toolchain/link/obj'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+OBJ = TOOLCHAIN + '/obj'
+EDITED = TOOLCHAIN + '/link/obj'
 DIR32 = 6
 
 

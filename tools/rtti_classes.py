@@ -145,7 +145,7 @@ def store_displacement(img, site):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--exe', default='C:/fnv-toolchain/link/FalloutNV_relink.exe')
+    ap.add_argument('--exe', default=os.path.join(TOOLCHAIN, 'link', 'FalloutNV_relink.exe'))
     ap.add_argument('--image', default=IMAGE)
     ap.add_argument('--objs', default=os.path.join(TOOLCHAIN, 'obj'))
     ap.add_argument('--msvc-root', default=os.path.join(TOOLCHAIN, 'sp1'))
