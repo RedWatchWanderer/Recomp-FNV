@@ -1005,6 +1005,8 @@ def main():
         return 0
     if processes({'falloutnv.exe', os.path.basename(args.exe).lower(), 'falloutnv_1.4.0.525_plain_oep.exe'}):
         raise SystemExit('a game process is already running; close it first')
+    if not os.path.isfile(os.path.join(args.game, 'FalloutNV.exe')):     # --game defaults to this project's folder
+        raise SystemExit('no FalloutNV.exe in %s: pass --game <your game folder>' % args.game)
     # The game appends sLocalSavePath to Documents\My Games\FalloutNV, so the run's save folder can only be given to
     # it relative to that folder: on another drive no path can work. Refuse before anything is made.
     prefs = prefs_folder()
