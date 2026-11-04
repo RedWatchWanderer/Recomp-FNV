@@ -1138,6 +1138,15 @@ class Context:
         self.c_item_at = {s: (e, it) for s, e, it in rec.c_items}
         self.c_starts = [s for s, e, it in rec.c_items]
         self.memo = {}
+        self._refs = None
+
+    def refs_to(self, q):
+        """The relink's base-relocated sites that hold q."""
+        if self._refs is None:
+            self._refs = collections.defaultdict(list)
+            for s in self.relink.sites:
+                self._refs[self.relink.u32(s)].append(s)
+        return self._refs.get(q, ())
 
     def code_item(self, a):
         i = bisect.bisect_right(self.c_starts, a) - 1
@@ -1377,7 +1386,7 @@ def judge(ctx, v_o, v_r):
         return None, 'content (another original address with the same bytes)', None
     if ctx.orig.region(v_o) == '.text' and ctx.orig.region(u) == '.text':
         return 'C', 'other code', 'stop'
-    return 'C', 'other storage', 'stop'
+    return 'C', 'other storage', content_severity(ctx, v_o, v_r) if same is False else 'stop'
 
 
 def describe(ctx, r):
@@ -1888,9 +1897,16 @@ def check_storage(ctx, F):
             F.add(a, 'C', 'stop', '%d storages stand for %s, %d of them pointed at, %d with other bytes than the '
                   'original\'s: %s' % (len(st), hx(a), len(used), len(other), labels[:300]), ck)
         elif len(used) >= 2 and writable:
-            F.count(ck, 'writable variables whose references are split between storages')
-            F.add(a, 'C', 'note', '%d storages stand for the writable %s, %d of them pointed at: a write through one '
-                  'is not seen through the other: %s' % (len(st), hx(a), len(used), labels[:300]), ck)
+            # the game's own verified code (a listed function, an island) reaching two copies is a stop: a write
+            # through one is not seen through the other; references only from code no record places are a note
+            verified = [q for q in used if any(
+                (tr.span_of_relink(s) or (0, 0, 0, 'named'))[3] in ('listed', 'island', 'code-island')
+                for s in ctx.refs_to(q))]
+            sev = 'stop' if len(verified) >= 2 else 'note'
+            F.count(ck, 'writable variables whose references are split between storages (%s)' % sev)
+            F.add(a, 'C', sev, '%d storages stand for the writable %s, %d of them pointed at, %d by verified code: a '
+                  'write through one is not seen through the other: %s' % (len(st), hx(a), len(used), len(verified),
+                                                                           labels[:300]), ck)
         elif len(used) >= 2:
             F.count(ck, 'read-only data with several storages pointed at, all with the original\'s bytes')
             F.add(a, 'C', 'note', '%d storages with the original\'s bytes stand for %s, %d pointed at: %s' % (
