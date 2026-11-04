@@ -3,7 +3,8 @@
 Plan A1.3 analysed the plain image once with Ghidra (`tools/ghidra/`, project `C:\fnv-toolchain\ghidra\fnv`). That
 analysis ran without Ghidra's RTTI, exception-handling and TEB analyzers. This document records the cause, the
 corrected procedure, what the corrected analysis ("v2") finds, what it changes in the A1.3 inventory, and what it would
-change in the link if it replaced the A1.3 files. Measured 2026-11-04; nothing here was linked or launched.
+change in the link if it replaced the A1.3 files. Measured 2026-11-04; nothing up to "Recommendation" was linked or
+launched. The switch was then made the same day, and "The switch, measured" records it.
 
 **In short.**
 
@@ -17,6 +18,9 @@ change in the link if it replaced the A1.3 files. Measured 2026-11-04; nothing h
 - Those three items are code islands of the link. Nothing else the link reads changes.
 - Recommendation: switch the link to the v2 files after the current link-rules work lands, as one small step: one
   link, one boot and a rerun of the static checks that read the inventory (below). It is not urgent.
+- **Done 2026-11-04** ("The switch, measured"): the inventory, the link's code islands and the three checks moved
+  exactly around the three items, and the relink boots to the main menu. Beyond the prediction, link.exe kept other
+  copies of identical code (its folding), and the layout behind them moved.
 
 ## Why the A1.3 analysis was incomplete
 
@@ -94,7 +98,8 @@ when a body has several ranges. Exact bodies give 153 and 3.
 | type descriptors, hierarchies | 0, 0 | 3,000, 2,683 | 3,000, 2,683 |
 | error bookmarks | 2 | 2 | 2 |
 
-A1.3's column comes from `tools/out/ghidra_functions.json` and from W3's export of a copy of the A1.3 project
+A1.3's column comes from `tools/out/ghidra_functions.json` (in a checkout that made the switch below,
+`ghidra_functions_a13.json`: `ghidra_functions.json` is v2 there) and from W3's export of a copy of the A1.3 project
 (`export\original_fnv`). W3's README counts 12,491 funclets for its analysis; the funclet names give 12,489, and the
 files are identical.
 
@@ -130,7 +135,8 @@ it.
 
 **The control.** `tools/out_of_scope.py` with the A1.3 export and today's inputs (the recipe, the SP1 libraries, the
 image, `tools/out/eh_check.json`) reproduces the link's `tools/out/out_of_scope.json` byte for byte (SHA-256
-1e33ebb9...7b8fed). Every difference below therefore comes from the Ghidra export alone.
+1e33ebb9...7b8fed; in a checkout that made the switch below, `out_of_scope_a13.json`). Every difference below
+therefore comes from the Ghidra export alone.
 `tools/out/out_of_scope_v2.json` is the same command with `--ghidra tools/out/ghidra_functions_v2.json`, run without
 `--doc`.
 
@@ -218,7 +224,8 @@ The link never reads the Ghidra export. It reads `tools/out/out_of_scope.json` t
   of 8 bytes instead of three of 104 bytes. The thunks at 0x00e012b0 and 0x00e012e0 would drop out, because nothing
   binds them. The exports stay the same, and so do the jump targets and the vftable slots bound to them. The debt
   line "unlisted game functions" would read 92 items and 4,194 bytes instead of 89 and 4,250 (86 islands today).
-  This is predicted, not measured. The other 1,990 copied items are identical.
+  This is predicted, not measured (measured since: exactly so, "The switch, measured"). The other 1,990 copied items
+  are identical.
 - **The prune** (`docs/link.md` step 4): the generated objects' references are roots. The two thunks that drop out
   jump to 0x00e012f0, and the two kept thunks of the same group jump there too, so no root is lost.
 - **`eh_check.json`** is made from `out_of_scope.json` and read by `out_of_scope.py`. The v2 run used the existing
@@ -234,10 +241,12 @@ The link never reads the Ghidra export. It reads `tools/out/out_of_scope.json` t
 - **Documents**: the generated part of `docs/out_of_scope.md` and findings section 11 (125 functions, 4,781 bytes,
   29 virtual functions; INT3 fill) would take the new numbers.
 
-What was not done: no link, launch or eh_check run with the v2 files. The island prediction comes from reading
-`gen_code.py`.
+What was not done here: no link, launch or eh_check run with the v2 files. The island prediction comes from reading
+`gen_code.py`. The switch below did all three.
 
 ## Recommendation
+
+**Done 2026-11-04**, as written here: "The switch, measured" below has the results.
 
 Switch after the current link-rules work lands. Not sooner, because one thing the link reads does change: three code
 islands. The link-rules session owns `tools/link.py` and the link folder, and a switch needs a link run. Do it as one
@@ -256,20 +265,114 @@ It is not urgent: the A1.3 inventory is right apart from eight thunks it took fo
 worth more to the static checks than to the inventory: RTTI for 3,269 vftables, the EH tables and their funclets,
 and virtual functions as functions. It is also what `analyze_image.ps1` now makes by default.
 
+## The switch, measured (2026-11-04)
+
+The four steps above, done on branch `claude/a1-ghidra-switch-f9987e`: the inventory regenerated from the v2 export,
+one link, one boot, and the three static checks that read the inventory rerun against the new relink. Every
+prediction of this document held. The link moved more than predicted, in which copy of identical code link.exe
+keeps and the layout behind it (below).
+
+**The inventory** (steps 1 and 2). `tools/out/ghidra_functions.json` is the v2 export now; the A1.3 files are kept
+beside it as `tools/out/*_a13.json` (gitignored like the rest). `analyze_image.ps1` still writes its export as
+`ghidra_functions_v2.json`, which `out_of_scope.py` does not read: its default output name is being changed to
+`ghidra_functions.json` on the kit-trial branch (`claude/a4-kit-trial-6aa6e8`, with `docs/rebuild.md` step 6), and
+until then `docs/out_of_scope.md`'s re-running steps copy the file.
+
+- Controls: in this worktree the A1.3 export reproduces the link's `out_of_scope.json` byte for byte (1e33ebb9...);
+  the first v2 run equals `out_of_scope_v2.json` above (0b7e545d...); `eh_check.json` made from the v2 inventory
+  equals A1.3's byte for byte (a5df44be..., 470 units); the second `out_of_scope.py` run equals the first.
+- Item by item, 10,634 items become 10,639: 10,631 identical in every field, 3 changed and 5 added, all of class
+  `unknown`, exactly the three rows of the table above; none removed. Unlisted game code 125 items / 4,781 bytes
+  becomes 130 / 4,741 (34 virtual functions instead of 29), INT3 fill 488,224 becomes 488,264, and three rows of
+  `ranges_16_or_more` read "2, 2 and 4 virtual functions". Every other summary key and table is identical.
+- The A1.4 survey (`tools/undefined_symbols.py`) against a control run on the A1.3 inventory with today's objects:
+  exactly the three names predicted move from `interior-code` to `unlisted` (0x00d63440, 0x00e012d0, 0x00e012e0).
+  `interior-code` goes from 38 names at 27 addresses to 35 at 24, `unlisted` from 245 at 53 to 248 at 56.
+  `docs/undefined_symbols.md` was last generated at 8d79337, so its regeneration also carries what changed since, not
+  the switch: 174,379 names (was 174,378: `__imp__BinkPause@8`), interior hazards 95 (109), names the libraries
+  resolve 263 (271), and no import name a library resolves to another function than its slot (12; the clone's
+  import-name patch).
+
+**The link** (step 3). `python tools/link.py`: 0 unresolved, 0 LNK2005, the one LNK4078 as before. link.py's own
+checks are identical (the headers, the entry point, 271 imports, the TLS template equal to the original's 708 bytes),
+and so is `tools/check_inittab.py` (61,684 slots, 17,741 entries, every one a function start). `globals.obj`,
+`aliases.obj`, `link_globals_map.json` and `link_rtti.json` are byte-identical to the final relink's.
+
+- The code islands moved exactly as predicted: 1,993 items become 1,996, 1,384 islands 1,387, 87,977 bytes 87,921,
+  2,615 rel32 fixups 2,613; the 2,011 exports are the same. The islands of 24, 24 and 56 bytes became six of 8, and
+  the thunks at 0x00e012b0 and 0x00e012e0 dropped out, since nothing binds them. The debt line "unlisted game
+  functions" reads 92 items, 4,194 bytes, 89 islands (it read 89, 4,250 and 86).
+- Beyond the prediction, the map. Its public names are the same set (the two thunks never had a name: the 56-byte
+  island exported `_fnv_code_00e012c0` and `_fnv_code_00e012d0` only). But 3,260 static symbols are now named from
+  another object's copy, 84 publics sit at another distance from the next public, and section groups changed size:
+  `.text` by -18 bytes and the islands by -56 (the section by -48, 11,762,873 bytes now 11,762,825: alignment takes
+  the rest), `.rdata` by -16 and `.xdata$x` by +8 (the section 1,872,290, now 1,872,282). `WinMain` is at
+  0x00751580, was 0x007516c0. The names and the spacing read as link.exe's identical-COMDAT folding (`/OPT:ICF`, one
+  of link.py's options) keeping other members of groups of identical copies: `__matherr`, `___init_dummy`,
+  `___init_collate` and four more share one address in both maps, and the four `?CB1030ToLower@@YADD@Z` of
+  `blk_00ca0000_o2.obj` are now those of its `_gs_ehsc_nogs_noehsc_variant` twin. Folding merges only sections with
+  the same bytes and relocations, so there what moved is which copy carries the name, and the layout behind it, not
+  the code. The `.xdata$x` +8 has no explanation yet.
+- Controls: a second v2 link (into `C:\fnv-toolchain\link\control_v2b`) gives the same map, and today's link.py on
+  the A1.3 inventory (`control_a13`) gives the final relink's map exactly, and its `code.obj` byte for byte (both
+  folders were deleted once compared: they held executables). The link is deterministic, and every move above comes
+  from the new `code.obj`. That link.exe's choice of a representative
+  depends on the list of sections is how this reads; it was not traced inside link.exe.
+
+**The boot** (step 4), launch 106 (`docs/link.md`, "Launches"): `tools/launch_probe.py --no-debugger --windowed
+--seconds 120`, with one picture at 90 s. The picture shows the main menu (Continue, New, Load, Settings, Credits,
+Downloadable Content, Quit); the game was alive at the time limit, its window in front, 0 exceptions; your files
+as they were.
+
+**The checks** (step 5). The relink is snapshotted in `C:\fnv-toolchain\image_diff\snapshot_v2\` (SHA-256
+eb216714..., the layout of `snapshot_rules`, with a `SNAPSHOT.txt`). Each check ran by its own command with
+`--snapshot` pointed there, into `tools/out/image_diff_<method>_v2.json`; no tool was edited. W1 reads the snapshot's
+copy of the inventory, W5 and W8 the checkout's `tools/out/out_of_scope.json`: the same v2 file. Before is the final
+acceptance on `snapshot_rules` (`docs/rebuild.md` section 5, "after rules"):
+
+| check | before: stop, debt, note, OK | after: stop, debt, note, OK | every item that moved |
+|---|---|---|---|
+| W1 reloc | 4, 279, 7,642, 140,651 | 4, 279, 7,642, 140,654 | the islands: 0x00e012b0's (56 B) gone; 0x00cafeb0, 0x00d63440, 0x00e012c0 and 0x00e012d0 added, 0x00cafea0 and 0x00d63430 at 8 B, all OK. Three data items reach to another relink extent, their verdicts unchanged (0x01140cb0 and 0x0117327c notes, 0x01170384 OK) |
+| W5 bytes | 6, 12, 6,948, 167,320 | 6, 12, 6,946, 167,327 | the same islands, OK. The decomp's own adjustor thunks now stand for 0x00e012b0 and 0x00e012e0 (`??_EFUN_00e49f40@@W7AEPAXI@Z`, `??_EFUN_00e49f40@@WBE@AEPAXI@Z`, OK). `hkpCollisionFilterList`'s two vftables (0x010e90b0, 0x010e90dc) go from note to OK: their first slot "reaches" that thunk "instead of the placement" the 56-byte island had made |
+| W8 reach (W3's export) | 0, 146, 250, 85,288 | 0, 146, 248, 85,295 | the same islands and thunks (5 added, 3 at 8 B; 0x00e012b0 and 0x00e012e0 now "twin", the relink's own equivalent); the two vftables from note to OK, "every slot the same". 53 debt rows (vftables of classes without RTTI) name another class: W8's pick among the names of identical vftables, which also differs between two runs on one snapshot (below) |
+| W8 reach (`--ghidra-export none`) | 0, 146, 250, 85,288 (A1.3's `ghidra_functions.json` and inventory) | 0, 146, 248, 85,295 (the v2 export) | the same items as the row above (54 debt rows name another class) |
+
+- W8 `--ghidra-export none` is the one check that reads `tools/out/ghidra_functions.json` itself. With the v2 file it
+  reaches exactly the verdicts of W8 on W3's export (the same graph, decode and counts; 49 debt rows name another of
+  the identical vftables). Its output labels the source "A1.3 tools/out/ghidra_functions.json" whatever the file
+  holds: the tool's own text. The before of that row is a run of this branch on `snapshot_rules` with the A1.3
+  copies (a wrapper pointing reach.py's `tools_out()` at them); the final acceptance ran W8 on W3's export only.
+- No stop moved. The two notes that went are the cost of the A1.3 cut: the 56-byte island copied the thunks at
+  0x00e012b0 and 0x00e012e0, which nothing bound because the vftables' owner (an object, by rule 2) has its own, so
+  W5 and W8 saw the slots reach the "wrong" copy. With v2 there is no second copy.
+- `docs/rebuild.md` section 5's other checks (W2, W3, W4, W6, W7) were not rerun; their "after rules" column is
+  `snapshot_rules`'.
+
 ## Reproducing, and where the files are
 
 ```
 powershell -File tools\ghidra\analyze_image.ps1 -MaxCpu 8 -HeapSize 8G      # ~20 min; re-export only if the project exists
 python tools/out_of_scope.py --ghidra tools/out/ghidra_functions_v2.json --eh-check <checkout>/tools/out/eh_check.json --out tools/out/out_of_scope_v2.json
-python tools/ghidra/diff_analyses.py --old-ghidra <checkout>/tools/out/ghidra_functions.json \
+python tools/ghidra/diff_analyses.py --old-ghidra <checkout>/tools/out/ghidra_functions_a13.json \
     --old-bodies C:/fnv-toolchain/ghidra_relink/export/original_fnv/functions.tsv \
     --new-bodies C:/fnv-toolchain/ghidra_v2/export/functions.tsv \
     --reference-bodies C:/fnv-toolchain/ghidra_relink/export/original/functions.tsv \
-    --old-scope <checkout>/tools/out/out_of_scope.json --islands <checkout>/tools/out/code_islands.json
+    --old-scope <checkout>/tools/out/out_of_scope_a13.json --islands <checkout>/tools/out/code_islands_a13.json
 ```
+
+(`<checkout>` is a checkout whose `tools/out` holds the A1.3 files. Where the switch below was made, they carry the
+`_a13` names used here; where it was not, they are still `ghidra_functions.json`, `out_of_scope.json` and
+`code_islands.json`. `diff_analyses.py`'s own defaults read `ghidra_functions.json` as the old export, so after the
+switch they would compare v2 with itself.)
 
 - Project: `C:\fnv-toolchain\ghidra_v2\fnv`. `ghidra_export.java`'s files are in `C:\fnv-toolchain\ghidra_v2\export\`,
   and copies of the three JSON files below are in `C:\fnv-toolchain\ghidra_v2\out\`. All of it is outside every
   repository, being layout and names derived from the owner's image.
 - `tools/out/ghidra_functions_v2.json`, `tools/out/out_of_scope_v2.json` and `tools/out/ghidra_reanalysis_diff_v2.json`
   are in this branch's worktree (gitignored). The A1.3 files beside them are untouched.
+- The switch (branch `claude/a1-ghidra-switch-f9987e`, all gitignored or outside the repository):
+  `tools/out/ghidra_functions.json` is the v2 export, the A1.3 files are `tools/out/*_a13.json`, and the v2 link's
+  outputs are kept as `*_v2.json` too; the checks wrote `tools/out/image_diff_{reloc,bytes,reach,reach_none}_v2.json`
+  and the before of W8 `none` `image_diff_reach_none_a13_rules.json`. The relink is snapshotted in
+  `C:\fnv-toolchain\image_diff\snapshot_v2`; the two control links (`C:\fnv-toolchain\link\control_v2b` and
+  `control_a13`) were deleted once compared.

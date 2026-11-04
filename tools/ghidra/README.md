@@ -6,9 +6,11 @@ relocations and tables. Whatever is still unexplained is cut at Ghidra's functio
 Ghidra made of it (a Function ID name, how many bytes it disassembled as code). These scripts make that analysis and
 export it as `tools/out/ghidra_functions*.json`.
 
-The link never reads the Ghidra export. It reads `tools/out/out_of_scope.json`, which `out_of_scope.py` wrote from the
-A1.3 export `tools/out/ghidra_functions.json`. `docs/ghidra_reanalysis.md` says what the analysis described here would
-change there.
+The link never reads the Ghidra export. It reads `tools/out/out_of_scope.json`, which `out_of_scope.py` writes from
+`tools/out/ghidra_functions.json`. Since 2026-11-04 that is the export of the analysis described here; the A1.3
+export, made without the Microsoft analyzers, is kept as `tools/out/ghidra_functions_a13.json`.
+`docs/ghidra_reanalysis.md` says what the switch changed: three items of the inventory, re-cut into eight adjustor
+thunks.
 
 | file | what it does |
 |---|---|
@@ -40,7 +42,8 @@ its compiler is Visual Studio. A second run that was interrupted leaves an impor
 project, and a later re-export of it would otherwise look like an analysis.
 
 Two folders are records and the script refuses to open them: `C:\fnv-toolchain\ghidra` (the A1.3 analysis, the source
-of `tools\out\ghidra_functions.json`) and `C:\fnv-toolchain\ghidra_relink` (the static check's analyses,
+of `tools\out\ghidra_functions_a13.json`, which was `ghidra_functions.json` until the switch) and
+`C:\fnv-toolchain\ghidra_relink` (the static check's analyses,
 `tools/image_diff/ghidra_run.py`). Even a read-only open may write to a project's folder (Ghidra locks a project
 while it has it open), so these are never opened at all. To re-export one, copy `fnv.gpr` and `fnv.rep` elsewhere and
 pass that folder as `-ProjectDir`.

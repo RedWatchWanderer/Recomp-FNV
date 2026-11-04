@@ -222,15 +222,18 @@ everything below except `.text` is exactly what Steam ships.
 ## 11. What `.text` holds beyond the recipe, and what provides it (Track A1.3)
 
 From `tools/out_of_scope.py` (library matching, EH/initialiser walks, Ghidra boundaries) and `tools/eh_check.py`
-(compiles the units that own unlisted EH code). The Ghidra analysis used here (project `fnv`,
-`tools/out/ghidra_functions.json`) ran with the compiler unknown, because the plain image keeps the Steam wrapper's
-header. So it ran without Ghidra's RTTI, exception-handling and TEB analyzers: 0 vftables, 2 funclets.
-`docs/image_diff/ghidra.md` re-analysed both images with the compiler set to Visual Studio. Full tables, one row per range and per library member, are in
-`docs/out_of_scope.md`; per-item detail is in `tools/out/out_of_scope.json` (gitignored).
+(compiles the units that own unlisted EH code). The first Ghidra analysis (project `fnv`) ran with the compiler
+unknown, because the plain image keeps the Steam wrapper's header. So it ran without Ghidra's RTTI,
+exception-handling and TEB analyzers: 0 vftables, 2 funclets. `docs/image_diff/ghidra.md` re-analysed both images
+with the compiler set to Visual Studio, and since 2026-11-04 the inventory uses that analysis of the original
+(project `ghidra_v2`, `tools/out/ghidra_functions.json`): its vftable slots cut three runs of adjustor thunks that the
+first analysis took for one function each, and nothing else moves (`docs/ghidra_reanalysis.md`). Full tables, one row
+per range and per library member, are in `docs/out_of_scope.md`; per-item detail is in
+`tools/out/out_of_scope.json` (gitignored).
 
 - Recipe functions cover 11,458,056 bytes of `.text`. The 1,954 listed EH tails cover 128,322 distinct bytes;
   their sizes sum to 138,526 because neighbouring tails overlap. That leaves **854,593 unlisted bytes** in 67,644
-  ranges: 488,224 bytes of INT3 fill and 366,369 bytes of items, every one attributed.
+  ranges: 488,264 bytes of INT3 fill and 366,329 bytes of items, every one attributed.
 - **Runtime, 146,453 bytes**: 702 sections of 318 members (`libcmt.lib` 303, `libcpmt.lib` 15), each
   byte-identical to the stock SP1 library with every relocation consistent. They sit at 0x00ec3093..0x00ee6d86,
   libcpmt first. That span holds nothing else apart from 11 WSOCK32 import thunks and two recipe functions that
@@ -259,9 +262,10 @@ header. So it ran without Ghidra's RTTI, exception-handling and TEB analyzers: 0
     `nvapi_QueryInterface` strings.
   - DirectInput's predefined data formats (`dinput8.lib`): `c_dfDIMouse2`, `c_dfDIKeyboard` and
     `c_dfDIJoystick`, 4,976 bytes of data that the library puts in `.text`.
-- **Unlisted game code, 125 functions (4,781 bytes)**: 83 are called from recipe code, 29 are virtual functions
-  reached through vftables, and 4 are referenced only from `.data`. The recipe also lists 47 import thunks and 5
-  NVAPI stubs as ordinary 6-byte functions.
+- **Unlisted game code, 130 functions (4,741 bytes)**: 83 are called from recipe code, 34 are virtual functions
+  reached through vftables (8 of them adjustor thunks of `hkpCharacterProxy`, `hkpWorldMemoryViewer` and
+  `hkpCollisionFilterList`: `sub ecx, N; jmp`), and 4 are referenced only from `.data`. The recipe also lists 47
+  import thunks and 5 NVAPI stubs as ordinary 6-byte functions.
 - **Entry point (resolves §10)**: libcmt's `_WinMainCRTStartup` (`wincrt0.obj`) is at **0x00ecc4db**. It calls
   `__tmainCRTStartup` (0x00ecc35d), which calls `WinMain` at 0x0086a850 (`?FUN_0086a850@@YGHIIII@Z` in
   `src/fallout/misc/main.cpp`). The Steam wrapper is SteamStub 2.x for x86. Its 868-byte header at 0x0140b214 is
@@ -391,8 +395,9 @@ From `tools/link.py` (details, the table per step and the debt in `docs/link.md`
   hardware check, which sends it to `FalloutNVLauncher.exe` (the original, run the same way, passes it). Eleven
   launches each found one of the hazards above; `docs/link.md` has the table. *Erratum (milestone 2): the original
   run that way never got past its Steam stub, so it passed nothing; the hardware check itself was right (§14).*
-- **Debt**: 87,977 bytes of code (1,993 items: initialisers, destructors, EH, 89 small functions) come from your
-  image through `code.obj`, and 6,102 more data names through `globals.obj`; `tools/out/code_islands.json` lists them.
+- **Debt**: 87,921 bytes of code (1,996 items: initialisers, destructors, EH, 92 small functions; 87,977, 1,993 and
+  89 before the inventory's switch to the redone Ghidra analysis, `docs/ghidra_reanalysis.md`) come from your image
+  through `code.obj`, and 6,102 more data names through `globals.obj`; `tools/out/code_islands.json` lists them.
 - **Reached**: 65,794 of the 68,657 listed addresses (10.80 of 11.46 MB) are placed in the image by their own symbol
   (link.py counts 65,795 of 68,655). The rest are not reachable from WinMain, the initialiser table or the runtime in
   the relink, and 2,799 of the 2,860 link.py misses the original cannot reach either (`docs/image_diff/compiled.md`).

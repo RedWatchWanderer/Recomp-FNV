@@ -11,17 +11,18 @@ This file holds addresses, sizes, names and attributions only: no bytes and no d
 
 ## The answer
 
-Numbers from the 2026-11-03 run; the generated Totals table below is the authoritative copy.
+Numbers from the 2026-11-04 run, the first with the Ghidra analysis redone with the Microsoft analyzers
+(`docs/ghidra_reanalysis.md`); the generated Totals table below is the authoritative copy.
 
 | what | bytes | of `.text` | provided in a relink by |
 |---|---:|---:|---|
-| INT3 fill between functions | 488,224 | 3.92% | the linker (16-byte section alignment) |
+| INT3 fill between functions | 488,264 | 3.92% | the linker (16-byte section alignment) |
 | C/C++ runtime: `libcmt.lib` (303 members) and `libcpmt.lib` (15) | 146,453 | 1.18% | the same members of the SP1 libraries |
 | EH funclets and stubs of recipe functions that their unit already compiles, matching | 122,691 | 0.99% | already provided: the parent's unit emits them |
 | EH of recipe functions that the unit compiles differently | 11,447 | 0.09% | the parent's unit, once it matches |
 | dynamic initialisers, atexit destructors and their EH | 73,548 | 0.59% | nothing yet (8,480 bytes compile, but differently) |
 | third-party static code: NVAPI stubs, DirectInput data formats | 7,278 | 0.06% | `nvapi.lib`, `dinput8.lib` (not in the VC++ toolchain) |
-| game functions the recipe does not list, and their EH | 4,886 | 0.04% | nothing yet (125 functions) |
+| game functions the recipe does not list, and their EH | 4,846 | 0.04% | nothing yet (130 functions) |
 | import thunks | 66 | | the linker, from `wsock32.lib` |
 
 What stands out:
@@ -36,7 +37,7 @@ What stands out:
   (`tools/eh_check.py`) shows they already emit 7,394 of the 8,138 unlisted pieces byte for byte. Nothing is absent
   from the objects; 744 pieces differ.
 - **What has no matching provider yet is small**: 534 dynamic initialisers, 286 atexit destructors, 476 EH
-  pieces of unlisted parents and 125 unlisted game functions, about 78 KB in all.
+  pieces of unlisted parents and 130 unlisted game functions, about 78 KB in all.
 - **Some recipe names point at the wrong code.** For example, the recipe binds `_memmove` to libcmt's memcpy and
   `operator new`/`delete` to the game's own allocator. A relink resolves those names differently from the
   original (section "Recipe names a relink would resolve differently").
@@ -93,7 +94,9 @@ that placed it.
    `eh_check.py` also compares each `.text$yd` section a listed initialiser references. All 73 destructors that
    listed initialisers register are compiled by those units, but differently. For example, the 71 registered by
    `setting_eh_initializers.cpp` compile to 15 bytes where the original inlines a 117-byte destructor.
-6. **What is left** is cut at Ghidra's function entries (`tools/ghidra/analyze_image.ps1`). Each piece is
+6. **What is left** is cut at Ghidra's function entries (`tools/ghidra/analyze_image.ps1`; since 2026-11-04 its
+   analysis with the RTTI, exception-handling and TEB analyzers, whose vftable slots cut three runs of adjustor
+   thunks the first analysis took for one function each, `docs/ghidra_reanalysis.md`). Each piece is
    described by what reaches its first byte: base relocations, rel32 calls and jumps (a scan of `.text`), and
    vftables, named through their RTTI complete-object locators. Ghidra's Function ID names are recorded as hints
    only. They are unreliable on this image: MFC and ConcRT names on game code, many `FID_conflict`s.
@@ -141,7 +144,7 @@ else runs first. `out_of_scope.py` repeats this decode on every run (summary `st
 - **EH**: 7,394 unlisted pieces come for free with their units' objects; 744 differ, listed per unit in
   `tools/out/eh_check.json`. They are matching work, not link work, and the recipe could list them as `eh_tails`.
 - **No source yet**: the 534 initialisers, 213 of the destructors, the 476 EH pieces of unlisted parents and the
-  125 unlisted functions need new code: generated units like `src/generated/global_object_initializers.cpp`, or
+  130 unlisted functions need new code: generated units like `src/generated/global_object_initializers.cpp`, or
   ordinary decompilation. Until then, a relink could carry them only as bytes copied from the user's own image at
   build time (the approach plan A1.4 option b proposes for data), never committed.
 - **For A1.4**: the C++ initialiser table has 17,728 entries in 51,143 slots. The rest are zero, in runs of about
@@ -158,10 +161,12 @@ else runs first. `out_of_scope.py` repeats this decode on every run (summary `st
 
 ## Re-running
 
-From the project root, in order (the first step is only needed once; the project lives in `C:\fnv-toolchain\ghidra`):
+From the project root, in order (the first two steps are only needed once; the project lives in
+`C:\fnv-toolchain\ghidra_v2`):
 
-    powershell -File tools\ghidra\analyze_image.ps1          # 13 min: Ghidra import + analysis + export
-    python tools\out_of_scope.py                              # 40 s: attribution -> tools/out/out_of_scope.json
+    powershell -File tools\ghidra\analyze_image.ps1 -MaxCpu 8 -HeapSize 8G   # 18 min: two headless runs + export
+    copy tools\out\ghidra_functions_v2.json tools\out\ghidra_functions.json   # the export out_of_scope.py reads
+    python tools\out_of_scope.py                              # 45 s: attribution -> tools/out/out_of_scope.json
     python tools\eh_check.py                                  # 30 s: compile the EH parents' units
     python tools\out_of_scope.py --doc docs\out_of_scope.md   # again, with the compile verdicts; rewrites the tables
 
@@ -189,8 +194,8 @@ All counts are for `.text` 0x00401000..0x00fde58b minus every recipe function an
 | dynamic initializers (`.text$yc`) | 534 | 51,682 | nothing yet: compiler-generated initialisers of globals no unit defines |
 | atexit destructors registered by listed initializers, compiled by their unit but different | 73 | 8,480 | the registering unit, once it matches |
 | atexit destructors registered by unlisted initializers | 213 | 6,229 | nothing yet (as their initializers) |
-| unlisted code | 125 | 4,781 | nothing yet: game code the recipe does not list (table below) |
-| INT3 fill between items | | 488,224 | the linker (section alignment) |
+| unlisted code | 130 | 4,741 | nothing yet: game code the recipe does not list (table below) |
+| INT3 fill between items | | 488,264 | the linker (section alignment) |
 | **all unlisted bytes** | | **854,593** | |
 
 ### Library code
@@ -250,16 +255,16 @@ Placements: 702; 199 more sections are identical copies (a COMDAT that several m
 | 0x00b8ffe0 | 0x00b8fff0 | 16 | unlisted code 8 B (1 referenced from .rdata); INT3 fill 8 B |
 | 0x00b91670 | 0x00b91680 | 16 | unlisted code 8 B (1 referenced from .rdata); INT3 fill 8 B |
 | 0x00b94270 | 0x00b94280 | 16 | unlisted code 8 B (1 referenced from .rdata); INT3 fill 8 B |
-| 0x00cafe9e | 0x00cafec0 | 34 | unlisted code 24 B (1 virtual function (vftable)); INT3 fill 10 B |
+| 0x00cafe9e | 0x00cafec0 | 34 | unlisted code 16 B (2 virtual function (vftable)); INT3 fill 18 B |
 | 0x00cb26dc | 0x00cb2700 | 36 | unlisted code 18 B (1 called from recipe code); INT3 fill 18 B |
 | 0x00cd06cd | 0x00cd06e0 | 19 | unlisted code 10 B (1 virtual function (vftable)); INT3 fill 9 B |
 | 0x00cf868a | 0x00cf86d0 | 70 | unlisted code 59 B (1 called from recipe code); INT3 fill 11 B |
-| 0x00d63426 | 0x00d63450 | 42 | unlisted code 24 B (1 virtual function (vftable)); INT3 fill 18 B |
+| 0x00d63426 | 0x00d63450 | 42 | unlisted code 16 B (2 virtual function (vftable)); INT3 fill 26 B |
 | 0x00d68218 | 0x00d68230 | 24 | unlisted code 8 B (1 virtual function (vftable)); INT3 fill 16 B |
 | 0x00d9651c | 0x00d96530 | 20 | unlisted code 1 B (1 no references); INT3 fill 19 B |
 | 0x00df8938 | 0x00df8950 | 24 | unlisted code 8 B (1 virtual function (vftable)); INT3 fill 16 B |
 | 0x00dfddb0 | 0x00dfddc0 | 16 | unlisted code 1 B (1 referenced from .data); INT3 fill 15 B |
-| 0x00e012a1 | 0x00e012f0 | 79 | unlisted code 56 B (1 virtual function (vftable)); INT3 fill 23 B |
+| 0x00e012a1 | 0x00e012f0 | 79 | unlisted code 32 B (4 virtual function (vftable)); INT3 fill 47 B |
 | 0x00e2abd1 | 0x00e2abf0 | 31 | unlisted code 1 B (1 no references); INT3 fill 30 B |
 | 0x00e2df0f | 0x00e2df20 | 17 | unlisted code 8 B (1 virtual function (vftable)); INT3 fill 9 B |
 | 0x00e3dc3e | 0x00e3dc50 | 18 | unlisted code 8 B (1 virtual function (vftable)); INT3 fill 10 B |
@@ -940,7 +945,7 @@ One row per object the original link pulled from a library, in the order it sits
 | `libcmt.lib(mbschr.obj)` | 2 | 211 | .text 0x00ee6c70..0x00ee6d43 |
 | `libcpmt.lib(wclog.obj)` | 2 | 41 | .text$yc 0x00fc78de..0x00fc78fd, .text$yd 0x00fde56d..0x00fde577 |
 
-### Unlisted code (125 items, 4,781 bytes)
+### Unlisted code (130 items, 4,741 bytes)
 
 Code that no recipe unit compiles and no library provides: game functions the decomp has not listed. "References" counts base relocations and rel32 branches that reach the item's first byte, by where they come from.
 
@@ -1013,16 +1018,21 @@ Code that no recipe unit compiles and no library provides: game functions the de
 | 0x00b8ffe0 | 8 | referenced from .rdata | .rdata 1 | - |
 | 0x00b91670 | 8 | referenced from .rdata | .rdata 1 | - |
 | 0x00b94270 | 8 | referenced from .rdata | .rdata 1 | - |
-| 0x00cafea0 | 24 | virtual function (vftable) | .rdata vftable .?AVhkpCharacterProxy@@ 1 | - |
+| 0x00cafea0 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpCharacterProxy@@ 1 | - |
+| 0x00cafeb0 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpCharacterProxy@@ 1 | - |
 | 0x00cb26e0 | 18 | called from recipe code | src/havok/common/base/math/util/hkmathutil.cpp 2, src/havok/animation/ragdoll/instance/hkaragdollinstance_gs_ehsc_nogs_noehsc_variant.cpp 2, src/havok/physics/dynamics/constraint/chain/powered/hkppoweredchaindata_gs_ehsc_nogs_noehsc_variant.cpp 2 | - |
 | 0x00cd06d0 | 10 | virtual function (vftable) | .rdata vftable .?AVhkFreeListMemorySystem@@ 1 | - |
 | 0x00cf8690 | 59 | called from recipe code | src/havok/physics/collide/agent3/collectioncollection3/hkpcollectioncollectionagent3.cpp 2, src/havok/physics/collide/util/kdtree/mediator/hkpcollidablemediator_gs_ehsc_nogs_noehsc_variant.cpp 1 | - |
-| 0x00d63430 | 24 | virtual function (vftable) | .rdata vftable .?AVhkpWorldMemoryViewer@@ 1 | - |
+| 0x00d63430 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpWorldMemoryViewer@@ 1 | - |
+| 0x00d63440 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpWorldMemoryViewer@@ 1 | - |
 | 0x00d68220 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpToiCountViewer@@ 1 | - |
 | 0x00d96520 | 1 | no references | - | - |
 | 0x00df8940 | 8 | virtual function (vftable) | .rdata vftable .?AVhkCpuWorldRayCastCollector@@ 1 | - |
 | 0x00dfddb0 | 1 | referenced from .data | .data 1 | - |
-| 0x00e012b0 | 56 | virtual function (vftable) | .rdata vftable .?AVhkpCollisionFilterList@@ 1 | - |
+| 0x00e012b0 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpCollisionFilterList@@ 1 | - |
+| 0x00e012c0 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpCollisionFilterList@@ 1 | - |
+| 0x00e012d0 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpCollisionFilterList@@ 1 | - |
+| 0x00e012e0 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpCollisionFilterList@@ 1 | - |
 | 0x00e2abe0 | 1 | no references | - | - |
 | 0x00e2df10 | 8 | virtual function (vftable) | .rdata vftable .?AVhkMemoryResourceHandle@@ 1 | - |
 | 0x00e3dc40 | 8 | virtual function (vftable) | .rdata vftable .?AVhkpCompressedMeshShape@@ 1 | - |
