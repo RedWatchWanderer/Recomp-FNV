@@ -67,13 +67,16 @@ item ends at the next start: 31,792 items. `.tls` (the 709-byte template; each t
 
 **Where the relink has each item** (`Relink.locate`), in this order:
 
-1. the C++ runtime's own storage, for the state the original keeps at addresses its game code also names: libcpmt's
-   `std::_Init_locks` lock array and count (original 0x0126fb30-0x0126fb94, relink 0x011541e8: found by pairing the
-   relocated references of the same constructor in both images), locale0.obj's `_Clocptr`, `_Id_cnt` and facet ids
-   (0x0126fb9c-0x0126fbc0, relink 0x01154020: the library's names in the map), cout.obj's
-   `_Facetptr<ctype<char>>::_Psave` (0x011f6d90, relink 0x011540a8). globals.obj also has copies at those addresses,
-   which no relink instruction names. Two dwords of that region (0x0126fb94, 0x0126fb98) have no identified storage in
-   the relink: "library-owned, no storage", reported OK with a note;
+1. the C and C++ runtime's own storage, for the state the original keeps at addresses its game code also names:
+   libcmt's `_locktable` (original 0x011c28a8, relink 0x011074f8), its preallocated critical sections (0x012705c0,
+   relink 0x01153ce0) and `__crtheap` (0x012705bc, relink 0x0115398c), found by pairing the relocated references of
+   `__mtinitlocks` in both images (the same library code; a reference to `_locktable` + 0x120 is the loop's end, not
+   the next variable); libcpmt's `std::_Init_locks` lock array and count (0x0126fb30-0x0126fb94, relink 0x011541e8:
+   the references of its constructor), locale0.obj's `_Clocptr`, `_Id_cnt` and facet ids (0x0126fb9c-0x0126fbc0,
+   relink 0x01154020: the library's names in the map), cout.obj's `_Facetptr<ctype<char>>::_Psave` (0x011f6d90,
+   relink 0x011540a8). globals.obj also has copies at the libcpmt addresses, which no relink instruction names. Two
+   dwords of that region (0x0126fb94, 0x0126fb98) have no identified storage in the relink: "library-owned, no
+   storage", reported OK with a note;
 2. globals.obj's islands, which keep the original's bytes and layout from end to end and cover 948 KB of the 978 KB:
    an offset inside one is the same offset in the relink;
 3. a name of the link map that stands for the original address, over the smaller of the original item's extent and
@@ -83,7 +86,7 @@ item ends at the next start: 31,792 items. `.tls` (the 709-byte template; each t
    Where the two islands keep the original's distance, an item is compared on across the gap (and one that starts in
    a gap is compared there), because code that walks the original's layout reads that padding at exactly that offset.
 
-903 items have no relink storage at all and are counted, not compared.
+899 items have no relink storage at all and are counted, not compared.
 
 **Fields.** A field is a dword at a 4-aligned address (where the compiler puts every pointer and int), the bytes
 around them, and a dword wherever the original relocates an unaligned one. Each side's value is classed by what it is
@@ -134,11 +137,11 @@ different between them.
 
 | point | runs (original, relink) | items compared | fields | masked by the original's runs | of them only by a 3rd/4th run | varying in the relink only | items differing | fields differing |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| p1 InitStartMenu | 4, 4 | 30,887 | 238,511 | 707 | 30 | 0 | 27 | 48 |
-| p2 Goodsprings loaded | 3, 2 | 30,887 | 238,511 | 881 | 53 | 51 | 84 | 594 |
-| p3 after `save` | 2, 2 | 30,887 | 238,511 | 990 | - | 151 | 68 | 857 |
-| p2 your save loaded | 3, 2 | 30,887 | 238,511 | 828 | 18 | 28 | 66 | 232 |
-| p3 your save saved again | 3, 2 | 30,887 | 238,511 | 924 | 15 | 41 | 55 | 215 |
+| p1 InitStartMenu | 4, 4 | 30,891 | 238,668 | 707 | 30 | 0 | 27 | 48 |
+| p2 Goodsprings loaded | 3, 2 | 30,891 | 238,668 | 881 | 53 | 51 | 84 | 594 |
+| p3 after `save` | 2, 2 | 30,891 | 238,668 | 990 | - | 151 | 68 | 857 |
+| p2 your save loaded | 3, 2 | 30,891 | 238,668 | 828 | 18 | 28 | 66 | 232 |
+| p3 your save saved again | 3, 2 | 30,891 | 238,668 | 924 | 15 | 41 | 55 | 215 |
 
 (The masks here are slightly smaller than the gate's at p1: the same rule over fewer bytes, since an item is compared
 only as far as the relink has storage for it.) By kind, the differing fields are at p1 44 of a kind mismatch (an
@@ -146,7 +149,8 @@ address or a number on one side, null on the other), 2 numbers, 2 pointers to ot
 (266, 455) and floats that happen to lie where a DLL is mapped (157, 154), then kind mismatches (169, 243).
 
 Over all points, **100 items are class E (13 stop, 87 note)**, 21 save elements are class E (stage 3), **9 import
-slots are class D**, no item is class A, and 31,060 items are OK (the library's own storage included):
+slots are class D**, no item is class A, and 31,064 items are OK (12 of them compared at the runtime library's own
+storage, 2 library-owned with none):
 
 | category | items | stop | what | suggested link rule |
 |---|---:|---:|---|---|
@@ -157,9 +161,10 @@ slots are class D**, no item is class A, and 31,060 items are OK (the library's 
 | library | 2 | 0 | at the library's own storage: the facet-id counter and `ctype<wchar_t>::id`, one more id handed out, for that second `wcout` | the same |
 | play state | 73 | 5 | equal at p1, different once the game runs: counts (the stops), shader constants, caches, scratch buffers | none: follow a stop if a later failure leads there |
 
-Every runtime-library item that has storage in the relink compares OK there (the lock array, its count, `_Clocptr`,
-the other facet ids, `_Psave`): the relink's libcpmt has the same state as the original's, apart from the second wide
-stream.
+Every runtime-library item that has storage in the relink compares OK there: libcmt's `_locktable` (its 36 lock
+pointers reach the relink's own critical sections), those critical sections (`lclcritsects`) and `__crtheap`;
+libcpmt's `_Init_locks` lock array and count, `_Clocptr`, the other facet ids and `_Psave`. The relink's runtime has the
+same state as the original's, apart from the second wide stream.
 
 ### The top 20, by severity and differing fields
 
@@ -382,4 +387,4 @@ compares as non-null only, so two objects swapped on the heap look equal. A numb
 range is classed as an address of it (floats such as 1.0 sit where some DLL is mapped); the classes are only used to
 compare like with like. A name's room in the relink is measured to the next name of the map, an upper bound of an
 object's storage, so a decomp variable declared shorter than the room is not seen as class A here. Items with no relink
-storage (903) are counted, not compared.
+storage (899) are counted, not compared.

@@ -76,6 +76,11 @@ SAVE_NAME = 'fnvw6save'
 # both images (std::_Init_locks's constructor: the original's 0x0126fb30 and 0x0126fb90 are the relink's 0x011541e8 and
 # 0x01154248) and by the library's own names in the map (locale0.obj's statics, cout.obj's facet cache).
 LIBRARY_BLOCKS = [
+    # libcmt (the references of __mtinitlocks/__mtinitlocknum in both images; a reference to _locktable + 0x120 is
+    # the loop's end, one past the table, not the variable that follows it)
+    (0x011c28a8, 0x011c29c8, 0x011074f8, 'libcmt mlock.obj: _locktable (36 lock pointers and kinds)'),
+    (0x012705bc, 0x012705c0, 0x0115398c, 'libcmt: __crtheap (the C runtime\'s heap handle)'),
+    (0x012705c0, 0x01270710, 0x01153ce0, 'libcmt mlock.obj: lclcritsects (the preallocated lock CRITICAL_SECTIONs)'),
     (0x0126fb30, 0x0126fb94, 0x011541e8, 'libcpmt xlock.obj: std::_Init_locks lock array and count'),
     (0x0126fb9c, 0x0126fbc0, 0x01154020, 'libcpmt locale0.obj: _Locimp::_Clocptr, locale::id::_Id_cnt, facet ids'),
     (0x011f6d90, 0x011f6d94, 0x011540a8, 'libcpmt cout.obj: _Facetptr<ctype<char> >::_Psave'),
