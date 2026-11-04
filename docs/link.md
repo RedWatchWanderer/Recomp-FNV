@@ -438,10 +438,10 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    the original address plus K, the 74,809 keys and the 14 placeholders, 0 breaks, and every byte of it equals the
    original's but the dwords either image relocates, the fields stage 3b2's code explains and the placeholders' bytes.
    Those fields are the 26,082 rel32 into a placeholder's span, 128 calls through code.obj's runtime-name thunks
-   (placement `operator new` 68, `basic_string`'s members 45), and 12 calls into plain `.text`: objects call d3dx9's and libvorbisfile's functions by
-   their import names, so link.exe's own import thunks answer, where the original calls its thunks at
-   0x00ee6dc8..0x00ee6e4c and 0x00ee81ec..0x00ee81fe (keyed, listed, in their places). Every code pointer among the
-   relocated dwords (26,423) points at the original's target plus K. Without placeholders (`link_m3b1/k11`, the same
+   (placement `operator new` 68, `basic_string`'s members 45), and 12 calls into plain `.text`: objects call d3dx9's
+   and libvorbisfile's functions by their import names, so link.exe's own import thunks answer, where the original
+   calls its thunks at 0x00ee6dc8..0x00ee6e4c and 0x00ee81ec..0x00ee81fe (keyed, listed, in their places). Every code
+   pointer among the relocated dwords (26,423) points at the original's target plus K. Without placeholders (`link_m3b1/k11`, the same
    code: the measured reason for them) the keys fall into 16 runs with 15 breaks, all at stage 3b2's spans (NVAPI 4,
    the runtime 1, DirectInput 2, `.text$x` 1, `.text$yc` 3, `.text$yd` 2) and 2 alignment shifts right behind them,
    and the comparison, made per run of one displacement, cannot see a rel32 whose original target lies in another run
@@ -638,7 +638,8 @@ named from the link map and, where known, the original address it stands for. St
 Launches 1-11 are milestone 1's; 12 on are milestone 2's; 42 on are its second part's (plays: no debugger, a game, a
 save), where the probe also runs the game with no debugger and drives it (below the table). 74-93 measure the link
 rules of the static checks. 106 boots the relink of the inventory on the redone Ghidra analysis
-(`docs/ghidra_reanalysis.md`, "The switch, measured"). 107 and 108 boot milestone 3's stage 3a (step 5).
+(`docs/ghidra_reanalysis.md`, "The switch, measured"). 107 and 108 boot milestone 3's stage 3a (step 5), 109 and 110
+its stage 3b1 (step 6).
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -706,6 +707,8 @@ rules of the static checks. 106 boots the relink of the inventory on the redone 
 | 106 | + the v2 inventory (three islands re-cut into six thunks; `C:\fnv-toolchain\image_diff\snapshot_v2`), no debugger, `--windowed --seconds 120`, with `--shot 90` added for one picture (kept under `C:\fnv-toolchain\link\shots`, outside the repository) | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions; your files as they were | | the switch's one boot |
 | 107 | + milestone 3 stage 3a (`/OPT:NOREF /OPT:NOICF`, the kept set by original address, binding rules 1-7; `C:\fnv-toolchain\image_diff\snapshot_3a`), linked into the link folder after its checkpoint was reproduced (38013e85...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3a's boot |
 | 108 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 187 s (1,549,801 bytes), the game's own exit, code 0, at 193 s; 0 exceptions; your files as they were | | stage 3a's play |
+| 109 | + milestone 3 stage 3b1 (the game's code keyed by original address at original + K, the 14 placeholders; `C:\fnv-toolchain\image_diff\snapshot_3b1`), linked into the link folder after its checkpoint was reproduced (97d47c46...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3b1's boot |
+| 110 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 94 s, the DLC boxes, the walk, the save at 186 s (1,548,638 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3b1's play |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |

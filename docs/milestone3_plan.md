@@ -669,7 +669,8 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   first keyed link]: the 74,809 keys, 68,655 listed functions, 1,989 islands and 4,189 EH parents (in the original's
   order, inversions 0) at their original address plus K; the whole of 0x00401000..0x00fde58b (12,440,971 bytes, the
   original's `.text`) equal outside the relocated dwords, 3b2's own fields (rel32 into the placeholders' spans 26,082,
-  all bound to the runtime at the front; through code.obj's thunks 128; to link.exe's import thunks 12) and the
+  all bound to plain `.text`, the runtime at the front; through code.obj's thunks 128; to link.exe's import thunks
+  12) and the
   placeholders' bytes; the 26,423 code pointers among the relocated dwords at their target plus K; of the owner
   rules' 5,285 rebound references, the 2,264 in kept code each verified at its site (3,004 left with the copies, 17
   in kept data, 3c1's). Without the placeholders (`link_m3b1/k11`, the same code; the measured reason for them):
@@ -693,7 +694,9 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   OK; 3a's 4 / 270 / 4,878, 6 / 3 / 2,979, 3 / 1 / 872, 0 / 146 / 181): no stop up, the debt as in 3a, W7's
   EH-handler stop at 0x00f1c688 gone, the notes down by the folded copies one owner each; no item names a
   placeholder, so no check needed a class for them, and the counts equal those on k11's snapshot
-  (`snapshot_3b1_k11`).
+  (`snapshot_3b1_k11`). The boot (`docs/link.md`, launches 109 and 110, linked into the link folder after its
+  checkpoint was reproduced): the main menu, and the play to Goodsprings with the walk and the save (1,548,638
+  bytes), the game's own exit with code 0; 0 exceptions; your files as they were.
 
 ### 3b2. The runtime and the rest of `.text`
 
