@@ -579,6 +579,20 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
 - **Depends on**: nothing. **Risk**: code that runs today reaching decomp-only code (the 56,914 bytes): each case is
   found by the link (an unresolved name) or by the attribution; a dead section NOREF keeps with a fixup link.exe
   refuses (the SECREL of `blk_00d80000_o2.obj`): the kept-set rule removes it. **Boot**: yes.
+- **Measured** (the stage relink, `link_m3a/k21`, commit f09978a; `docs/link.md`, "What `link.py` does", step 5):
+  listed functions placed 68,657 (68,655 by their own object's symbol, the 2 libcmt twins by the runtime member);
+  folds 0, placed through another object's copy 0; the 33 breaks of the 17 names gone (`secnames.py --align` replayed
+  on the stage's inputs: 48 breaks against `secnames_noref`'s 82, "other symbols in between" 17 -> 0, "out of order"
+  16 -> 2, the libcmt twins; LIS 68,655 of 68,657); renamed duplicate copies 0; other object symbols outside
+  `.text$x` 0 bytes; kept object data symbols without an original address 26 in `.rdata` and 27 in `.data`, not 0:
+  unreferenced definitions inside kept non-COMDAT sections, which 3c1's split separates; runtime members with code
+  333 and 318, 23 only in the relink (19 pulled by members the original has, through code the original's own
+  `/OPT:REF` discarded: it pruned library COMDATs, 155 of its 318 members are partial; 4 by game references) and 8
+  only in the original (7 of the 17 above, and `wperror`); imports 280, none missing, 6 extra from those members;
+  `.tls` 709 bytes, link.py's TLS check passing; `check_inittab.py` unchanged; link.exe 0 unresolved, 0 LNK2005, 8
+  LNK4078; the static checks' stops as snapshot_v2's, item for item (W1 4, W5 6, W7 3, W8 0); globals.obj 737,624
+  bytes of the image in 2,029 islands [737,610, 2,033]; the kit's checkpoint `38013e85...`. Seven binding rules on
+  the way, each by original address.
 
 ### 3b1. Game code at its original addresses
 
