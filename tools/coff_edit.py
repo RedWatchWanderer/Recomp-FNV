@@ -20,6 +20,7 @@ must not use lose their relocations. The edits:
   set_selection(sec, selection)    a COMDAT section's selection (its section symbol's aux record)
   set_flags(sec, flags)            the section header's characteristics
   set_section_name(sec, name)      the section's name (8 bytes at most) and its section symbol's
+  set_weak_default(i, symbol)      a weak external's default (the symbol its aux record names: ??_E's ??_G)
 
 Section contents and relocation tables stay where they are (a deleted relocation shortens the table in place; a
 table that grows is copied, with its additions, to just before the symbol table); the symbol table is rewritten with
@@ -254,6 +255,15 @@ class CoffEdit:
 
     def set_flags(self, sec, flags):
         struct.pack_into('<I', self.data, self.section_header(sec) + 36, flags)
+        self.changed = True
+
+    def set_weak_default(self, i, symbol):
+        """The default of weak external i (the TagIndex of its aux record): link.exe uses that symbol where nothing
+        defines the weak external's own name."""
+        name8, value, section, typ, storage, naux = self._symbol(i)
+        if storage != 105 or not naux:
+            raise ValueError('%s: symbol %d is not a weak external' % (self.name, i))
+        struct.pack_into('<I', self.data, self.symptr + (i + 1) * SYM_SIZE, symbol)
         self.changed = True
 
     def set_section_name(self, sec, name):

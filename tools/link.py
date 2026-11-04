@@ -131,7 +131,8 @@ class Obj:
         self.added = collections.defaultdict(list)     # section -> [(offset, symbol index, type, field)] appended
         self.constants = {}             # (section, offset) -> the original's dword, for a deleted relocation
         self.section_names = {}         # section -> new name (the objects' thread-local sections: after the template)
-        self.remove = set()             # sections that leave the image (IMAGE_SCN_LNK_REMOVE: emptied TLS copies)
+        self.remove = set()             # sections that leave the image (IMAGE_SCN_LNK_REMOVE: the kept set's rule)
+        self.weak_default = {}          # weak external -> the symbol index its default becomes (Linker.plan_kept_set)
         self.comdat_sym, self.assoc = {}, {}
         for s in self.coff.symbols.values():
             if s.section <= 0 or s.section >= len(self.coff.sections):
@@ -208,9 +209,18 @@ class Obj:
             return out
         return []
 
+    def weak_target(self, si):
+        """The default of weak external si (its aux record's symbol, or what plan_kept_set made it)."""
+        if si in self.weak_default:
+            return self.weak_default[si]
+        s = self.sym(si)
+        return struct.unpack_from('<I', s.aux)[0] if s is not None and len(s.aux) >= 4 else None
+
     def orphans(self):
-        """Undefined externals no remaining relocation uses. link.exe reports every undefined external in an
-        object's symbol table, used or not, so these are renamed to ORPHAN (an absolute symbol aliases.obj defines)."""
+        """Undefined and weak externals no remaining relocation uses. link.exe resolves every external in an
+        object's symbol table, used or not (it reports an undefined one, and it pulls a library member for either: a
+        weak ??_E left by a removed section pulled libcpmt's cout.obj), so these are renamed to ORPHAN (an absolute
+        symbol aliases.obj defines). A weak external's default (??_E -> ??_G) is used through it."""
         used = set()
         for sec in self.coff.sections[1:]:
             if sec.index in self.drop:
@@ -218,11 +228,15 @@ class Obj:
             for n in range(len(sec.relocs)):
                 if n not in self.drop_rel.get(sec.index, ()):
                     used.add(self.target(sec.index, n)[0])
-        for s in self.coff.symbols.values():   # a weak external's default (??_E -> ??_G) is used through its aux
-            if s.storage == WEAK_EXTERNAL and len(s.aux) >= 4:
-                used.add(struct.unpack_from('<I', s.aux)[0])
+        work = [si for si in used if self.storage_of(si) == WEAK_EXTERNAL]
+        while work:
+            d = self.weak_target(work.pop())
+            if d is not None and d not in used:
+                used.add(d)
+                if self.storage_of(d) == WEAK_EXTERNAL:
+                    work.append(d)
         return [s.index for s in self.coff.symbols.values()
-                if s.storage == 2 and self.section_of(s.index) == 0 and s.index not in used] + \
+                if s.storage in (2, WEAK_EXTERNAL) and self.section_of(s.index) == 0 and s.index not in used] + \
             [i for i in self.new_ext.values() if i not in used]
 
     def add_relocation(self, sec, off, name, field):
@@ -237,7 +251,7 @@ class Obj:
     def edited(self):
         return bool(self.rename or self.undefine or self.promote or self.new_ext or self.redirect or self.drop
                     or self.extra_defs or self.selection or any(self.drop_rel.values()) or self.added
-                    or self.constants or self.section_names or self.remove)
+                    or self.constants or self.section_names or self.remove or self.weak_default)
 
     def write(self, path):
         with open(self.path, 'rb') as f:
@@ -257,6 +271,8 @@ class Obj:
             ed.rename(si, name)
         for si in self.undefine:
             ed.undefine(si)
+        for si, target in sorted(self.weak_default.items()):
+            ed.set_weak_default(si, target)
         for si in self.orphans():
             ed.rename(si, ORPHAN)
         for si in self.promote:
@@ -554,6 +570,8 @@ class Linker:
         self.vft_runs, self.vft_run_starts = [], []
         self.vft_run_refs = set()        # addresses bound inside an original vftable (measured)
         self.fake_literal_at = set()     # original addresses a literal stood in for (bind_literal)
+        self.literal_places = collections.defaultdict(set)   # (oid, section) -> {(offset, original address)} of the
+        #                                                      literals kept as the original's bytes (bind_literal)
         self.fake_vftables = set()       # ... of them, vftables (their complete-object locator pointer comes too)
         self.inner_other = set()         # addresses inside an object's item past its original bytes (data_target)
         self.prefix_cache, self.moved_names = {}, set()
@@ -2359,6 +2377,8 @@ class Linker:
         a = (prog.u32(p) - field) & 0xffffffff
         if self.literal_is_original(obj, t, a):
             stats['literal, what the original points at'] += 1
+            # (the kept set: the literal's section has an original address, the one the original points at)
+            self.literal_places[(obj.oid, t.section)].add((t.value, a))
             return
         c = self.canon(a, dry=True)
         if c is None:
@@ -2461,33 +2481,66 @@ class Linker:
     def island_data(self, v):
         return self.canon(v)
 
-    # -- step 4: what the link reaches -------------------------------------------------------------------------------
-    def plan_prune(self, extra_roots, aliases):
-        """Delete the relocations of every COMDAT the link cannot reach (link.exe reports unresolved names from them
-        even though /OPT:REF discards them). Names resolve as link.exe resolves them: a definition, else the weak
-        external's target."""
-        # name -> [(oid, section)]: the definition, or every copy of a mergeable COMDAT (which copy link.exe keeps,
-        # "any" or "largest" with a tie, is its choice: no live copy may lose its relocations)
-        definer = collections.defaultdict(list)
+    # -- step 4: the kept set ----------------------------------------------------------------------------------------
+    def plan_kept_set(self, extra_roots, aliases, library_refs=()):
+        """Stage 3a of docs/milestone3_plan.md: the original's kept set, decided here by original address, for a link
+        with the original's /OPT:NOREF /OPT:NOICF (link.exe keeps every section it is given and folds nothing).
+
+        The original's linker pruned and folded nothing, and its objects held exactly what its image holds: every
+        listed function, whether anything reaches it or not, and nothing the decomp adds. So the kept set is every
+        listed function (one section per original address: the one of the unit that lists it) and what the kept
+        sections reach through their relocations, once the bindings point every reference at its original address's
+        owner. The other roots are what the generated objects and aliases.obj reference, WinMain, the objects' plain
+        initialiser-table sections (.CRT$X*: their entries were emptied by plan_code; they stay as /OPT:REF kept them,
+        and the table with them, tools/check_inittab.py), and the definitions the runtime libraries reference where
+        they have an original address (the game's operator new and delete; not hkpworldagentutil.obj's _main, which
+        only libcmt's console start-up, never linked here, references). A name several COMDATs
+        define (an inline function, a vftable, a literal) has one definition kept: the listed unit's copy, else what
+        link.exe's own selection takes ("largest": the largest), else a copy verified at its original address, else
+        the first one linked; the other copies leave.
+
+        Every other object section leaves the image: IMAGE_SCN_LNK_REMOVE, aligned 1 (an emptied section still aligns
+        its group: Obj.write), with its relocations deleted, so that it reports no unresolved name and pulls no
+        library member (an undefined external no relocation uses any more is renamed ORPHAN). Its associative
+        sections leave with it. A reached associative section (EH funclets and tables come with their parent) none
+        of whose pieces a live relocation reaches leaves too: the original's EH replaced the unit's. Emptied is not
+        removed. Pieces of kept sections nothing live reaches lose their relocations (restore_dead_pieces gives back
+        those that reach a kept section). Iterated with the dead pieces until both agree."""
+        # name -> the one (oid, section) whose definition the link keeps
+        definer, copies = {}, collections.defaultdict(list)
         children = collections.defaultdict(list)
         for obj in self.objs:
             coff = obj.coff
             for secn, parent in obj.assoc.items():
                 children[(obj.oid, parent)].append(secn)
             for s in coff.symbols.values():
-                if s.section <= 0 or s.index in obj.undefine:
-                    continue
-                if obj.storage_of(s.index) != 2:
+                if s.section <= 0 or s.index in obj.undefine or obj.storage_of(s.index) != 2:
                     continue
                 name = obj.name_of(s.index)
                 sec = coff.sections[s.section]
-                node = (obj.oid, s.section)
                 if sec.is_comdat and sec.comdat_selection not in (1, 5):
-                    definer[name].append(node)
+                    copies[name].append((obj, s))
                 else:
-                    definer[name] = [node]
+                    definer[name] = (obj.oid, s.section)
             for name, secn, value, typ in obj.extra_defs:
-                definer[name] = [(obj.oid, secn)]
+                definer[name] = (obj.oid, secn)
+        listed = {(obj.oid, obj.section_of(si)) for obj, si, size in self.code_owner.values()}
+
+        def rank(o, s):
+            sec = o.coff.sections[s.section]
+            node = (o.oid, s.section)
+            return (node in listed, len(sec.data) if sec.comdat_selection == 6 else 0,
+                    o.site(s.section, s.value)[1] or node in self.literal_places, -o.oid)
+        stats = collections.Counter()
+        for name, ds in copies.items():
+            if name in definer:         # a strict definition: every COMDAT copy gives way (plan_duplicates)
+                continue
+            o, s = max(ds, key=lambda d: rank(*d))
+            definer[name] = (o.oid, s.section)
+            if len(ds) > 1:
+                stats['names several COMDATs define: one copy kept'] += 1
+                if (o.oid, s.section) in listed and min(d[0].oid for d in ds) != o.oid:
+                    stats["... of them listed functions link.exe's first copy would not be"] += 1
         reach = set()
         work = []
         parent = {}                     # node -> the node (or root label) it was first reached from
@@ -2497,27 +2550,42 @@ class Linker:
                 reach.add(node)
                 work.append(node)
                 parent[node] = frm
+                obj = self.objs_by_oid[node[0]]
                 for ch in children.get(node, ()):
                     add((node[0], ch), node)
+                if node[1] in obj.assoc:        # an associative section is linked only with its parent
+                    add((node[0], obj.assoc[node[1]]), node)
 
         roots = []
         for obj in self.objs:
             for sec in obj.coff.sections[1:]:
-                if sec.flags & SKIP_SECTION or sec.name.startswith('.debug$'):
-                    continue
-                if not sec.is_comdat:
-                    roots.append(((obj.oid, sec.index), 'root: non-COMDAT section'))
+                if sec.name.startswith('.CRT$') and not sec.is_comdat and not sec.flags & SKIP_SECTION:
+                    roots.append(((obj.oid, sec.index), 'root: an initialiser table section (.CRT$)'))
         for a, (obj, si, size) in self.code_owner.items():     # every listed function that owns its address
             roots.append(((obj.oid, obj.section_of(si)), 'root: listed function'))
 
-        def resolve(name):
-            return definer.get(name) or definer.get(aliases.get(name, '')) or ()
+        # names resolved to another definition: globals.obj's /ALTERNATENAME (A1.4's aliases onto a definition) and
+        # the objects' own (#pragma comment(linker, "/alternatename:...")); an object's /include names a root
+        galias = dict(self.object_directives()[0], **self.generator.aliases)
 
-        roots += [(node, 'root: ' + name[:60]) for name in extra_roots for node in resolve(name)]
+        def resolve(name):
+            node = definer.get(name) or definer.get(aliases.get(name, '')) or definer.get(galias.get(name, ''))
+            return (node,) if node else ()
+        roots += [(node, 'root: an object\'s /include, ' + name[:60]) for name in sorted(self.object_directives()[1])
+                  for node in resolve(name)]
+
+        roots += [(node, 'root: ' + name[:60]) for name in sorted(extra_roots) for node in resolve(name)]
+        for name in sorted(set(library_refs) - set(extra_roots)):
+            for node in resolve(name):
+                obj = self.objs_by_oid[node[0]]
+                if self.section_address(obj, obj.coff.sections[node[1]]):
+                    roots.append((node, 'root: a runtime library\'s reference, ' + name[:50]))
+                else:
+                    stats['runtime library references to a definition without an original address: not roots'] += 1
         # An associative section (EH funclets, EH tables) comes with its parent whatever references it, so inside
         # one, a piece only dead pieces reach is dead too: its relocations do not count, and are deleted. Repeated
         # until the section reach and the dead pieces agree.
-        dead = {}
+        dead, live = {}, set()
         for _ in range(8):
             reach.clear()
             parent.clear()
@@ -2529,8 +2597,9 @@ class Linker:
                 if secn in obj.drop:
                     continue
                 skip = dead.get((oid, secn), ())
+                gone = obj.drop_rel.get(secn, ())
                 for n in range(len(obj.coff.sections[secn].relocs)):
-                    if n in skip:
+                    if n in skip or n in gone:
                         continue
                     si, _ = obj.target(secn, n)
                     for name in obj.names_reached(si):      # a weak external reaches its default too
@@ -2544,13 +2613,15 @@ class Linker:
             for oid, secn in reach:
                 obj = self.objs_by_oid[oid]
                 skip = dead.get((oid, secn), ())
+                gone = obj.drop_rel.get(secn, ())
                 for n in range(len(obj.coff.sections[secn].relocs)):
-                    if n not in skip:
+                    if n not in skip and n not in gone:
                         si, _ = obj.target(secn, n)
                         for name in obj.names_reached(si):
                             ext_live.add(name)
                             ext_live.add(aliases.get(name, name))
-            new = self.dead_pieces(reach, dead, ext_live)
+                            ext_live.add(galias.get(name, name))
+            new, live = self.dead_pieces(reach, dead, ext_live)
             if new == dead:
                 break
             dead = new
@@ -2560,69 +2631,304 @@ class Linker:
             self.prune_added_rel[(oid, secn)] = ns - obj.drop_rel[secn]
             obj.drop_rel[secn] |= ns
         self.reach_parent = parent
-        stats = collections.Counter()
         stats['relocations in dead pieces deleted'] = sum(len(v) for v in dead.values())
-        self.pruned_info = {}
-        self.pruned_nodes = set()
         self.definer = definer
+        self.removed_nodes, self.removed_info, self.removed_marks = set(), {}, {}
         for obj in self.objs:
             for sec in obj.coff.sections[1:]:
+                if sec.flags & SKIP_SECTION or sec.name.startswith('.debug$'):
+                    continue
                 node = (obj.oid, sec.index)
-                if sec.is_comdat and node not in reach and sec.relocs and sec.index not in obj.drop:
+                if node in reach:
+                    # (an associative section of a kept parent, every piece dead: the original's EH replaced it;
+                    # the .CRT$ pieces of the table stay as they are)
+                    if sec.index not in obj.assoc or node in live or sec.name.startswith('.CRT$'):
+                        continue
+                    stats['reached associative sections, every piece dead: removed'] += 1
+                marks = (sec.index not in obj.remove, bool(sec.relocs) and sec.index not in obj.drop)
+                self.removed_marks[node] = marks
+                obj.remove.add(sec.index)
+                if marks[1]:
                     obj.drop.add(sec.index)
-                    self.pruned_nodes.add(node)
-                    stats['COMDATs pruned'] += 1
-                    stats['relocations deleted'] += len(sec.relocs)
-                    cs = obj.comdat_sym.get(sec.index)
-                    self.pruned_info[node] = (obj.rel, obj.name_of(cs) if cs is not None else sec.name,
-                                              kind_of_section(sec))
-        stats['sections reached'] = len(reach)
-        self.pruned = [self.pruned_info[n] for n in sorted(self.pruned_nodes)]
+                    stats['relocations deleted with their sections'] += len(sec.relocs)
+                self.removed_nodes.add(node)
+                stats['sections removed (%s)' % kind_of_section(sec)] += 1
+                stats['bytes removed (%s)' % kind_of_section(sec)] += len(sec.data)
+        # A removed function's own debug records (.debug$F, associative) leave with it: the compiler gives an FPO
+        # record a relocation to an undefined symbol of the function's own name (??_GBSStream's in
+        # queuedfiles_o2_variant.obj), which kept that name in use once every copy of it was removed (LNK2001).
+        self.removed_debug = []
+        for obj in self.objs:
+            for secn, up in obj.assoc.items():
+                sec = obj.coff.sections[secn]
+                if sec.name.startswith('.debug$') and (obj.oid, up) in self.removed_nodes and secn not in obj.remove:
+                    self.removed_debug.append((obj, secn, bool(sec.relocs) and secn not in obj.drop))
+                    obj.remove.add(secn)
+                    if self.removed_debug[-1][2]:
+                        obj.drop.add(secn)
+                    stats['debug records of removed sections removed with them'] += 1
+        stats.update(self.removed_define_nothing())
+        for oid, secn in self.removed_nodes:
+            obj = self.objs_by_oid[oid]
+            sec = obj.coff.sections[secn]
+            names = sorted(obj.name_of(s.index) for s in sec.symbols if s.storage in (2, 3)
+                           and s.index not in obj.undefine)
+            self.removed_info[(oid, secn)] = (obj.rel, sec.name, names, kind_of_section(sec))
+        stats['sections kept'] = len(reach) - stats['reached associative sections, every piece dead: removed']
+        self.pruned = [self.removed_info[n][:3] for n in sorted(self.removed_nodes)]
         return stats
 
-    def restore_resolvable(self, provided):
-        """The prune emptied every COMDAT nothing reaches; link.exe discards most of them but keeps some anyway (VC9
-        keeps unreferenced vftables). Give back the relocations of every emptied section whose references all
-        resolve, so whatever link.exe keeps is intact; only sections that name something nothing provides stay
-        emptied. Returns (sections restored, sections still emptied)."""
-        defined = set(self.definitions()) | provided
+    def object_directives(self):
+        """({alternate name: definition}, {included names}) of the objects' own .drectve sections: link.exe applies
+        an object's /alternatename to the whole link, and its /include makes the name a root (codecvt<char>::id in
+        blk_00ac0000_od_ob1_variant.obj)."""
+        if not hasattr(self, '_directives'):
+            alt, inc = {}, set()
+            for obj in self.objs:
+                for sec in obj.coff.sections[1:]:
+                    if sec.name != '.drectve':
+                        continue
+                    for t in sec.data.decode('latin-1').split():
+                        key, _, value = t.partition(':')
+                        if key.lower() in ('/alternatename', '-alternatename') and '=' in value:
+                            a, b = value.split('=', 1)
+                            alt.setdefault(a, b)
+                        elif key.lower() in ('/include', '-include') and value:
+                            inc.add(value)
+            self._directives = (alt, inc)
+        return self._directives
 
-        def resolves(obj, secn, n):
+    def removed_define_nothing(self):
+        """A removed section defines nothing. link.exe resolves a name to the first definition it reads, also one in
+        a section it then leaves out (IMAGE_SCN_LNK_REMOVE): in the first link of the kept set the 17 listed functions
+        another object's removed copy came first for were called at 0x00400000 (RVA 0, no error), and a literal or a
+        float constant whose first copy was removed pulled the runtime member that defines the same COMDAT name
+        (libcmt's _bessel_.obj for __real@4000000000000000, wlocale.obj for "true": 49 members). So every external
+        definition of a removed section is renamed out of the way (<name>$fnvrm<object>_<symbol>), and the object's own
+        references to it follow the name to its one kept definition, the weak externals defaulting to it too
+        (??_E -> ??_G). A name only removed sections defined is then undefined: link.exe reports it."""
+        stats = collections.Counter()
+        self.renamed_marks, self.redirect_marks, self.weak_marks = [], [], []
+        by_obj = collections.defaultdict(list)
+        for oid, secn in self.removed_nodes:
+            by_obj[oid].append(secn)
+        for oid, secns in by_obj.items():
+            obj = self.objs_by_oid[oid]
+            dead = {}
+            for secn in secns:
+                for s in obj.coff.sections[secn].symbols:
+                    if obj.storage_of(s.index) != 2 or s.index in obj.undefine:
+                        continue
+                    name = obj.name_of(s.index)
+                    if name.endswith('$fnvdup%d' % oid):     # killed already (plan_duplicates): references follow
+                        continue
+                    dead[s.index] = name
+            if not dead:
+                continue
+            for si, name in dead.items():
+                # (one name per symbol: an object can define one COMDAT name in two sections, _fabsf in a Havok
+                # variant, which link.exe accepts only while an earlier object defines the name: LNK1179 otherwise)
+                self.renamed_marks.append((obj, si, obj.rename.get(si)))
+                obj.rename[si] = '%s$fnvrm%d_%d' % (name, oid, si)
+            stats['definitions in removed sections renamed'] += len(dead)
+            for sec in obj.coff.sections[1:]:
+                # (not a debug section: a removed function's .debug$F record names it, and leaves with it)
+                if sec.index in obj.drop or sec.index in obj.remove or sec.name.startswith('.debug$'):
+                    continue
+                for n, (off, si, typ) in enumerate(sec.relocs):
+                    if si in dead and (sec.index, n) not in obj.redirect:
+                        obj.redirect[(sec.index, n)] = (obj.ext(dead[si]), 0)
+                        self.redirect_marks.append((obj, (sec.index, n)))
+                        stats['references of kept sections moved to the kept definition'] += 1
+            for s in obj.coff.symbols.values():
+                if s.storage == WEAK_EXTERNAL and obj.weak_target(s.index) in dead and s.index not in obj.weak_default:
+                    obj.weak_default[s.index] = obj.ext(dead[obj.weak_target(s.index)])
+                    self.weak_marks.append((obj, s.index))
+                    stats['weak externals defaulting to a removed definition, moved'] += 1
+        return stats
+
+    def restore_dead_pieces(self, generated, aliases):
+        """Relocations of dead pieces in kept sections (deleted by plan_kept_set) come back where their target is
+        kept: a kept section's definition, a static of a kept section, a name the generated objects define
+        (globals.obj, code.obj), or an alias of aliases.obj onto one of those. A dead piece that reaches a removed
+        section, a runtime library's name or an import stays emptied: it must pull nothing into the image."""
+        galias = dict(self.object_directives()[0], **self.generator.aliases)
+
+        def kept_name(name, depth=0):
+            node = self.definer.get(name)
+            if node is not None:
+                return node not in self.removed_nodes
+            for table in (galias, aliases):     # an alias is kept where its definition is
+                if name in table and table[name] != name and depth < 4:
+                    return kept_name(table[name], depth + 1)
+            return name in generated
+
+        def keeps(obj, secn, n):
             si, _ = obj.target(secn, n)
-            return not (obj.storage_of(si) == 2 and obj.section_of(si) == 0 and obj.name_of(si) not in defined)
+            if obj.storage_of(si) in (2, WEAK_EXTERNAL):
+                return all(kept_name(nm) for nm in obj.names_reached(si))
+            t = obj.sym(si)
+            return t is not None and t.section > 0 and (obj.oid, t.section) not in self.removed_nodes
 
         out = collections.Counter()
-        for oid, secn in sorted(self.pruned_nodes):
+        for (oid, secn), ns in self.prune_added_rel.items():
+            if (oid, secn) in self.removed_nodes:
+                continue
             obj = self.objs_by_oid[oid]
-            if all(resolves(obj, secn, n) for n in range(len(obj.coff.sections[secn].relocs))):
-                obj.drop.discard(secn)
-                self.pruned_nodes.discard((oid, secn))
-                out['sections restored'] += 1
-            else:
-                out['sections left emptied'] += 1
-        for (oid, secn), ns in self.prune_added_rel.items():     # dead pieces of sections link.exe keeps anyway
-            obj = self.objs_by_oid[oid]
-            back = {n for n in ns if resolves(obj, secn, n)}
+            back = {n for n in ns if keeps(obj, secn, n)}
             obj.drop_rel[secn] -= back
             out['dead-piece relocations restored'] += len(back)
             out['dead-piece relocations left deleted'] += len(ns) - len(back)
-        self.pruned = [self.pruned_info[n] for n in sorted(self.pruned_nodes)]
         return dict(out)
 
-    def undo_prune(self):
-        """Give back what plan_prune deleted (before pruning again with more roots)."""
-        for oid, secn in self.pruned_nodes:
-            self.objs_by_oid[oid].drop.discard(secn)
+    CENSUS_PATTERNS = (('literal', re.compile(r'^(\?\?_C@|__real@|__xmm@|\$SG)')), ('vftable', re.compile(r'^\?\?_7')),
+                       ('RTTI', re.compile(r'^\?\?_R')),
+                       ('EH table', re.compile(r'^(__ehfuncinfo|__unwindtable|__tryblocktable|__catchsym|__TI|__CTA|__CT)')),
+                       ('initialiser', re.compile(r'^\?\?__[EF]')))
+
+    def section_address(self, obj, sec):
+        """How link.py knows where an object section stands in the original, or None: the listed function it holds,
+        a verified place (place_sections), a literal kept as the original's bytes (bind_literal), or, for data, an
+        address the unit's map (or every unit) gives a definition in it whose bytes were not verified."""
+        if sec.index in obj.places:
+            return 'listed function' if any(obj.original_name(s.index) in obj.listed for s in sec.symbols) \
+                else 'a verified place'
+        if (obj.oid, sec.index) in self.literal_places:
+            return 'a literal kept as the original\'s bytes'
+        if kind_of_section(sec) != 'code' and any(self.def_address(obj, s.index) is not None for s in sec.symbols
+                                                  if s.storage in (2, 3) and s.index not in obj.undefine):
+            return "an address the unit's map gives (bytes not verified)"
+        return None
+
+    def kept_census(self):
+        """Every object section by whether link.py knows its original address and whether the kept set keeps it,
+        sections and bytes, code and data apart (docs/milestone3_plan.md, Part 2, "The kept set, counted"), and every
+        kept section without an original address with the path that reached it. A removed section with an address
+        is a copy (its name's one kept definition is another section; or another kept storage, globals.obj's island
+        or another object's verified piece, holds its original address: one per address) or an item nothing kept
+        reaches or holds."""
+        rows = collections.defaultdict(lambda: [0, 0])
+        live = re.compile(r'\$fnvrm\d+_\d+$')       # (the name a removed definition had: removed_define_nothing)
+        addressed = set()
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if self.section_address(obj, sec):
+                    addressed.update(live.sub('', obj.name_of(s.index)) for s in sec.symbols
+                                     if obj.storage_of(s.index) == 2)
+        held = sorted([(i['start'], i['end']) for i in self.generator.islands] +
+                      [(a, a + max(e - s, 1)) for obj in self.objs for secn, pieces in obj.places.items()
+                       if secn not in obj.remove for s, e, a, ok in pieces])
+        held_starts = [h[0] for h in held]
+
+        def is_held(a):
+            i = bisect.bisect_right(held_starts, a) - 1
+            return any(held[j][0] <= a < held[j][1] for j in range(max(0, i - 8), i + 1))
+
+        def addresses(obj, sec):
+            out = [a for s, e, a, ok in obj.places.get(sec.index, ())]
+            out += [a for v, a in self.literal_places.get((obj.oid, sec.index), ())]
+            if not out and kind_of_section(sec) != 'code':
+                out = [a for a in (self.def_address(obj, s.index) for s in sec.symbols if s.storage in (2, 3))
+                       if a is not None]
+            return out
+        without = []
+        for obj in self.objs:
+            variant = '_variant' in obj.rel.lower()
+            for sec in obj.coff.sections[1:]:
+                if sec.flags & SKIP_SECTION or sec.name.startswith(('.debug', '.drectve')):
+                    continue
+                n = len(sec.data)
+                if not n:
+                    continue
+                kind = 'code' if kind_of_section(sec) == 'code' else 'data'
+                node = (obj.oid, sec.index)
+                state = 'removed' if node in self.removed_nodes else 'kept'
+                syms = [s for s in sec.symbols if s.storage in (2, 3) and s.index not in obj.undefine]
+                names = [live.sub('', obj.name_of(s.index)) for s in syms]
+                cls = self.section_address(obj, sec)
+                if cls:
+                    cls = 'with an original address: ' + cls
+                    if state == 'removed':
+                        copy = any(self.definer.get(x) not in (None, node) and self.definer.get(x) not in
+                                   self.removed_nodes for s, x in zip(syms, names) if obj.storage_of(s.index) == 2)
+                        at = addresses(obj, sec)
+                        cls += (' (a copy of a kept definition of its name)' if copy else
+                                ' (its address held by another kept storage)' if at and all(map(is_held, at)) else
+                                ' (nothing kept reaches or holds it)')
+                elif sec.name.startswith('.CRT$'):
+                    cls = 'an initialiser table section (.CRT$)'
+                elif any('$fnvdup' in x for x in names):
+                    cls = "link.py's renamed duplicate ($fnvdup)"
+                elif any(obj.storage_of(s.index) == 2 and x in addressed for s, x in zip(syms, names)):
+                    cls = 'a copy of a name an addressed section defines' + (' (in a _variant twin)' if variant else '')
+                else:
+                    cls = next(('compiler data or code without an address: ' + label for label, rx in
+                                self.CENSUS_PATTERNS if any(rx.match(x) for x in names) or rx.match(sec.name)), None)
+                    cls = cls or 'other (decomp-only helpers and data)' + (' in a _variant twin' if variant else '')
+                r = rows[(state, kind, cls)]
+                r[0] += 1
+                r[1] += n
+                if state == 'kept' and not cls.startswith(('with an original address', 'an initialiser table')):
+                    without.append(dict(object=obj.rel, section=sec.name, bytes=n, kind=kind, cls=cls,
+                                        names=names[:4], path=self.reach_path(node, 6)))
+        table = {'%s %s: %s' % k: dict(sections=v[0], bytes=v[1]) for k, v in sorted(rows.items())}
+        return table, sorted(without, key=lambda w: (w['kind'], w['section'].startswith('.text$x'), -w['bytes']))
+
+    def places_record(self):
+        """{object file name: {symbol: original address}} for the symbols of kept sections whose original address
+        link.py knows (a verified place, a literal kept as the original's bytes): what tools/layout_diff.py counts
+        as an object's data at an original address besides the units' maps. Addresses and names only."""
+        out = collections.defaultdict(dict)
+        for obj in self.objs:
+            base = os.path.basename(obj.rel).lower()
+            for secn in set(obj.places) | {s for o, s in self.literal_places if o == obj.oid}:
+                if secn in obj.remove:
+                    continue
+                sec = obj.coff.sections[secn]
+                lits = {v: a for v, a in self.literal_places.get((obj.oid, secn), ())}
+                for s in sec.symbols:
+                    if s.storage not in (2, 3) or s.index in obj.undefine:
+                        continue
+                    a, ok = obj.site(secn, s.value)
+                    a = a if ok else lits.get(s.value)
+                    if a is not None:
+                        out[base].setdefault(obj.name_of(s.index), hx(a))
+        return out
+
+    def undo_kept_set(self):
+        """Give back what plan_kept_set removed and deleted (before deciding again with more roots)."""
+        for (oid, secn), (removed, dropped) in self.removed_marks.items():
+            obj = self.objs_by_oid[oid]
+            if removed:
+                obj.remove.discard(secn)
+            if dropped:
+                obj.drop.discard(secn)
         for (oid, secn), ns in self.prune_added_rel.items():
             self.objs_by_oid[oid].drop_rel[secn] -= ns
-        self.pruned_nodes, self.prune_added_rel, self.pruned, self.pruned_info = set(), {}, [], {}
+        for obj, si, before in reversed(getattr(self, 'renamed_marks', [])):
+            if before is None:
+                obj.rename.pop(si, None)
+            else:
+                obj.rename[si] = before
+        for obj, key in getattr(self, 'redirect_marks', []):
+            obj.redirect.pop(key, None)
+        for obj, si in getattr(self, 'weak_marks', []):
+            obj.weak_default.pop(si, None)
+        for obj, secn, dropped in getattr(self, 'removed_debug', []):
+            obj.remove.discard(secn)
+            if dropped:
+                obj.drop.discard(secn)
+        self.removed_debug = []
+        self.renamed_marks, self.redirect_marks, self.weak_marks = [], [], []
+        self.removed_nodes, self.removed_info, self.removed_marks = set(), {}, {}
+        self.prune_added_rel, self.pruned = {}, []
 
     def dead_pieces(self, reach, dead, ext_live):
-        """{(oid, section): relocation numbers} of dead pieces (cut at the section's symbols): pieces of reached
-        associative sections (EH funclets and tables come with their parent) and unplaced pieces of plain data
-        sections (always linked: a variable the decomp adds that nothing reads) that no live relocation reaches,
-        neither inside the object nor by name from anywhere (ext_live)."""
-        out = {}
+        """({(oid, section): relocation numbers} of dead pieces, {(oid, section)} with a live piece). Dead pieces (cut
+        at the section's symbols) are pieces of reached associative sections (EH funclets and tables come with their
+        parent) and unplaced pieces of plain data sections (a variable the decomp adds that nothing reads) that no
+        live relocation reaches, neither inside the object nor by name from anywhere (ext_live)."""
+        out, live_sections = {}, set()
         for obj in self.objs:
             coff = obj.coff
             assoc = [s for s in obj.assoc if (obj.oid, s) in reach and s not in obj.drop]
@@ -2686,10 +2992,11 @@ class Linker:
                         ns.add(n)
                 if ns:
                     out[(obj.oid, s)] = ns
-        return out
+            live_sections.update((obj.oid, s) for s, start in live)
+        return out, live_sections
 
     def reach_path(self, node, limit=12):
-        """How the prune reached a section: [description] from it back to a root."""
+        """How the kept set reached a section: [description] from it back to a root."""
         out = []
         parent = getattr(self, 'reach_parent', {})
         while node is not None and len(out) < limit:
@@ -2709,23 +3016,33 @@ class Linker:
         return (not sec.is_comdat and sec.relocs and kind_of_section(sec) == 'data' and not sec.flags & SKIP_SECTION
                 and not sec.name.startswith(('.CRT$', '.tls', '.debug$', '.sxdata')))
 
-    def pruned_but_used(self, names, aliases):
-        """Names the generated objects reference whose definition lost its relocations: must be none."""
+    def removed_but_used(self, names, aliases):
+        """Names the generated objects reference whose one kept definition is in a removed section: must be none."""
         out = []
+        galias = dict(self.object_directives()[0], **self.generator.aliases)
         for name in names:
-            nodes = self.definer.get(name) or self.definer.get(aliases.get(name, '')) or ()
-            if any(node in self.pruned_nodes for node in nodes):
+            node = self.definer.get(name) or self.definer.get(aliases.get(name, '')) or \
+                self.definer.get(galias.get(name, ''))
+            if node in self.removed_nodes:
                 out.append(name)
         return out
 
     # -- the link ------------------------------------------------------------------------------------------------------
-    def predicted_unresolved(self, provided):
-        """Names some kept section references that nothing defines: the model's own count before link.exe runs."""
-        defined = set(self.definitions()) | provided
+    def predicted_unresolved(self, provided, aliases=None):
+        """Names some kept section references that nothing defines: the model's own count before link.exe runs. A
+        definition in a removed section defines nothing, and an alias (aliases.obj, globals.obj's /ALTERNATENAME)
+        provides its name only where its target is defined."""
+        defined = {n for n, ds in self.definitions().items() if any(o.section_of(si) not in o.remove for o, si in ds)}
+        tables = [t for t in (aliases, self.generator.aliases, self.object_directives()[0]) if t]
+        names = set().union(*tables) if tables else set()
+        defined |= provided - names
+        for _ in range(4):                  # (an alias onto an alias: aliases.obj names globals.obj's names)
+            defined |= {n for t in tables for n, target in t.items() if target in defined}
         out = collections.defaultdict(set)
         for obj in self.objs:
             for sec in obj.coff.sections[1:]:
-                if sec.flags & SKIP_SECTION or sec.name.startswith('.debug$') or sec.index in obj.drop:
+                if sec.flags & SKIP_SECTION or sec.name.startswith('.debug$') or sec.index in obj.drop \
+                        or sec.index in obj.remove:
                     continue
                 for n in range(len(sec.relocs)):
                     if n in obj.drop_rel.get(sec.index, ()):
@@ -2791,10 +3108,10 @@ def write_res(img, path):
 MAP_LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
 
 
-def check_exe(exe, mapfile, original, pruned, tls_names=None):
+def check_exe(exe, mapfile, original, removed, tls_names=None):
     """What can be checked without running it: the headers and imports against the original's, the entry point,
     the TLS template against the original's (its bytes, and every name in it at the original's offset), and that no
-    COMDAT whose relocations the prune deleted is in the image (the map's public symbols)."""
+    section the kept set removed is in the image (none of its symbols in the map, from its object)."""
     from pe_info import Image, imports, tls
     out = collections.OrderedDict()
     new, old = Image(exe), Image(original)
@@ -2805,11 +3122,14 @@ def check_exe(exe, mapfile, original, pruned, tls_names=None):
                                        original=old.file_header['characteristics'])
     entry = int(new.optional_header['entry_point'], 16)
     symbols = {}
+    in_map = set()                  # (name, object file name) of every symbol the map places, statics included
     with open(mapfile, encoding='latin-1') as f:
         for line in f:
             m = MAP_LINE.match(line)
             if m:
                 symbols.setdefault(m.group(1), (int(m.group(2), 16), m.group(3)))
+                if not line.lstrip().startswith('0000:'):     # (section 0: a symbol of a removed section)
+                    in_map.add((m.group(1), os.path.basename(m.group(3)).lower()))
     at_entry = sorted(n for n, (a, o) in symbols.items() if a == entry)
     out['entry_point'] = dict(address=hx(entry), symbols=at_entry, ok='_WinMainCRTStartup' in at_entry)
     win = symbols.get(WINMAIN) or symbols.get('?FUN_0086a850@@YGHIIII@Z')
@@ -2840,14 +3160,18 @@ def check_exe(exe, mapfile, original, pruned, tls_names=None):
             out['tls'].update(names_checked=len(placed), names_at_another_offset=len(off), examples=off[:5])
     for d in ('LOAD_CONFIG', 'RESOURCE', 'BASERELOC', 'TLS', 'DEBUG'):
         out['directory_' + d.lower()] = bool(new.dir(d)[0])
-    # A COMDAT the prune emptied must not be in the image as code: something would call zeroed relocations. VC9's
-    # /OPT:REF keeps some unreferenced data COMDATs (vftables, "largest" selection); emptied, nothing points at them.
+    # A section the kept set removed (IMAGE_SCN_LNK_REMOVE, relocations deleted) must not be in the image: under
+    # /OPT:NOREF link.exe keeps every section it is given, so a removed section in the map is link.exe ignoring the
+    # flag, and code there would run with zeroed relocations.
     leaked = collections.defaultdict(list)
-    for rel, name, kind in pruned:
-        if name in symbols and os.path.basename(symbols[name][1]).lower() == os.path.basename(rel).lower():
-            leaked[kind].append('%s %s' % (rel, name))
-    out['pruned_comdats_in_image'] = {k: dict(count=len(v), examples=sorted(v)[:8]) for k, v in sorted(leaked.items())}
-    out['pruned_code_in_image'] = len(leaked.get('code', []))
+    for rel, secname, names, kind in removed:
+        base = os.path.basename(rel).lower()
+        hit = next((n for n in names if (n, base) in in_map), None)
+        if hit:
+            leaked[kind].append('%s %s %s' % (rel, secname, hit))
+    out['removed_sections_in_image'] = {k: dict(count=len(v), examples=sorted(v)[:8]) for k, v in sorted(leaked.items())}
+    out['removed_code_in_image'] = len(leaked.get('code', []))
+    out['removed_sections_checked'] = dict(sections=len(removed), with_symbols=sum(1 for r in removed if r[2]))
     return out
 
 
@@ -2895,7 +3219,8 @@ def referenced_names(L):
     names = set()
     for obj in L.objs:
         for sec in obj.coff.sections[1:]:
-            if sec.index in obj.drop or sec.flags & SKIP_SECTION or sec.name.startswith('.debug$'):
+            if sec.index in obj.drop or sec.index in obj.remove or sec.flags & SKIP_SECTION or \
+                    sec.name.startswith('.debug$'):
                 continue
             for n in range(len(sec.relocs)):
                 if n in obj.drop_rel.get(sec.index, ()):
@@ -2981,8 +3306,8 @@ def main():
     else:   # baseline: tools/link_check.py --alias-functions
         aliases = {r['name']: r['target'] for r in L.rows if r['kind'] == 'function' and r.get('target')
                    and r['resolution'] in ('alias', 'library', 'import-thunk')}
-    # 4. what the link reaches, then the generated objects. A prune decided before generation can strip a definition
-    # the final generated data points at (a type descriptor, say): then that name becomes a root and it runs again.
+    # 4. the kept set, then the generated objects. A kept set decided before generation can remove a definition the
+    # final generated data points at (a type descriptor, say): then that name becomes a root and it is decided again.
     if level >= 4:
         winmain = L.canon(0x0086a850, code_only=True)
         aliases[WINMAIN] = winmain[0]
@@ -2991,16 +3316,16 @@ def main():
     for attempt in range(1, 5):
         if level >= 4:
             if attempt > 1:
-                L.undo_prune()
+                L.undo_kept_set()
             gl.code_targets = {}
             gl.build()
             gl.emit(os.path.join(out_dir, 'globals.preliminary.obj'))
             with open(os.path.join(out_dir, 'globals.preliminary.obj'), 'rb') as f:
                 pre = coff_lib.CoffObject(f.read(), 'globals')
             generated_refs = {s.name for s in pre.symbols.values() if s.storage == 2 and s.section == 0}
-            roots = set(aliases.values()) | lib_refs | {WINMAIN} | generated_refs | extra_roots
-            result['prune'] = dict(L.plan_prune(roots, aliases))
-            L.log('prune: %s' % result['prune'])
+            roots = set(aliases.values()) | {WINMAIN} | generated_refs | extra_roots
+            result['kept set'] = dict(L.plan_kept_set(roots, aliases, lib_refs))
+            L.log('kept set: %s [%.0fs]' % (result['kept set'], time.time() - L.t0))
             referenced = referenced_names(L)
             aliases = plan_aliases(L, referenced, defs, provided_by_globals)
             aliases[WINMAIN] = winmain[0]
@@ -3040,16 +3365,16 @@ def main():
             with open(p, 'rb') as f:
                 g = coff_lib.CoffObject(f.read(), p)
             gen_refs |= {s.name for s in g.symbols.values() if s.storage == 2 and s.section == 0}
-        bad_prune = L.pruned_but_used(gen_refs | set(aliases.values()), aliases)
-        result['pruned_but_used'] = len(bad_prune)
-        result['prune_attempts'] = attempt
+        bad_prune = L.removed_but_used(gen_refs | set(aliases.values()), aliases)
+        result['removed_but_used'] = len(bad_prune)
+        result['kept_set_attempts'] = attempt
         if not bad_prune:
             break
-        L.log('generated objects use %d pruned definitions (%s): pruning again with them as roots'
+        L.log('generated objects use %d removed definitions (%s): deciding the kept set again with them as roots'
               % (len(bad_prune), ', '.join(bad_prune[:3])))
         extra_roots |= set(bad_prune)
     else:
-        raise SystemExit('link.py: the generated objects still use pruned definitions: %s' % bad_prune[:5])
+        raise SystemExit('link.py: the generated objects still use removed definitions: %s' % bad_prune[:5])
     if L.islands is not None:
         with open(args.manifest, 'w', encoding='utf-8') as f:
             json.dump(dict(note='tools/link.py: code copied from the owner\'s image into code.obj (debt: each range '
@@ -3071,8 +3396,23 @@ def main():
     if L.islands is not None:
         provided |= getattr(L.islands, "defined", set())
     if level >= 4:
-        result['restored'] = L.restore_resolvable(provided)
-        L.log('restored after the prune: %s' % result['restored'])
+        generated_names = provided_by_globals | set(gl.extra.values()) | set(getattr(L.islands, 'defined', set())) | \
+            {n for n, t in L.thunks}
+        result['restored'] = L.restore_dead_pieces(generated_names, aliases)
+        L.log('dead pieces of kept sections: %s' % result['restored'])
+        census, without = L.kept_census()
+        L.kept_without = without
+        result['kept set census'] = census
+        result['kept sections without an original address'] = dict(collections.Counter(
+            '%s %s %s' % (w['kind'], '.text$x' if w['section'].startswith('.text$x') else 'outside .text$x', w['cls'])
+            for w in without))
+        with open(os.path.join(ROOT, 'tools', 'out', 'link_places.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(note='tools/link.py: the symbols of kept object sections whose original address link.py '
+                                'knows (a verified place, a literal kept as the original\'s bytes), by object file '
+                                'name, and the listed addresses it gives to the runtime library, for '
+                                'tools/layout_diff.py. Addresses and names only; gitignored.',
+                           objects=L.places_record(),
+                           library_twins={hx(a): n for a, n in sorted(L.lib_twin.items())}), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
@@ -3103,7 +3443,7 @@ def main():
     rsp = os.path.join(out_dir, stem + '.rsp')
     with open(rsp, 'w', encoding='latin-1') as f:
         f.write('\n'.join(options + ['"%s"' % p for p in all_inputs]) + '\n')
-    predicted = L.predicted_unresolved(provided)
+    predicted = L.predicted_unresolved(provided, aliases)
     result['predicted_unresolved'] = len(predicted)
     result['missing_owner_addresses'] = len(L.missing)
     result['addresses inside an original vftable'] = len(L.vft_run_refs)
@@ -3139,14 +3479,23 @@ def main():
                       unresolved=len(unresolved), lnk2005=len(duplicates), messages=dict(codes))
         exe = os.path.join(out_dir, name)
         if code == 0 and os.path.exists(exe):
-            result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image, getattr(L, 'pruned', []),
+            result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image,
+                                         [L.removed_info[n] for n in sorted(getattr(L, 'removed_nodes', ()))],
                                          L.tls_names)
-            listed = [(obj.name_of(si), size) for a, (obj, si, size) in L.code_owner.items()]
+            listed = [(obj.name_of(si), size, os.path.basename(obj.rel).lower())
+                      for a, (obj, si, size) in L.code_owner.items()]
             with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:
-                in_map = {m.group(1) for m in map(MAP_LINE.match, f) if m}
-            kept = [(n, s) for n, s in listed if n in in_map]
+                in_map = {(m.group(1), os.path.basename(m.group(3)).lower()) for m in map(MAP_LINE.match, f)
+                          if m and not m.group(0).lstrip().startswith('0000:')}
+            names_in_map = {n for n, o in in_map}
+            kept = [(n, s) for n, s, o in listed if n in names_in_map]
+            own = [(n, s) for n, s, o in listed if (n, o) in in_map]
             result['listed_functions_in_image'] = dict(functions=len(kept), of=len(listed),
-                                                      bytes=sum(s for n, s in kept), of_bytes=sum(s for n, s in listed))
+                                                      bytes=sum(s for n, s in kept), of_bytes=sum(s for n, s, o in listed),
+                                                      from_their_own_object=len(own),
+                                                      only_from_another_object=sorted(
+                                                          n for n, s, o in listed if n in names_in_map
+                                                          and (n, o) not in in_map)[:50])
     result['seconds'] = round(time.time() - L.t0)
     report = {}
     if os.path.exists(args.report):
@@ -3164,7 +3513,8 @@ def main():
                    descriptors_by_site=getattr(L, 'descriptor_disagreements', [])[:3000],
                    past_storage=getattr(L, 'past_storage_sites', [])[:3000],
                    fields=getattr(L, 'fields', [])[:3000],
-                   pruned=getattr(L, 'pruned', [])[:3000])
+                   removed=getattr(L, 'pruned', [])[:3000],
+                   kept_without_an_original_address=getattr(L, 'kept_without', [])[:5000])
     if not args.no_link:
         details.update(unresolved=sorted(unresolved)[:3000],
                        duplicate_definitions={k: sorted(v) for k, v in sorted(duplicates.items())[:3000]})
