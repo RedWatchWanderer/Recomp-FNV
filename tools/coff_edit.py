@@ -403,7 +403,8 @@ class CoffEdit:
             new_secs.append(s)
             # the symbols defined in this piece follow it as new records after its section symbol: link.exe wants
             # a COMDAT section's section symbol to be the first symbol of that section (LNK1162 otherwise). The old
-            # record stays a static of piece 0 nothing uses: every relocation is pointed at the new one below
+            # record, which nothing uses any more (every relocation is pointed at the new one below), becomes an
+            # absolute static of value 0 named $fnvsplit: in no section, the map lists it outside the image
             j = 0
             while j < self.nsyms:
                 name8, value, section, typ, storage, naux = self._symbol(j)
@@ -413,7 +414,8 @@ class CoffEdit:
                     moved[j] = self.nsyms + len(self.new_symbols)
                     self.new_symbols.append(struct.pack('<8sIhHBB', self._name8(self.symbol_name(j)), value - lo, s,
                                                         typ, storage, 0))
-                    struct.pack_into('<IhHBB', self.data, self.symptr + j * SYM_SIZE + 8, 0, sec, typ, 3, 0)
+                    self.rename(j, '$fnvsplit')
+                    struct.pack_into('<IhHBB', self.data, self.symptr + j * SYM_SIZE + 8, 0, -1, typ, 3, 0)
                 j += 1 + naux
         aux0 = self.symptr + (old_si + 1) * SYM_SIZE        # the old section symbol's aux: length, relocations
         struct.pack_into('<IH', self.data, aux0, bounds[1], min(len(mine0), 0xffff))
