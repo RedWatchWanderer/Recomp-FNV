@@ -1,12 +1,12 @@
 // Headless post-script for tools/ghidra/analyze_image.ps1: export what Ghidra knows about the code of the current
 // program to a JSON file that tools/out_of_scope.py reads.
 //
-// Written: every function (entry, body size, min/max address, number of address ranges, name, namespace, calling
-// convention, thunk target, whether Function ID named it), every non-function label inside executable memory,
-// the memory blocks, the program's entry symbols, and a coalesced coverage map of the executable blocks: maximal
-// runs of instructions, of defined data (with the data type) and of undefined bytes. The file describes layout and
-// names only; it holds no bytes of the program. It is derived from the owner's executable all the same and stays
-// under tools/out/ (gitignored).
+// Written: the program's compiler and whether it was analysed, every function (entry, body size, min/max address,
+// number of address ranges, name, namespace, calling convention, thunk target, whether Function ID named it), every
+// non-function label inside executable memory, the memory blocks, the program's entry symbols, and a coalesced
+// coverage map of the executable blocks: maximal runs of instructions, of defined data (with the data type) and of
+// undefined bytes. The file describes layout and names only; it holds no bytes of the program. It is derived from the
+// owner's executable all the same and stays under tools/out/ (gitignored).
 //
 // usage (headless):  -postScript ExportFunctions.java <output.json>
 //@category FNV
@@ -32,6 +32,7 @@ import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolIterator;
 import ghidra.program.model.symbol.SymbolTable;
 import ghidra.program.model.symbol.SymbolType;
+import ghidra.program.util.GhidraProgramUtilities;
 
 public class ExportFunctions extends GhidraScript {
 
@@ -80,6 +81,13 @@ public class ExportFunctions extends GhidraScript {
 			w.print("\"image_base\":" + hex(currentProgram.getImageBase()) + ",");
 			w.print("\"language\":" + q(currentProgram.getLanguageID().getIdAsString()) + ",");
 			w.print("\"compiler_spec\":" + q(currentProgram.getCompilerSpec().getCompilerSpecID().getIdAsString()) + ",");
+			// Provenance (2026-11-04): the compiler Ghidra analysed under ("visualstudio:unknown" once ConfigureAnalysis
+			// has set it, "unknown" for the A1.3 analysis) and whether auto-analysis ever completed on the saved program
+			// (an interrupted second run leaves it imported but unanalysed). analyze_image.ps1 checks both.
+			w.print("\"compiler\":" + q(currentProgram.getCompiler()) + ",");
+			w.print("\"analyzed\":" + GhidraProgramUtilities.isAnalyzed(currentProgram) + ",");
+			println("ExportFunctions: compiler " + currentProgram.getCompiler() + ", analysed " +
+				GhidraProgramUtilities.isAnalyzed(currentProgram));
 
 			w.print("\"blocks\":[");
 			boolean first = true;
