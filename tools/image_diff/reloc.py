@@ -1046,7 +1046,7 @@ def code_items(T, code_islands, out_of_scope):
         if i >= 0 and islands[i][0] <= s < islands[i][0] + islands[i][1]:
             continue                                            # a code.obj item: compared above
         if T.anchors.get(s):
-            names_here = sorted(T.orig_names.get(s, ()), key=len) or (it.get('names') or ['EH piece'])
+            names_here = sorted(T.orig_names.get(s, ()), key=lambda x: (len(x), x)) or (it.get('names') or ['EH piece'])
             out.append({'orig': s, 'size': e - s, 'relink': set(T.anchors[s]), 'symbols': names_here[:1],
                         'units': [it.get('provider', '')], 'kind': 'function', 'eh': True})
     return out
@@ -1738,7 +1738,7 @@ def rules(orig, rel, T, cmp, oi, units, tls_fields):
     by_orig = sorted((s, n, r) for r, s, n in isl)
     ostarts = [x[0] for x in by_orig]
     past = []
-    for o, v, c in set(cmp.results):
+    for o, v, c in sorted(set(cmp.results)):                 # sorted: the same output on every run
         if c in ('translated', 'one past the end of the item before') or c.startswith('literal equal'):
             continue
         # an island J below the relink target, with the target at J's start + (o - J's original start) but past
@@ -1975,7 +1975,8 @@ def main():
     ap.add_argument('--snapshot', default=SNAPSHOT)
     ap.add_argument('--image', default=IMAGE)
     ap.add_argument('--units', default=UNITS)
-    ap.add_argument('--out-of-scope', default=OUT_OF_SCOPE, help='the A1.3 inventory (names the runtime sections)')
+    ap.add_argument('--out-of-scope', help='the A1.3 inventory (names the runtime sections); default: the '
+                                           'snapshot\'s tools_out/out_of_scope.json, else tools/out/out_of_scope.json')
     ap.add_argument('--out', default=OUT)
     args = ap.parse_args()
 
@@ -1998,7 +1999,10 @@ def main():
     with open(os.path.join(args.snapshot, 'tools_out', 'rtti_worklist.json'), encoding='utf-8') as f:
         worklist = json.load(f)
     oos = None
-    if args.out_of_scope and os.path.exists(args.out_of_scope):
+    if not args.out_of_scope:                                   # the snapshot carries a copy since 2026-11-03 23:35
+        snap = os.path.join(args.snapshot, 'tools_out', 'out_of_scope.json')
+        args.out_of_scope = snap if os.path.exists(snap) else OUT_OF_SCOPE
+    if os.path.exists(args.out_of_scope):
         with open(args.out_of_scope, encoding='utf-8') as f:
             oos = json.load(f)
     else:

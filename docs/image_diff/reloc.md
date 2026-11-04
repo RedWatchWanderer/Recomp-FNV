@@ -4,13 +4,14 @@
 `b25039b4…`, linked by the code of commit `cbecb92`; original `826949ea…`.)
 
 ```
-python tools/image_diff/reloc.py --out-of-scope <main checkout>/tools/out/out_of_scope.json
+python tools/image_diff/reloc.py
   -> tools/out/image_diff_reloc.json        the spec's items (148,580; with `rule` and `offsets`), gitignored
   -> tools/out/image_diff_reloc_stats.json  every count below, the acceptance tests, the rule tables
 ```
 
-It reads only the snapshot (`C:/fnv-toolchain/image_diff/snapshot/`), the original image, `fnv_decomp/build/units.json`
-and the A1.3 inventory, takes 40 seconds, and writes addresses, sizes, counts and names only. Requirements: Python 3.8
+It reads only the snapshot (`C:/fnv-toolchain/image_diff/snapshot/`, whose `tools_out/out_of_scope.json` is the A1.3
+inventory, sha256 `1e33ebb9…`), the original image and `fnv_decomp/build/units.json`, takes 40 seconds, writes the same
+bytes on every run, and writes addresses, sizes, counts and names only. Requirements: Python 3.8
 (run with 3.8.2) and its standard library, no third-party package; it imports this repository's `tools/pe_info.py` (the
 PE parser) and `tools/x86_len.py` (instruction lengths and rel32 fields). Nothing was installed for it. The
 mechanisms below were read from the units' own objects (`C:/fnv-toolchain/obj`, unedited) with `tools/coff_lib.py`.
@@ -275,7 +276,8 @@ object ("bound here"), so the statics' references kept the units' short arrays.
 
 The vftables the decomp declares as plain data (`?DAT_01011d68@@3HA`, `kVtbl_ExtraDataList`, `_g_vtblAgent` …) are
 copied into `globals.obj` from slot 0, so the 4 bytes before belong to whatever precedes: 0 in 205, another item's
-pointer in 3, where the original has a complete-object locator. `typeid` or `dynamic_cast` on such an object reads a
+pointer in 3, where the original has a complete-object locator. None of the 208 is among the work list's 2,328 placed
+vftables, whose locators option A copies: they are vftables the link treats as data. `typeid` or `dynamic_cast` on such an object reads a
 null or foreign locator. *Rule*: a vftable copied for the link starts at slot -1 when the original has a locator
 there, and the locator (with its hierarchy) comes with it, as option A gives every placed class. *Example*: 0x01011d68
 (alchemyitem.cpp): slot -1 points at the locator 0x01101f38 in the original; the relink's copy at 0x00fd8488 has 0
@@ -321,12 +323,17 @@ The 268 classes compiled without RTTI (146 of them placed classes), the 9 import
 
 ## Corrections to the other docs
 
+One row per number where this snapshot's measurement differs from `docs/link.md` or the spec.
+
 | where | says | measured here |
 |---|---|---|
 | link.md, Checks: "Reached" | 65,774 of 68,655 listed functions in the image (2,881 not) | 65,805 of 68,657 listed addresses placed (by their own symbol or another unit's name for the address), 2,852 not; link.md counts reached functions, this counts placements in the map |
-| link.md, Checks: "Imports" and Hazards | 272 against 280; kernel32 adds `GetFullPathNameW` | 271 against 280: 9 missing (`CreateFileW`, `GlobalMemoryStatus`, 6 user32, wsock32 #12), none added |
+| link.md, Checks: "Imports" and Hazards: "Imports" | 272 against 280; kernel32 adds `GetFullPathNameW` | 271 against 280: 9 missing (`CreateFileW`, `GlobalMemoryStatus`, 6 user32, wsock32 #12), none added |
 | spec, acceptance 2 | 8 missing imports | 9 |
+| spec, acceptance 1 | hkpBvTreeStreamAgent's vftable, fixed: 14 slots | run 14 in both, but the relink's copy has 0 at slot -1 where the original has a locator (rule 5) and the destructor `FUN_00d2eae0` stores the unit's 4-slot static (rule 4): the item is D |
+| spec, acceptance 1; link.md, launch 63 | 244 vftable slots the original's code points at | 14 by this definition: an address strictly inside a vftable run (relocated code pointers from a vftable start, ended by the next vftable code installs or a unit names `??_7`) that a relocated field of the original's code points at; 33 `call [slot]` instructions reach them. 9 addresses inside the runs carry a unit's name. (W4 counts 10 and W2 82, each by its own definition) |
 | link.md, Hazards: "Traps" | 146 vftable slots and 2 table entries point at `_fnv_unreachable` | 110 relink fields hold it in the image, all past the end of the original's item (the rest are in pieces the link prunes) |
-| spec, acceptance 1; link.md, launch 63 | 244 vftable slots the original's code points at | 14 addresses by the original's `.reloc` (33 `call [slot]` instructions); 9 addresses inside vftable runs carry a unit's name |
 | link.md, Hazards: "TLS" | every object's TLS block is a copy, "the binding sends every access to one of them. Harmless" | 1,994 TLS fields reach 32 original offsets through 221 copies; 13 offsets written through one copy and read through another; 7 offsets with other initial values; one field past the template (rule 1) |
 | link.md, RTTI hierarchies, the descriptor rule | "A name placed at several addresses, or where the original has no descriptor, would be left alone: there are none" | 4 descriptor names are bound at two addresses, one of them another class's descriptor (`TESObjectANIO`, `TESFaction`, `ActorValueInfo`, `BGSPerk`), and their references reach the wrong class (rule 2) |
+| link.md, RTTI hierarchies, outcome | every placed class gets the original's locator at slot -1 | true for the work list's 2,328 placed vftables; 208 other vftables (declared as data, copied from slot 0) have 0 or another item's pointer at slot -1 where the original has a locator (rule 5) |
+| link.md, Hazards: "Initialiser order" | the three libcpmt initialisers run together after the first two game initialisers instead of at slots 3, ~8,000 and ~17,700 | in the original `wclog` is entry 2 (slot 3), `iosptrs` entry 6 (slot 7), `locale0` entry 17,718 (slot 51,133) of 17,728 entries in 51,144 slots; the relink's table starts with 18 runtime entries (libcpmt's `cout`, `cin`, `xlock`, `wcerr` and `iosptrs` initialisers, `locale0`'s at entry 17); 14 relink entries in all match nothing in the original's table, and no entry lies in `wclog.obj` |
