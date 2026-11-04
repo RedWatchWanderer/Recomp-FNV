@@ -1150,7 +1150,20 @@ class Compare:
             if block and ob[i - n] in (0xc3, 0xc2, 0xe9, 0xeb):
                 size = i
                 break
-        return all(ob[q] == rb[q] for q in range(size) if not mask[q])
+        if not all(ob[q] == rb[q] for q in range(size) if not mask[q]):
+            return False
+        if ob[:2] == b'\xff\x25' and size <= 8:
+            # an import thunk is all relocated field: the same thunk is one through a slot of the same import
+            return self.import_at(o.pe, struct.unpack('<I', ob[2:6])[0]) == self.import_at(
+                r.pe, struct.unpack('<I', rb[2:6])[0]) is not None
+        return True
+
+    def import_at(self, pe, slot):
+        if not hasattr(pe, 'slot_names'):
+            from pe_info import imports
+            pe.slot_names = {int(f['iat'], 16): '%s!%s' % (d['dll'].lower(), f.get('name') or '#%d' % f.get('ordinal'))
+                             for d in imports(pe.img) for f in d['functions']}
+        return pe.slot_names.get(slot)
 
     def identity(self, i, T, t2, T2):
         """Why a reference that reaches other code is still the same declared function, or None: the runtime's
@@ -1694,9 +1707,16 @@ class Report:
                 continue
             site, j, (cls, why, t2) = ex
             sev = self.severity(cls, why, w)
-            self.add(i, cls, '%d reference(s) differ; e.g. at %s the original reaches %s (%s), the relink %s %s: %s' % (
-                n, hx(site), hx(it.rows[j][0]), (self.name_of(j) or '')[:60], hx(t2 or 0),
-                (r.name_at(t2) or '')[:60] if t2 else '', why), sev, here, row[1] - row[0])
+            binds = ''
+            if cls == 'C' and sev == 'stop' and t2:
+                for nm in sorted(c.exact_name(t2)):
+                    at = sorted(o.unit_names.get(nm, ()))
+                    if at:
+                        binds = '; units bind %s to %s' % (nm, ', '.join(hx(x) for x in at[:4]))
+                        break
+            self.add(i, cls, '%d reference(s) differ; e.g. at %s the original reaches %s (%s), the relink %s %s: %s%s' % (
+                n, hx(site), hx(c.orig_target(*o.out[i][j]) or it.rows[j][0]), (self.name_of(j) or '')[:60],
+                hx(t2 or 0), (r.name_at(t2) or '')[:60] if t2 else '', why, binds), sev, here, row[1] - row[0])
 
     def severity(self, cls, why, w):
         if w != 'strict':

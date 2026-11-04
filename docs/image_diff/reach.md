@@ -76,7 +76,11 @@ does not reproduce; the finding is that reference (the *frontier*), not the miss
   copy; 0x00ece2f0) = 68,655; the map has 65,795 of them (link.json agrees). docs/link.md's 2,881 predates the rules
   of launches 57-66. Of the 2,860, **2,799 are dead in the original**, and the relink keeps none of the original's
   dead functions: the two programs' reach agrees on 68,594 of 68,655 listed functions. **61 (6,241 bytes) are
-  reached in the original** and classed below (F, behind their frontier).
+  reached in the original.** Stage 2 finds a twin for 25 of them (the same bytes under another name: the 8 import
+  thunks the recipe lists as `FUN_`, each jumping through a slot of the same import on both sides, and 17 virtual
+  functions and helpers an object compiles the same); 36 are F: 19 reached only through vftable slots nothing
+  reachable stores, 16 iostream templates behind libcpmt's own copies, and 1 stop (`TrapEntry`'s slot 1). F's other
+  86 rows are EH and runtime pieces (82) and 4 vftables.
 - **Imports**: the snapshot imports 271 of 280 (not 272: `GetFullPathNameW` is no longer added). All 9 it lacks
   (`CreateFileW`, `GlobalMemoryStatus`, user32's 6 hook and window-text functions, wsock32 #12) are used only by code
   the original cannot reach (`CreateFileW` only by libcmt's `wopen.obj`, which nothing reachable pulls in): OK, dead
@@ -127,11 +131,15 @@ The three functions that store the copies are the 3 A function rows.
 | `Lighting30Shader_s::FUN_00bbce70` | 0x00bbcfb9 | 0x01201100 | the same 0x01201170 storage |
 | `FUN_00853de0` | 0x00853df3 `mov ecx, [eax*4+imm]` | base 0x011a11fc | base 0x01125a4c = the original's 0x011a111c: 0xe0 lower |
 
-The first is a type check against the wrong class: `redirect_descriptors` (launch 47) redirects references that
-*name* a type descriptor (`??_R0...`), and this one names a decomp variable. The other three look like lost
-addends: the relink's field holds a named address where the original holds that address minus or plus a constant.
-They want a look in the object before a rule (the table base of `FUN_00853de0` may be the start of an indexed
-array whose index the decomp biases).
+The first is a type check against the wrong class, through names the units bind to two addresses: testopicinfo.cpp
+binds `??_R0?AVActorValueInfo@@@8` to 0x011861dc and `??_R0?AVBGSPerk@@@8` to 0x0119a554 (the reverse of the
+original's class names there), other units bind each of the two names to both addresses, and actorvalue.obj defines
+the descriptor under both `?typeinfo_BGSPerk@@3HB` and `??_R0?AVActorValueInfo@@@8` at relink 0x01104158.
+`redirect_descriptors` (launch 47) leaves a name bound to several addresses alone by design, so the reference
+resolves by name. The next two are a lost addend: every unit binds `?DAT_01201170@ConstantMaps@@3PADA` to 0x01201170
+only, the original's field is 0x01201100 (that address - 0x70), so the matched object carries the addend -0x70 in
+the field, and the relink's value has none. `FUN_00853de0` (bgssaveloadstructs.cpp, whose map names neither
+address) reads from a base 0xe0 below the original's; it wants a look in the object (its index may be biased).
 
 ### The notes, by kind
 
@@ -161,11 +169,12 @@ array whose index the decomp biases).
 ### Acceptance, as this method sees it
 
 1. `s_TaskletManager` (0x011f8270): every reference of verified code reaches one storage, and its 0x878 bytes lie
-   in one globals.obj island with the original's layout: OK. hkpBvTreeStreamAgent's vftable: the copy its
-   constructor stores has all 14 slots (OK), and the destructor stores a 5-slot copy (D, above): the launch-57 fix
-   is incomplete. The descriptor 0x01183fd0: all 25 references reach one storage, 0x011099c0: OK. Code references
-   to a vftable slot past the first (this method finds 33 such relocated pointers in the original's code; link.md's
-   244 counts addresses inside runs another way): all 33 reach the same slot inside a copy of that vftable.
+   in one globals.obj island with the original's layout: OK. The descriptor 0x01183fd0: all 25 references reach one
+   storage, 0x011099c0: OK. **hkpBvTreeStreamAgent's vftable: acceptance 1 is not met**: the copy its constructor
+   stores has all 14 slots (OK), and its destructor stores a 5-slot copy (D, above), a new place of launch 57's kind
+   (a finding, not a failure of the method). **The 244 slots: unresolved**: this method finds 33 relocated pointers
+   of the original's code to a vftable slot past the first, all reaching the same slot inside a copy of that
+   vftable; link.py's 244 counts something this method does not reproduce.
 2. The 146 vftables without a locator: D (debt), 146. `_fnv_unreachable`: the relink holds 110 pointers to it; 105
    lie past the original's item, 1 is where the original has code (the destructor's copy above), 4 cannot be placed.
    The imports: 9 missing, all dead in the original (OK, see stage 1).
@@ -181,16 +190,25 @@ array whose index the decomp biases).
   on objects' placements; these six reach it under other names. Worked example: `hkpBvTreeStreamAgent`'s destructor
   0x00d2eae0, `mov dword [esi], 0x010ce838` in the original, `mov dword [esi], 0x00fba400` in the relink, where
   0x00fba400 holds 5 slots and no locator.
-- **C, "type descriptors by address, whatever the name"**: extend `redirect_descriptors` from names of type
-  descriptors to every relocation whose original target is a type descriptor. Worked example:
-  `TESTopicInfo::InitItem` at 0x0061d604.
+- **C, "a type descriptor of verified code by the original's pointer"**: for a relocation of verified code whose
+  original target is a type descriptor, the original's pointer at that site decides, also when the name it carries
+  is bound to several addresses (the case `redirect_descriptors` leaves alone). Worked example:
+  `TESTopicInfo::InitItem` at 0x0061d604 (`push 0x011861dc`, BGSPerk; the relink pushes ActorValueInfo's).
 - **C, "keep the original's addend"**: a relocation whose relink value is a named address where the original's
-  field is that address plus a constant (0x70, -0xe0): check `bindings` against the field's full original value.
-  Worked example: `??1FUN_00bbc9c0` at 0x00bbcb3f.
+  field is that address plus a constant (-0x70, -0xe0): check `bindings` against the field's full original value.
+  Worked example: `??1FUN_00bbc9c0` at 0x00bbcb3f (`mov edi, 0x01201100`; the relink's is the storage of
+  0x01201170).
 - **C (notes), "a listed function's callers call the listed copy"**: bind by address to the listed function even
   when the reference names another compile of it or a runtime function a unit bound to that address. Worked
   example: 0x0042fa60's call of placement `operator new` at 0x0042faae.
 - **F**: nothing on its own; each F follows its frontier (the rules above, the runtime twins as debt).
+
+## Defaults taken at the stage 1 gate (the three questions to the manager had no answer yet)
+
+- C++ EH metadata and SEH scope tables are not "table slot" roots (12,621 slots); they are walked through their
+  function.
+- The JSON has one row per item this method classes, OK included: 85,684 rows, about 23 MB (gitignored).
+- The 9 imports the relink lacks are OK (dead in both), not D.
 
 ## What this method does not see
 
