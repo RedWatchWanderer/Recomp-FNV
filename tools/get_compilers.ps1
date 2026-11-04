@@ -220,5 +220,8 @@ foreach ($c in $Compilers) {
 foreach ($c in $Compilers | Where-Object { $_ -ne 'sp1' }) {
     if ((Test-Path "$Dest\sp1\SDK") -and -not (Test-Path "$Dest\$c\SDK")) { Copy-Tree "$Dest\sp1\SDK" "$Dest\$c\SDK" }
 }
-Write-Host "`nSet (User scope, then restart the terminal / Claude app):" -ForegroundColor Cyan
-Write-Host "  FNV_MSVC9_ROOT=$Dest\sp1   FNV_MSVC9_RTM_ROOT=$Dest\rtm   FNV_MSVC8_ROOT=$Dest\vc8"
+Write-Host "`nNext (docs/rebuild.md, step 2): point the tools at them in the shell you build from:" -ForegroundColor Cyan
+Write-Host "  . tools\toolchain_env.ps1 -Root $Dest"
+Write-Host "  sets FNV_MSVC9_ROOT=$Dest\sp1, FNV_MSVC9_RTM_ROOT=$Dest\rtm, FNV_MSVC8_ROOT=$Dest\vc8 and FNV_TOOLCHAIN=$Dest;"
+Write-Host "  add -Persist to store them for your user (a terminal opened afterwards sees them)."
+Write-Host "  The unpacking scratch $Dest\work is not needed once the three digests above match."

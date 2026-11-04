@@ -26,13 +26,14 @@ powershell -File tools\ghidra\analyze_image.ps1 -MaxCpu 8 -HeapSize 8G
 ```
 
 With no project at `C:\fnv-toolchain\ghidra_v2` it imports and analyses the plain image (about 20 minutes on 8 cores)
-and writes `tools\out\ghidra_functions_v2.json`. With the project there it only re-exports it, read-only (a minute).
+and writes `tools\out\ghidra_functions.json`, the file `tools/out_of_scope.py` reads. With the project there it only
+re-exports it, read-only (a minute).
 Ghidra 12.1.4 and JDK 21 come from `tools\ghidra_env.ps1` (written by `tools\get_ghidra.ps1`; a git worktree needs
 its own copy, the file is per machine and not tracked).
 
 | flag | effect |
 |---|---|
-| (none) | two runs into `C:\fnv-toolchain\ghidra_v2`, export `tools\out\ghidra_functions_v2.json` |
+| (none) | two runs into `C:\fnv-toolchain\ghidra_v2`, export `tools\out\ghidra_functions.json` (the inventory's input) |
 | `-Reanalyze` | import and analyse again (`-overwrite`), even if the project exists |
 | `-Legacy` | the A1.3 procedure, for comparison: one run, the compiler as Ghidra detects it, into `C:\fnv-toolchain\ghidra_legacy`, export `tools\out\ghidra_functions_legacy.json` |
 | `-ProjectDir`, `-Out`, `-Image` | other places; `-MaxCpu`, `-HeapSize`, `-TimeoutSeconds` for the analysis |

@@ -41,7 +41,10 @@ sys.path.insert(0, os.path.join(ROOT, 'tools'))
 from pe_info import Image          # noqa: E402  (the repo's own PE reader)
 from x86_len import decode_one, DecodeError, PREFIXES   # noqa: E402
 
-MAIN_CHECKOUT = r'C:/Users/gamem/Downloads/fnv-spellcraft/fnv-spellcraft'
+# a git worktree of this repository under <main checkout>/.claude/worktrees/<name> has no tools/out of its own: read
+# the main checkout's, three folders up; any other checkout reads only its own
+MAIN_CHECKOUT = (os.path.dirname(os.path.dirname(os.path.dirname(ROOT)))
+                 if os.path.basename(os.path.dirname(os.path.dirname(ROOT))) == '.claude' else ROOT)
 # the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
 TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
 SNAPSHOT = TOOLCHAIN + '/image_diff/snapshot'

@@ -14,11 +14,12 @@
 # every analyzer whether it can analyse the program when it sets up the analysis, before the pre-scripts of that run,
 # so the compiler must be set in a run of its own that saves the program before the run that analyses.
 #
-# -Legacy keeps the A1.3 procedure for comparison: one run, the compiler as Ghidra detects it. Defaults never touch
-# what the link depends on (tools\out\ghidra_functions.json feeds tools\out_of_scope.py, whose out_of_scope.json the
-# link reads): the two-run procedure writes C:\fnv-toolchain\ghidra_v2 and tools\out\ghidra_functions_v2.json, -Legacy
-# C:\fnv-toolchain\ghidra_legacy and tools\out\ghidra_functions_legacy.json. The A1.3 project (C:\fnv-toolchain\ghidra)
-# and the static check's projects (C:\fnv-toolchain\ghidra_relink) are records: this script refuses to open them (copy
+# -Legacy keeps the A1.3 procedure for comparison: one run, the compiler as Ghidra detects it. The two-run procedure
+# is the analysis the link's inventory uses: it writes C:\fnv-toolchain\ghidra_v2 and tools\out\ghidra_functions.json,
+# the file tools\out_of_scope.py reads, whose out_of_scope.json the link reads. -Legacy writes
+# C:\fnv-toolchain\ghidra_legacy and tools\out\ghidra_functions_legacy.json, which no tool reads by default.
+# The A1.3 project (C:\fnv-toolchain\ghidra) and the static check's projects (C:\fnv-toolchain\ghidra_relink) are
+# records: this script refuses to open them (copy
 # a project elsewhere to re-export it). A project that exists is only re-exported (-noanalysis -readOnly: the program
 # is not saved); -Reanalyze imports and analyses again (-overwrite). The export goes to <Out>.partial first and
 # replaces <Out> only if the program was analysed (an interrupted run 2 leaves an imported, unanalysed program) and,
@@ -44,10 +45,10 @@ $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 $toolchain = if ($env:FNV_TOOLCHAIN) { $env:FNV_TOOLCHAIN } else { 'C:\fnv-toolchain' }
 if (-not $ProjectDir) { $ProjectDir = if ($Legacy) { "$toolchain\ghidra_legacy" } else { "$toolchain\ghidra_v2" } }
 if (-not $Out) {
-    $Out = Join-Path $root ('tools\out\' + $(if ($Legacy) { 'ghidra_functions_legacy.json' } else { 'ghidra_functions_v2.json' }))
+    $Out = Join-Path $root ('tools\out\' + $(if ($Legacy) { 'ghidra_functions_legacy.json' } else { 'ghidra_functions.json' }))
 }
 $records = @{
-    'C:\fnv-toolchain\ghidra' = 'the A1.3 analysis (tools\out\ghidra_functions.json came from it)'
+    'C:\fnv-toolchain\ghidra' = 'the A1.3 analysis (tools\out\ghidra_functions_a13.json came from it)'
     'C:\fnv-toolchain\ghidra_relink' = "the static check's analyses (tools\image_diff\ghidra_run.py)"
 }
 $full = [IO.Path]::GetFullPath($ProjectDir).TrimEnd('\')

@@ -1005,6 +1005,17 @@ def main():
         return 0
     if processes({'falloutnv.exe', os.path.basename(args.exe).lower(), 'falloutnv_1.4.0.525_plain_oep.exe'}):
         raise SystemExit('a game process is already running; close it first')
+    if not os.path.isfile(os.path.join(args.game, 'FalloutNV.exe')):     # --game defaults to this project's folder
+        raise SystemExit('no FalloutNV.exe in %s: pass --game <your game folder>' % args.game)
+    # The game appends sLocalSavePath to Documents\My Games\FalloutNV, so the run's save folder can only be given to
+    # it relative to that folder: on another drive no path can work. Refuse before anything is made.
+    prefs = prefs_folder()
+    prefs_drive = os.path.splitdrive(prefs)[0] if prefs else ''
+    saves_drive = os.path.splitdrive(os.path.abspath(args.saves or RUN_SAVES))[0]
+    if prefs and saves_drive.lower() != prefs_drive.lower():
+        raise SystemExit("the run's save folder must be on the drive of your Documents folder (%s): the game appends "
+                         "sLocalSavePath to %s, so a folder on %s cannot work; pass --saves <a folder on %s>"
+                         % (prefs_drive, prefs, saves_drive, prefs_drive))
     exe = os.path.abspath(args.exe)
     relink = os.path.exists(os.path.splitext(exe)[0] + '.map')
     syms = Symbols(exe, relink)
@@ -1047,7 +1058,6 @@ def main():
     for spec, how in unresolved.items():
         print('not placed: %s (%s)' % (spec, how))
     stamp = time.strftime('%Y%m%d-%H%M%S')
-    prefs = prefs_folder()
     run_saves = os.path.abspath(args.saves or os.path.join(RUN_SAVES, stamp))
     made_saves = not os.path.isdir(run_saves)
     os.makedirs(run_saves, exist_ok=True)

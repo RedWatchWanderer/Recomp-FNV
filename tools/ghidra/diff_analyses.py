@@ -2,7 +2,7 @@
 """Two Ghidra analyses of the plain image, and the A1.3 inventories made from them, side by side.
 
     python tools/ghidra/diff_analyses.py
-        [--old-ghidra tools/out/ghidra_functions.json] [--new-ghidra tools/out/ghidra_functions_v2.json]
+        [--old-ghidra tools/out/ghidra_functions_a13.json] [--new-ghidra tools/out/ghidra_functions.json]
         [--old-bodies <functions.tsv>] [--new-bodies <functions.tsv>] [--reference-bodies <functions.tsv>]
         [--old-scope tools/out/out_of_scope.json] [--new-scope tools/out/out_of_scope_v2.json]
         [--islands tools/out/code_islands.json] [--image C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe]
@@ -379,8 +379,8 @@ def compare_scopes(old_path, new_path, islands_path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     out_dir = os.path.join(ROOT, 'tools', 'out')
-    ap.add_argument('--old-ghidra', default=os.path.join(out_dir, 'ghidra_functions.json'))
-    ap.add_argument('--new-ghidra', default=os.path.join(out_dir, 'ghidra_functions_v2.json'))
+    ap.add_argument('--old-ghidra', default=os.path.join(out_dir, 'ghidra_functions_a13.json'))
+    ap.add_argument('--new-ghidra', default=os.path.join(out_dir, 'ghidra_functions.json'))
     ap.add_argument('--old-bodies', help='functions.tsv (tools/image_diff/ghidra_export.java) of the old analysis')
     ap.add_argument('--new-bodies', help='functions.tsv of the new analysis')
     ap.add_argument('--reference-bodies', help='functions.tsv of another analysis made the way the new one was')
