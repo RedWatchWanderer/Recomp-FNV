@@ -508,7 +508,7 @@ and OK:
 
 W3 and W6 were not run on it: their "after rules" numbers describe the final relink only.
 
-**Play, as milestone 2 did** [unverified: `docs/plan.md`; `docs/link.md`, launches 42-73]:
+**Play, as milestone 2 did** (launches 42-73 of `docs/link.md`; the kit trial):
 
 1. the main menu with no debugger;
 2. a new game in Goodsprings by `coc`;
