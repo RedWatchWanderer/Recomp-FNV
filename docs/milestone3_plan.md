@@ -143,3 +143,195 @@ and each resource is aligned to 4 (6 bytes of padding in all). The relink's star
 The original's layout is not what link.exe 9.0's cvtres writes from a `.res`; it reads like a resource section
 written by another tool after the link [unverified guess: the `SPAFILE` RCDATA is a Games for Windows LIVE title file,
 which a post-build step embeds]. Part 2, "The rest of the image", has the provider.
+
+## Part 2. The mechanisms, tested
+
+Each mechanism ran on a trial link of its own under `C:/fnv-toolchain/link_m3/<name>/`, measured by
+`tools/layout_diff.py`. Most trials are link.exe alone on the baseline's inputs (its response file copied and edited:
+options, input order; 8 to 66 seconds instead of link.py's 146), some on copies of the inputs edited by scratch
+scripts (section names, alignment, extracted library members), one on a link.py run with an uncommitted change that
+writes where link.py knows each object section stands in the original (`places.json`). Every trial's commands and
+scripts are in the hand-over folder `m3-experiments/` (outside the repository); `tools/link.py` is unchanged in every
+commit. The comparison that decides is the raw bytes and the addresses, nothing masked; since no trial puts a stage's
+pieces at their original addresses yet, the numbers here are about order and completeness, the precondition.
+
+| trial | what changed | `.text` bytes | listed placed | runs | longest run (functions / bytes) | LIS | inversions | breaks | folds | runtime sections in order | `.rdata` LIS / inversions | imports missing / extra |
+|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|---|---|
+| `base` | none | 11,762,825 | 65,795 | 44,643 | 4 / 47,140 | 11,512 | 0.2883 | 44,642 | 1,380 | 171 of 581 | 22,003 / 75,029,730 | 9 / 0 |
+| `noicf` | `/OPT:NOICF` | 11,894,169 | 65,797 | 44,374 | 4 / 47,140 | 11,656 | 0.2881 | 44,373 | **0** | 171 of 581 | 22,003 / 75,028,896 | 9 / 0 |
+| `noref` | `/OPT:NOREF,NOICF` | 15,807,653 | **68,657** | 47,587 | 3 / 36,734 | 12,289 | 0.2899 | 47,586 | 0 | 171 of 599 | 20,158 / 96,434,332 | **0** / 8 |
+| `order` | NOICF, `/ORDER` of 61,064 public names | 11,894,153 | 65,797 | 3,550 | 2,776 / 894,109 | 58,694 | 0.0200 | 3,549 | 0 | 171 of 581 | as `noicf` | 9 / 0 |
+| `order_statics` | `order` with C names fixed, statics listed | 11,894,169 | 65,797 | 3,356 | 5,142 / 1,536,851 | 58,836 | 0.0184 | 3,355 | 0 | 171 of 581 | as `noicf` | 9 / 0 |
+| `liborder` | NOICF, libraries in the original's order | 11,894,153 | 65,797 | 44,374 | 4 / 47,140 | 11,656 | 0.2881 | 44,373 | 0 | 211 of 581 | as `noicf` | 9 / 0 |
+| `objorder` | `liborder` with objects by lowest address | | 65,797 | 44,253 | 4 / 47,140 | 18,508 | 0.0853 | | 0 | 214 of 581 | | 9 / 0 |
+| `importorder` | `liborder` + an object naming the original's imports in IAT order | | | | | | | | | | | 9 / 0 (DLL order the original's) |
+| `secnames` | NOICF, each listed function's section `.text$<address>`, islands too | 11,894,185 | 65,797 | 1,415 | 2,575 / 1,027,915 | 65,780 | **0.0001** | 1,414 | 0 | 171 of 581 | as `noicf` | 9 / 0 |
+| `secnames_noref` | `secnames` + NOREF + alignment of 50 sections | 15,807,141 | 68,657 | **83** | **8,048 / 1,909,978** | **68,640** | 0.0001 | **82** | 0 | 171 of 599 | as `noref` | 0 / 8 |
+| `runtime_keyed` | + the 318 runtime members extracted, sections keyed | 15,812,397 | 68,657 | 84 | 8,048 / 1,909,978 | 68,640 | 0.0001 | 83 | 0 | **602 of 602** | as `noref` | 0 / 11 |
+| `keyed` | everything link.py places keyed: code, funclets, data, literals | 15,807,547 | 68,657 | 211 | 2,052 / 895,165 | 68,640 | 0.0001 | 210 | 0 | 602 of 602 | **28,127 / 714,700** | 0 / 11 |
+| `debug` | `noref` + `/DEBUG` | 15,807,653 | | | | | | | | | | debug directory and record in the original's places |
+| `const` | `noicf` + globals.obj's `CONST` island named `CONST` | | | | | | | | | | | a `CONST` section between `.tls` and `.rsrc` |
+
+### Identical-code folding (`/OPT:ICF`): the original folded nothing
+
+The relink folds 1,380 listed functions into 350 addresses. In the original, 232 of those groups (1,101 functions)
+are byte for byte identical, raw bytes, and still sit at distinct addresses; the other 118 groups differ only where
+their rel32 fields do (one target, two call sites). link.exe with `/OPT:ICF` would have folded the 232: **the original
+was linked without identical-code folding.** With `/OPT:NOICF` the relink folds nothing (0 relink addresses carry two
+listed ones), at a cost of 131,344 bytes of `.text` and 85,680 of `.rdata` (ICF also folds identical read-only data:
+literals, vftables). The fold at 0x0045cec0 that `docs/image_diff/compiled.md` names (W4) is one of the 118. The 10
+addresses the recipe lists twice are one function under two names, not folds, and need nothing.
+
+This also settles the switch's finding (`docs/ghidra_reanalysis.md`, "The switch, measured"): with nothing folded,
+link.exe chooses no representative, so the 3,260 statics named from another copy and the 320 bytes `WinMain` moved
+cannot recur. **Verdict: `/OPT:NOICF`.** Together with the next section and the CodeView record (Part 1), the
+original's options were those `/DEBUG` implies when `/OPT` is not given: `/OPT:NOREF,NOICF`.
+
+### Unreferenced code (`/OPT:REF`): the original pruned nothing
+
+With `/OPT:NOREF` every one of the 68,657 listed addresses is placed by its own symbol (2,862 missing before), and the
+9 missing imports come back. So what kept the 2,799 functions nothing reaches was no reference and no shared section:
+**the original's linker pruned nothing**, and its objects held exactly what its image holds. Ours hold more: the
+`noref` image has 15.8 MB of code against 12.4, made of 350,923 bytes of link.py's renamed duplicate copies
+(`<name>$fnvdup<object>`), 3,161,812 of other decomp-only COMDATs (unlisted compiles, the decomp's own helpers), and
+the runtime's members pulled whole (351,826 bytes against 160,127, 65 members more than the original's, 8 imports
+more).
+
+So the kept set must be decided by link.py, by address, not by link.exe by reference: every section that is an
+original piece (a listed function, its funclets and EH tables, data at a verified address, a kept literal, an island,
+a runtime section the original has) stays, one copy per original address; every other section leaves the image
+(`IMAGE_SCN_LNK_REMOVE`, which link.py already sets on the objects' emptied TLS copies), and link.py's prune stops
+emptying listed functions. Two consequences measured: NOREF keeps a dead section of `blk_00d80000_o2.obj` whose SECREL
+relocations name an absolute symbol (`?tlsArr@@3PAIA`), and link.exe stops there (LNK2016, LNK1165; the trials drop
+those 3 relocations, the kept-set rule removes the section); and the 17 runtime members only the original has
+(`_wopen`, `wfopen`, `strtod`, `qsort_s`, `wcsftime`, `wclog`, ...) are pulled by references from the dead functions:
+in `noref` only 7 are missing. The alternative, `/OPT:REF` with the 2,799 as roots (`/INCLUDE`), keeps whatever they
+reach and still lets link.exe drop what the original has and nothing reaches; it is not needed once link.py decides.
+**Verdict: `/OPT:NOREF` with an explicit kept set.**
+
+### The order file (`/ORDER`)
+
+An order file of every placed listed function's name in original address order. link.exe honours it: the inversions
+fall from 0.288 to 0.018, the longest run of one displacement grows from 4 functions to 5,142 (1.54 MB), and **the
+first 25 functions sit at their original addresses** (0x00401000..0x00401500, 941 bytes: the only trial with anything
+in place). What it taught, each measured:
+
+- link.exe decorates an order file's C names itself: for `_FUN_005b9260` it looked for `__FUN_005b9260` (142
+  LNK4037). C names are written without their leading underscore.
+- **Static functions cannot be ordered**: all 4,733 static listed functions give LNK4037 "does not exist". They would
+  need unique public names first (link.py can promote and rename).
+- Only COMDATs are ordered: code.obj's islands (plain sections) cannot be, and the runtime's assembly members are not
+  COMDATs at all.
+- Ordered COMDATs come first in their group, in the file's order; everything unordered follows in input order. So the
+  runtime lands after the game code as in the original, but nothing ordered can go after it (the 94 game functions,
+  the thunk functions and DirectInput's data the original has there), and the funclets, initialisers and destructors
+  stay in their own groups.
+
+The first place it stops working is 0x00401460, where the original has two islands (0x00401460 and 0x00401480, 25
+and 115 bytes) that the relink sorts after the whole `.text` group: everything after shifts by 160 bytes. Then the
+statics, the islands, the dead functions and the initialisers. **Verdict: works for public COMDATs of one group;
+superseded by section names, which have none of these limits.**
+
+### Object and library order on the link line
+
+The order of the inputs moves only what nothing else orders: unordered contributions, and the order in which
+link.exe pulls library members (the runtime's layout, the import table). With the libraries in the original's order
+(libcpmt before libcmt, as the original pulled them; import libraries in the original's DLL order) the runtime's
+sections improve from 171 to 211 of 581 in order (inversions 43,450 to 20,520), and with the objects sorted by their
+lowest listed address too, to 214; the listed functions' inversions fall to 0.085. Neither moves the runtime into its
+span, which follows all objects in any input order. The pull order follows the order link.exe resolves names in,
+and link.py's weak externals resolve only after the library search fails: comctl32, xinput1_3, gdi32 and dsound came
+out last. **Verdict: input order cannot reproduce the runtime; the import table's DLL order can be fixed this way
+(below, "Imports").**
+
+### Section-name sorting: the mechanism
+
+link.exe sorts the contributions of one output section by their full section name (the group, `.text` before
+`.text$x`, then by the text after `$`), and keeps input order only among equal names. globals.obj (`.rdata$G<address>`)
+and code.obj (`.text$fnv<address>`) already use this among themselves. The trials extend it to everything:
+
+- `secnames`: each listed function's section renamed `.text$<original address>` (68,657 sections), code.obj's islands
+  `.text$<address>`. LIS 65,780 of 65,797, inversions 0.0001, 1,415 runs. Statics and the generated initialisers sort
+  with the rest: a section name is not a symbol name.
+- `secnames_noref`: with `/OPT:NOREF,NOICF` and the alignment of the 50 sections at an address that is not a multiple
+  of 16 lowered to what the address allows. **68,640 of 68,657 listed functions in the original's relative order, 82
+  displacement changes left (from 44,642), the longest run 8,048 functions (1.91 MB).** Every one of the 82 is a known
+  kind: 33 are the 17 names link.exe takes from another object's copy, whose section is not renamed (link.py must make
+  the listed unit's copy the one kept); 20 are islands the original has and code.obj does not provide (code.obj makes
+  only the islands something references; the original keeps dead ones too), and 5 more initialiser and destructor
+  islands of that kind; 10 alignment; 5 NVAPI's stubs and DirectInput's data; 9 runtime pieces, which still sat in
+  plain `.text`, before every keyed section.
+- `runtime_keyed`: the 318 members of the original extracted from the SP1 `libcmt.lib`/`libcpmt.lib` into objects,
+  their 604 placed sections renamed by original address, linked before the libraries: **the runtime's 602 placed
+  sections are in the original's order, inversions 0**, interleaved by address with the game code. 98 sections the
+  inventory places name nothing their member defines and stayed unkeyed.
+- `keyed`: every section link.py itself places (`places.json`): 75,149 code sections (listed functions, funclets,
+  handler stubs), 34,374 `.rdata`, 2,005 `.data`, 577 `.bss`, and the literals link.py keeps at an original address.
+  `.rdata`: LIS 22,003 to 28,127 of 28,637, inversions 75,029,730 to 714,700. Two rules found: 520 data sections hold
+  items of several original places (non-COMDAT `.rdata` of 268 objects among them: 138,521 bytes) and must be split
+  into one section per item before they can be keyed; and copies link.py verified at the owner's address (`$fnvdup`
+  copies, another unit's identical COMDAT) got the owner's key and lay next to it (156 breaks): only the owner of an
+  address gets its key, the copies leave.
+- Cost: link.exe takes 48 to 66 seconds with about 110,000 distinct section names (8 seconds without).
+- Mechanics: `tools/coff_edit.py`'s `set_section_name` takes 8 bytes; the trials wrote COFF long names (`/<offset>`
+  into the string table, which the COFF format allows in objects and link.exe reads), as gen_code's writer does.
+- What it does to grouped names: a library's plain `.text` sorts before every key unless its member is extracted;
+  link.exe's own groups stay where it puts them (`.idata$5` first in `.rdata`, `.CRT$X*`, the debug directory at the
+  head of plain `.rdata`, `.rdata$T`, `.rdata$debug`, `.rdata$r`, `.rtc$*`, `.xdata$x`, `.idata$2..6`), so a key must
+  carry the prefix of the group the original has the piece in (`.xdata$x<address>` for an EH table) to land on the
+  right side of them. The `.CRT$X*` names are not needed by the runtime (it reads `__xc_a` and the other bounds by
+  address), only their order is.
+
+**Verdict: section names keyed by original address are the mechanism.** They order code, statics, initialisers,
+funclets, data, literals and the runtime in one rule, and leave link.exe nothing to decide. /ORDER and input order
+become unnecessary.
+
+### Alignment and the INT3 fill
+
+All 488,264 bytes of fill are alignment (Part 1), so a section's alignment and its key are all the linker needs. In
+`keyed` 564 code sections sit at an original address that is not a multiple of 16 (the runtime's own keep the
+libraries' alignment); lowered to the largest power of two that divides the address, 10 or 11 breaks remain where a
+section at a 16-aligned address is packed closer to its predecessor than the original has it (0x00be0b20,
+`NiD3DPixelShader::SetD3DPixelShader`, 4 bytes after its predecessor where the original leaves 16; the decomp's
+section is aligned to 4). The rule that covers both: **a piece's alignment is the smallest power of two that divides
+its original address and exceeds the gap before it** (at most 16). It needs no image bytes: the recipe and the
+inventory give every start and size.
+
+### String pooling and the literals
+
+330 units compile with `/GF` and 1,718 with `/O2` (which implies it), so their string literals are pooled COMDATs
+(`??_C@...`); the 1,268 `/Od` units without `/GF` put theirs in their object's `.rdata` (`$SG` symbols) among other
+items. link.py keeps a literal only where its bytes are what the original points at, and so knows each kept literal's
+original address: 9,708 sections in `keyed`. Keyed by it, they sort into the original's order. The relink holds
+48,068 read-only COMDAT copies with no known address (every object that uses a literal has its own copy; link.exe
+keeps one): with NOICF and NOREF they must leave by the kept-set rule, one copy per original address. The `$SG`
+literals of `/Od` units are part of the 520 sections that need a split.
+
+### The rest of the image
+
+- **`.rsrc`**: the original's directory differs from what link.exe's cvtres writes in three fields only: every
+  directory table has version 4.0 (cvtres: 0), every data entry code page 1252 (cvtres: 0), and the data starts at
+  the directory's end and is aligned to 4 (cvtres: 16, then 8). The tables, strings and entries are otherwise laid
+  out alike (24 tables, 2 name strings, 17 entries, at the same offsets). Provider: a resource writer of ours that
+  emits one `.rsrc$01` section with the directory and data laid out that way and DIR32NB relocations at the 17 data
+  entries, instead of `original.res` through cvtres. Not linked in this plan; its acceptance is `.rsrc` equal byte for
+  byte at the original's address.
+- **`.reloc`**: link.exe builds it from the relocations of what it links, so it follows the layout; the two base
+  relocation sets (layout_diff's `relocations`) are the gauge, 41,952 at the same address by chance today.
+- **The debug directory**: `debug` shows link.exe 9.0 with `/DEBUG` placing the 28-byte directory at the head of plain
+  `.rdata` (right after `.CRT$XTZ`) and the CodeView record in `.rdata$debug` right after `.rdata$T`: exactly the
+  original's places (0x01011410 and 0x01101494). The record's contents are the link's own (GUID, age, our PDB path: 76
+  bytes against the original's 80): Part 3.
+- **`CONST`**: an object section named `CONST` becomes an image section between `.tls` and `.rsrc`, as in the
+  original. Its contribution must be NVAPI's two strings, 31 bytes (`const` made it 512: globals.obj's island holds
+  the raw section's padding).
+- **Imports**: the original's kept set brings back the 9 missing imports (`noref`). The IAT's DLL order is the order
+  of first pulls: with the import libraries in the original's order and a generated object linked first that names
+  every original import, in slot order, as an undefined external, the DLL order is exactly the original's
+  (`importorder`). The order inside a DLL is not yet pinned: link.exe did not take it from that object (winmm came out
+  exactly reversed, ole32 and comctl32 rotated by one, steam_api right), nor from the import library's member order.
+  An open item for the imports stage, with three candidates to try in this order: the object's names reversed; one
+  generated import library per DLL holding only the original's imports in slot order; one object per import.
+- **TLS**: the directory is tlssup.obj's `.rdata$T`, an extracted member's section like any other; the template's
+  bytes are already the original's (rule 1).
+- **Exports**: none in either.
