@@ -483,6 +483,8 @@ class Globals(Generator):
             return None
         if L.level >= 1 and v in L.lib_data_at and L.lib_data_at[v].startswith('??_R0'):
             return L.lib_data_at[v], 0      # a runtime class's descriptor: the runtime's (rule 3)
+        if v in L.moved_at:                 # an external COMDAT variable given the original's layout (rule 6)
+            return L.moved_at[v], 0
         if v in L.rtti_copy:            # the original's hierarchy of every placed class (plan_original_rtti)
             return None
         if L.level >= 1 and v == getattr(L, 'type_info_vftable', None):
@@ -559,6 +561,7 @@ class Linker:
                 self.placed_names_at[a].append(name)
         self.rtti_other = {}             # RTTI records whose placement is not the original's -> the one used instead
         self.vft_starts, self.vft_extent_at, self.vft_whole, self.vft_owner = set(), {}, {}, {}   # rule 2
+        self.moved_at = {}               # original address -> the name an external COMDAT variable moved to (rule 6)
         self.tls_template = None         # the original's TLS template [start, end), from its TLS directory
         self.tls_island = None           # ... the part globals.obj provides (plan_tls)
         self.tls_names = {}              # names that resolve into the template -> original address
@@ -1276,6 +1279,8 @@ class Linker:
         if self.tls_island and self.tls_island[0] <= a < self.tls_island[1]:
             # a per-thread variable: its one storage in the original's template (plan_tls)
             return ('_fnv_data_%08x' % a, 0) if dry else (g.add_storage(a), 0)
+        if a in self.moved_at:          # an external COMDAT variable given the original's layout (plan_layout)
+            return self.moved_at[a], 0
         if a in getattr(self, 'vft_owner', ()):     # a vftable: its one storage with the original's extent
             if self.vft_owner[a]:
                 return self.vft_owner[a], 0
@@ -1354,13 +1359,17 @@ class Linker:
         # found the message pool empty (launch 27). The static becomes an external name (renamed if taken) that
         # globals.obj provides at its original address. (Each function-local static is a COMDAT section of its own;
         # a static is private to its object, so no other object's copy of that COMDAT can stand in for it.)
+        # Rule 6 (R9, one storage per writable address): whatever section the decomp gives it, a const static included
+        # (hkp3axissweep.cpp's `static const _sweepBias[4]` for a 32-byte item the original writes: 6 of 9 references
+        # reached an island cut at the declaration's 16 bytes, the other 3 the object's const copy).
         for obj in self.objs:
             for s in list(obj.coff.symbols.values()):
                 if s.storage != 3 or s.section <= 0 or s.aux or s.index in obj.undefine:
                     continue
                 sec = obj.coff.sections[s.section]
                 kind = section_kind(sec)
-                if kind not in ('data', 'bss') or s.name == sec.name or s.name.startswith('$'):
+                if kind not in ('data', 'bss', 'rdata') or s.name == sec.name or s.name.startswith('$') or \
+                        LITERAL.match(s.name):
                     continue
                 a = self.def_address(obj, s.index)
                 if a is None or self.sv.region(a) not in ('data', 'bss') or a in self.lib_data_at:
@@ -1395,15 +1404,19 @@ class Linker:
         # threads waited on the old one, never ran the navmesh tasks a cell load waits for, and `coc` hung (launch 54).
         # Every object's references to such a name go to a name globals.obj provides at its original address; the
         # COMDAT definitions stay, unreferenced, for /OPT:REF (an undefined COMDAT symbol gives LNK1143).
+        # (Rule 6: a const COMDAT the original writes too, such as the two template instances' `static const NiPointer
+        # kNull` of NiTObjectArray::Set at 0x012024f0, or a `const char str_011b1f3c[]` buffer; never a literal, which
+        # every unit using the same text shares.)
         moved = {}
         for name, ds in sorted(self.definitions().items()):
-            if name in self.moved_names or name in self.sv.libdefs or name.startswith('??_R'):
+            if name in self.moved_names or name in self.sv.libdefs or name.startswith('??_R') or LITERAL.match(name):
                 continue                # (type descriptors are writable COMDATs too: the RTTI rules own them)
             addrs, ends, fits = set(), set(), True
             for obj, si in ds:
                 s = obj.sym(si)
                 sec = obj.coff.sections[s.section]
-                if not sec.is_comdat or section_kind(sec) not in ('data', 'bss') or s.aux or obj.name_of(si) != name:
+                if not sec.is_comdat or section_kind(sec) not in ('data', 'bss', 'rdata') or s.aux or \
+                        obj.name_of(si) != name:
                     fits = False
                     break
                 a = self.def_address(obj, si)
@@ -1438,6 +1451,15 @@ class Linker:
                     if new:
                         obj.redirect[(secn, n)] = (obj.ext(new), tgt[1])
                         stats['references to them, pointed at the original layout'] += 1
+        # (rule 6: nothing else reaches the COMDAT definitions left behind: an A1.4 alias onto one follows the moved
+        # name, as ?DAT_011b1bd0@@3T__m128@@A onto magicQuad had kept the object's copy, and canon() answers the moved
+        # name for its address, which code.obj's copies of atexit destructors bind through, as kNull's had)
+        for k, v in list(g.aliases.items()):
+            if v in moved:
+                g.aliases[k] = moved[v]
+                stats['A1.4 aliases following a moved COMDAT variable'] += 1
+        names = set(moved.values())
+        self.moved_at.update({int(r['address'], 16): r['name'] for r in g.storage if r['name'] in names})
         return stats
 
     def placement_false_ends(self):
