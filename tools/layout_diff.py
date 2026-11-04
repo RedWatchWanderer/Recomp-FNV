@@ -762,12 +762,17 @@ class Layout:
             elif ol in unit_maps and name in unit_maps[ol]:
                 a = unit_maps[ol][name]
             prov = self.provider('x (%s)' % obj)
-            known = ('with an original address' if a is not None else
+            # (an object's address from its unit's map is named as such: the map says where the unit put the name,
+            # the bytes there are not compared; link.py's places are the verified ones. A symbol inside a verified
+            # piece of its section is one of those places, so "without" means outside every verified piece)
+            known = ("with an original address: its unit's map (bytes not verified)" if a is not None and
+                     prov == 'object' and not m else 'with an original address' if a is not None else
                      'at an original address by construction (a name its map does not list)' if prov == 'globals.obj'
                      else "with an original address by link.py's places (a verified place, a kept literal)"
                      if name in self.places.get(ol, ()) else
                      "an alias (aliases.obj, globals.obj's /ALTERNATENAME): another name of the definition there"
-                     if name in self.alias_names else 'without')
+                     if name in self.alias_names else 'without (outside every verified piece of its section)'
+                     if prov == 'object' else 'without')
             kept['%s %s %s' % (self.section_of(self.new, va), prov, known)] += 1
             if a is None:
                 unknown[self.section_of(self.new, va)] += 1
@@ -807,7 +812,7 @@ class Layout:
         obj = label.rsplit('(', 1)[-1].rstrip(')').lower()
         if obj in ('globals.obj', 'code.obj'):
             return obj
-        if ':' in obj:
+        if ':' in obj or obj == '<common>':      # (<common>: link.exe's block of the runtime's COMMON variables)
             return 'runtime'
         return 'object'
 
