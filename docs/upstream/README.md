@@ -28,7 +28,7 @@ How they were checked: each file:line was read at upstream `87eb937` (`git show 
 what it takes from a report without re-checking it (`[unverified: <source>]`), and lists in its "Evidence" what was
 checked for it: in the decomp's source and recipe, in the objects built from it, in the owner's plain image (names,
 addresses and offsets only), in this project's snapshot relink, and by compiling. The diffs apply at `87eb937`; drafts
-05 and 06 also carry the exact patch that was compiled.
+05 and 06 say where the full compiled patch is.
 
 The texts hold addresses, names and source lines only, no bytes of the game.
 
@@ -39,8 +39,8 @@ The texts hold addresses, names and source lines only, no bytes of the game.
 2. Apply each fix on a branch of your own clone and run `python tools/build_and_match.py --image <your plain image>
    --only <unit>` yourself (each draft's verdict names the units). The verdicts in the drafts come from a throwaway
    clone at `87eb937`; a run on the current upstream is still yours to make before anything goes out.
-3. Decide issue or pull request for each. Drafts 05 and 06 carry the exact patch that was compiled; the others carry
-   short diffs.
+3. Decide issue or pull request for each. Every draft carries the short diffs that show the change at each site; the
+   full compiled patches of 05 and 06 apply forward at `87eb937` (`git format-patch` regenerates them).
 4. Replace the project-internal references (`docs/image_diff/...`, "W1"…"W8", the marks, "this project's relink") with
    a short description, or link a public copy of those reports if you decide to publish them. The "For the owner" lines
    in the "Evidence" sections are not for the issue.
