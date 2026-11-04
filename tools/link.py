@@ -400,6 +400,8 @@ class Globals(Generator):
         L = self.linker
         if L.level >= 1 and (v in L.short_vft or v in L.fake_literal_at or L.inside_vft_run(v)):
             return None
+        if L.level >= 1 and v in L.lib_data_at and L.lib_data_at[v].startswith('??_R0'):
+            return L.lib_data_at[v], 0      # a runtime class's descriptor: the runtime's (rule 3)
         if v in L.rtti_copy:            # the original's hierarchy of every placed class (plan_original_rtti)
             return None
         if L.level >= 1 and v == getattr(L, 'type_info_vftable', None):
@@ -768,6 +770,7 @@ class Linker:
         self.vft_runs = sorted((a, a + n) for a, n in extent.items() if n > 4)
         self.vft_run_starts = [r[0] for r in self.vft_runs]
         self.plan_original_rtti(longest)
+        self.library_descriptors_owned = self.library_descriptors() if self.rtti_vftables else 0
         self.vft_stats = self.vft_identity() if self.level >= 2 else {}
         self.log('vftable identity: %s' % dict(self.vft_stats))
         # A1.4 aliases a name to the object's definition at its address (?DAT_010c1604 -> ??_7FUN_00c3db60, a vftable
@@ -935,6 +938,8 @@ class Linker:
         for a, c in at_address.items():
             if c is None:
                 stats['descriptor addresses with no target'] += 1
+            elif c[0] in self.sv.libdefs:       # a runtime class: the runtime's own descriptor (library_descriptors)
+                stats['descriptor addresses: the runtime\'s own, of a runtime class'] += 1
             elif c[0].startswith('??_R0'):
                 stats['descriptor addresses: the owner, with the original\'s class name'] += 1
                 obj, si = (defs.get(c[0]) or [(None, None)])[0]
@@ -962,7 +967,99 @@ class Linker:
                     obj.redirect[(secn, n)] = (obj.ext(c[0]), c[1] + tgt[1])
                     stats['references naming a descriptor, pointed at the one at its address: %s' % kind] += 1
         stats['descriptor names pointed at the one at their address'] = len(target)
+        stats.update(self.descriptors_by_site())
         return stats
+
+    def descriptors_by_site(self):
+        """Rule 3 (descriptor identity by the site's original pointer): where a verified piece (a listed function, an
+        EH table, a throw info, an RTTI record) points at a type descriptor in the original, the descriptor at that
+        address is the target, whatever name the reference carries. By name it went wrong three ways: a name units
+        bind to two classes' descriptors (??_R0?AVTESObjectANIO@@@8 at TESIdleForm's in highprocess.cpp and four more
+        units, at TESObjectANIO's in another; ??_R0?AVTESFaction@@@8 at TESNPC's), which redirect_descriptors leaves
+        alone and link.exe resolves to one definition, so dynamic_cast tested another class; a unit's map with two
+        names swapped (testopicinfo.cpp: BGSPerk and ActorValueInfo); and the SpeedTree units' catch clauses, which
+        name a private class (.?AVexception@std@fnv_00b044a0@@, .?AUExcQ@@, ...) where the original catches
+        std::exception, so a bad_alloc or length_error passed every handler (W7). Each site where the name and the
+        original's pointer disagree is logged (tools/out/link.json, details, descriptors_by_site)."""
+        stats = collections.Counter()
+        prog = self.prog
+        tds = self.original_descriptors()
+        if not self.rtti_vftables or not tds:
+            return stats
+        self.descriptor_disagreements = []
+        for obj in self.objs:
+            # A piece that is not the original's byte for byte but relocates exactly the fields the original does,
+            # reached from a verified piece (two SpeedTree handler arrays catch `const exception&` where the original
+            # catches `exception&`: adjectives 9 against 8), binds its descriptor fields by the original's pointer too
+            near = {}
+            for secn, sec in enumerate(obj.coff.sections):
+                if secn == 0 or sec is None or not sec.relocs or not obj.places.get(secn):
+                    continue
+                for off, rsi, typ in sec.relocs:
+                    t = obj.sym(rsi)
+                    p, ok = obj.site(secn, off)
+                    if typ != DIR32 or not ok or t is None or t.section <= 0 or p not in prog.site_set \
+                            or t.name == obj.coff.sections[t.section].name or obj.site(t.section, t.value)[1]:
+                        continue        # (a function's EH tables share one .xdata$x section: test the piece)
+                    tsec = obj.coff.sections[t.section]
+                    end = min([x.value for x in tsec.symbols if x.value > t.value] or [len(tsec.data or b'')])
+                    field, = struct.unpack_from('<I', sec.data, off)
+                    a = (prog.u32(p) - field) & 0xffffffff
+                    if all(a + o - t.value in prog.site_set for o, _, _ in tsec.relocs if t.value <= o < end):
+                        near.setdefault(t.section, []).append((t.value, end, a))
+            for secn, sec in enumerate(obj.coff.sections):
+                if secn == 0 or sec is None or not sec.relocs or secn in obj.drop or not (
+                        obj.places.get(secn) or secn in near):
+                    continue
+                dropped = obj.drop_rel.get(secn, ())
+                kind = 'code' if sec.is_code else 'exception tables and throw infos' if sec.name.startswith(
+                    '.xdata') else 'RTTI records' if sec.name.startswith(('.rdata$r', '.data$r')) else 'other data'
+                for n, (off, rsi, typ) in enumerate(sec.relocs):
+                    if typ != DIR32 or n in dropped:
+                        continue
+                    p, ok = obj.site(secn, off)
+                    if not ok:
+                        p = next((a + off - s for s, e, a in near.get(secn, ()) if s <= off < e), None)
+                    if p is None or p not in prog.site_set or prog.u32(p) not in tds:
+                        continue
+                    v = prog.u32(p)
+                    tgt = obj.redirect.get((secn, n), (rsi, 0))
+                    field, = struct.unpack_from('<I', sec.data, off)
+                    c = self.canon(v, dry=True)
+                    if c is None:
+                        stats['descriptor sites with no target'] += 1
+                        continue
+                    if (obj.name_of(tgt[0]), (field + tgt[1]) & 0xffffffff) == (c[0], c[1]):
+                        stats['descriptor sites already at the one at their original address'] += 1
+                        continue
+                    obj.redirect[(secn, n)] = (obj.ext(c[0]), (c[1] - field) & 0xffffffff)
+                    stats['descriptor sites bound by the original\'s pointer: %s' % kind] += 1
+                    self.descriptor_disagreements.append((obj.rel, hx(p), obj.name_of(tgt[0]), hx(v), c[0]))
+        return stats
+
+    def original_descriptors(self):
+        """Every type descriptor of the original: a relocated pointer to type_info's vftable, a spare dword, a name
+        that starts with .?A (3,000)."""
+        if getattr(self, '_tds', None) is None:
+            prog, tiv = self.prog, self.type_info_vftable
+            self._tds = set() if tiv is None else {s for s in prog.sites if prog.u32(s) == tiv
+                                                    and prog.read(s + 8, 3) == b'.?A'}
+        return self._tds
+
+    def library_descriptors(self):
+        """The original's descriptors of the runtime's own classes (std::exception, length_error, bad_cast, ...) belong
+        to the runtime's descriptor of that name (rule 3): the original had one descriptor per class for game code and
+        library alike, and a game site bound to globals.obj's copy while libcpmt's throw infos used its own made two
+        storages of one class (catch then matched by name only). Returns how many."""
+        n = 0
+        for a in sorted(self.original_descriptors()):
+            text = (self.prog.read(a + 8, 160) or b'').split(bytes(1))[0].decode('latin-1')
+            name = '??_R0' + text[1:] + '@8'
+            if name in self.sv.libdefs and a not in self.lib_data_at:
+                self.lib_data_at[a] = name
+                self.addr_of_name.setdefault(name, a)
+                n += 1
+        return n
 
     def descriptor_name_differs(self, name, a):
         """The type descriptor an object defines under name at original address a carries another class name than
@@ -2827,6 +2924,7 @@ def main():
                    imports_rebound=sorted([a, b, n] for (a, b), n in getattr(L, 'rebound', {}).items()
                                           if a.startswith('__imp_')),
                    literals_rebound=getattr(L, 'fake_literals', [])[:3000],
+                   descriptors_by_site=getattr(L, 'descriptor_disagreements', [])[:3000],
                    fields=getattr(L, 'fields', [])[:3000],
                    pruned=getattr(L, 'pruned', [])[:3000])
     if not args.no_link:
