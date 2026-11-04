@@ -54,6 +54,7 @@ SNAPSHOT = 'C:/fnv-toolchain/image_diff/snapshot'
 IMAGE = 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'
 UNITS = os.path.join(ROOT, 'fnv_decomp', 'build', 'units.json')
 OUT = os.path.join(ROOT, 'tools', 'out', 'image_diff_linkrecords.json')
+W3_EXPORT = 'C:/fnv-toolchain/ghidra_relink/export'     # W3's Ghidra analyses of both programs (read-only)
 METHOD = 'linkrecords'
 
 ISLAND = re.compile(r'^\.(rdata|data|bss|tls)\$G([0-9a-f]{8})$')
@@ -1084,7 +1085,7 @@ def stage1(rec, orig, relink, tr, log):
         cases.append(dict(case='vftable slots %s' % label, count=len(group), with_a_storage=len(covered),
                           island_starting_there=len(cut), example=hx(0x010c4660),
                           example_inside=0x010c4660 in group, ok=not cut))
-    facts.update(runs=runs, run_ranges=run_ranges, inner_slots=bounds_inner)
+    facts.update(runs=runs, run_ranges=run_ranges, inner_slots=bounds_inner, code_inner=code_inner)
     return out, cases, facts
 
 
@@ -1114,10 +1115,11 @@ class Findings:
     def ok(self, a, check, **fields):
         self.item(a, **fields)['checks'].add(check)
 
-    def add(self, a, cls, severity, detail, check, **fields):
+    def add(self, a, cls, severity, detail, check, offset=0, **fields):
+        """A finding at offset bytes into the item at a (-4: a vftable's slot -1)."""
         it = self.item(a, **fields)
         it['checks'].add(check)
-        it['findings'].append((cls, severity, detail, check))
+        it['findings'].append((cls, severity, detail, check, offset))
 
     def count(self, check, key, n=1):
         self.stats.setdefault(check, collections.Counter())[key] += n
@@ -1421,7 +1423,7 @@ def check_pointers(ctx, F):
         if s_o not in o.site_set:
             F.count(ck, 'B: relocated in the relink, a number in the original')
             F.add(holder, 'B', 'stop', 'the relink relocates the field at %s (%s, now %s) where the original holds the '
-                  'number %s' % (hx(s_o), kind, describe(ctx, v_r), hx(o.u32(s_o))), ck)
+                  'number %s' % (hx(s_o), kind, describe(ctx, v_r), hx(o.u32(s_o))), ck, offset=s_o - holder)
             continue
         v_o = o.u32(s_o)
         cls, why, sev = judge(ctx, v_o, v_r)
@@ -1432,17 +1434,19 @@ def check_pointers(ctx, F):
             continue
         if cls == 'D':
             F.add(target, 'D', sev, 'the field at %s (%s) points at _fnv_unreachable where the original points at %s'
-                  % (hx(s_o), kind, hx(v_o)), ck)
+                  % (hx(s_o), kind, hx(v_o)), ck, offset=v_o - target)
             continue
         if cls == 'B':
             off, n = first_difference(ctx, v_o, v_r)
             F.add(target, 'B', sev, 'the field at %s (%s %s) reaches %s, %s, which holds other bytes than the '
                   'original\'s item at %s (from byte %s of %d)' % (
                       hx(s_o), kind, label[:40], describe(ctx, v_r), 'the storage the records give that address'
-                      if v_o in tr.origs_of(v_r) else 'a storage no record names', hx(v_o), off, n), ck)
+                      if v_o in tr.origs_of(v_r) else 'a storage no record names', hx(v_o), off, n), ck,
+                  offset=v_o - target)
             continue
         F.add(target, cls, sev, 'the field at %s (%s %s) reaches %s (original %s) where the original points at %s'
-              % (hx(s_o), kind, label[:40], describe(ctx, v_r), hx(tr.orig_of(v_r)), hx(v_o)), ck)
+              % (hx(s_o), kind, label[:40], describe(ctx, v_r), hx(tr.orig_of(v_r)), hx(v_o)), ck,
+              offset=v_o - target)
     # the reverse: a pointer of the original where the relink's storage holds a number
     for lo, hi, rlo, kind, label in tr.o_spans:
         for s in o.sites_in(lo, hi - 3):
@@ -1451,9 +1455,10 @@ def check_pointers(ctx, F):
                 continue
             F.count(ck, 'an address in the original, a number in the relink')
             v = r.u32(q)
-            F.add(B.item(s)[0], 'D' if not v else 'B', 'stop' if kind != 'named' else 'note',
+            holder = B.item(s)[0]
+            F.add(holder, 'D' if not v else 'B', 'stop' if kind != 'named' else 'note',
                   'the original relocates the field at %s (a pointer to %s); the relink (%s %s) holds %s, unrelocated'
-                  % (hx(s), hx(o.u32(s)), kind, label[:40], hx(v)), ck)
+                  % (hx(s), hx(o.u32(s)), kind, label[:40], hx(v)), ck, offset=s - holder)
 
 
 def check_extents(ctx, F):
@@ -1498,7 +1503,7 @@ def check_extents(ctx, F):
         F.count(ck, 'islands ending inside an original item')
         F.add(last, 'A', sev, 'the %s island %s..%s ends inside the original item %s..%s: %d bytes (%s, %d '
               'pointers) are not copied' % (kind, hx(s), hx(e), hx(last), hx(x), x - e, t, sites), ck,
-              orig_size=x - last)
+              offset=e - last, orig_size=x - last)
     for s, e, it in ctx.rec.c_items:
         x = B.next(s)
         nxt_code = x
@@ -1507,7 +1512,8 @@ def check_extents(ctx, F):
             if nxt_code > e and raw and any(c not in (0xcc, 0x90) for c in raw):
                 F.count(ck, 'code items ending before the next original boundary (not padding)')
                 F.add(s, 'A', 'note', 'the code.obj item %s..%s (%s) ends %d bytes before the next original boundary '
-                      '%s, and those bytes are not padding' % (hx(s), hx(e), it['cls'], nxt_code - e, hx(nxt_code)), ck)
+                      '%s, and those bytes are not padding' % (hx(s), hx(e), it['cls'], nxt_code - e, hx(nxt_code)), ck,
+                      offset=e - s)
             else:
                 F.ok(s, ck)
         else:
@@ -1529,7 +1535,7 @@ def check_extents(ctx, F):
         F.count(ck, 'kept object items shorter than the original item')
         F.add(a, 'A', 'stop' if sites else 'note', 'the relink keeps %s at %s with %d bytes before the next symbol, '
               'where the original item runs %d bytes (%s, %d pointers past the relink storage)' % (
-                  obj_name[:60], hx(va), ext, x - a, t, sites), ck, relink_addr=va, relink_size=ext,
+                  obj_name[:60], hx(va), ext, x - a, t, sites), ck, offset=ext, relink_addr=va, relink_size=ext,
               orig_size=x - a)
 
 
@@ -1588,13 +1594,19 @@ def check_bindings(ctx, F):
 
 def check_locators(ctx, F):
     """The RTTI locator at slot -1 of every placed vftable the original gives one: the relink's slot -1 must point at
-    the copy of the original's locator (or a locator with the original's class name and offset)."""
+    the copy of the original's locator (or a locator with the original's class name and offset). The rule for every
+    copy, whichever link rule made it: a vftable copy carries its slot -1 when the original has a locator there.
+    Where it does not, the severity is the evidence: code of the original that names the class's type descriptor or
+    locator (a dynamic_cast or typeid target) makes it a stop; none, a note of the kind of the classes without RTTI."""
     o, r, tr = ctx.orig, ctx.relink, ctx.tr
     ck = 'locators'
+    code_refs = collections.Counter(o.u32(s) for s in o.sites if o.region(s) == '.text')
+    ctx.locator_verdicts = []           # (original vftable, relink storage, verdict): W3's second column
     for v in sorted(ctx.facts['vftables']):
         storages = sorted({x for x, k, l in tr.rel_of(v)} | tr.points_by_orig.get(v, set()))
         col = ctx.facts['locators'].get(v)
         name = ctx.facts['vftables'].get(v)
+        plain = ' (a vftable the decomp declares as plain data)' if v in PLAIN_DATA_VFTABLES else ''
         if not storages:
             F.count(ck, 'vftables with no storage in the relink')
             F.add(v, 'F', 'note', 'the vftable of %s has no storage in the relink (its references are in code the '
@@ -1608,28 +1620,37 @@ def check_locators(ctx, F):
                 what = ('an object\'s locator of %s' % r.cstr(r.u32(w + 12) + 8)) if have else \
                     ('0' if not w else describe(ctx, w))
                 F.count(ck, 'no RTTI in the original')
+                ctx.locator_verdicts.append((v, q, 'no rtti'))
                 F.add(v, 'D', 'debt', 'the original compiled this class without RTTI (no locator at slot -1); the '
-                      'relink\'s slot -1 holds %s' % what, ck, **fields)
+                      'relink\'s slot -1 holds %s' % what, ck, offset=-4, **fields)
                 continue
             u = tr.orig_of(w) if w else None
             if u == col[0]:
-                F.count(ck, 'the copy of the original\'s locator')
+                F.count(ck, 'the copy of the original\'s locator%s' % (' (plain-data vftables)' if plain else ''))
+                ctx.locator_verdicts.append((v, q, 'copy'))
                 F.ok(v, ck, **fields)
                 continue
             if not w or (q - 4) not in r.site_set:
-                F.count(ck, 'no locator at slot -1')
-                F.add(v, 'D', 'note', 'slot -1 of the relink\'s vftable at %s holds %s, not the original\'s locator '
-                      '%s of %s: typeid and dynamic_cast see no RTTI for this class' % (
-                          hx(q), hx(w), hx(col[0]), o.cstr(col[2] + 8)), ck, **fields)
+                evidence = code_refs.get(col[2], 0) + code_refs.get(col[0], 0)
+                F.count(ck, 'no locator at slot -1 (%s)' % ('code names the class' if evidence else 'no code names '
+                                                            'the class'))
+                ctx.locator_verdicts.append((v, q, 'missing'))
+                F.add(v, 'D', 'stop' if evidence else 'note', 'slot -1 of the relink\'s vftable at %s holds %s, not '
+                      'the original\'s locator %s of %s%s: typeid and dynamic_cast see no RTTI for this class; the '
+                      'original\'s code names its descriptor %d times and its locator %d times' % (
+                          hx(q), hx(w), hx(col[0]), o.cstr(col[2] + 8), plain, code_refs.get(col[2], 0),
+                          code_refs.get(col[0], 0)), ck, offset=-4, **fields)
                 continue
             if have and r.cstr(r.u32(w + 12) + 8) == o.cstr(col[2] + 8) and r.u32(w + 4) == col[1]:
                 F.count(ck, 'a locator with the original\'s class and offset, another storage')
+                ctx.locator_verdicts.append((v, q, 'same class'))
                 F.add(v, 'C', 'note', 'slot -1 points at a locator of the original\'s class at %s, not the copy of '
-                      '%s' % (describe(ctx, w), hx(col[0])), ck, **fields)
+                      '%s' % (describe(ctx, w), hx(col[0])), ck, offset=-4, **fields)
                 continue
             F.count(ck, 'another locator')
+            ctx.locator_verdicts.append((v, q, 'other'))
             F.add(v, 'C', 'stop', 'slot -1 of the relink\'s vftable at %s points at %s, not a locator of %s' % (
-                hx(q), describe(ctx, w), o.cstr(col[2] + 8)), ck, **fields)
+                hx(q), describe(ctx, w), o.cstr(col[2] + 8)), ck, offset=-4, **fields)
 
 
 def find_cinit(ctx):
@@ -1950,14 +1971,15 @@ def check_traps(ctx, F):
         if sp is not None:
             s_o = sp[2] + s_r - sp[0]
             v = o.u32(s_o) if s_o in o.site_set else None
+            holder = B.item(s_o)[0]
             if v is not None and o.region(v) == '.text':
                 F.count(ck, 'traps where the original has code')
-                F.add(B.item(s_o)[0], 'D', 'stop', 'the slot at %s holds _fnv_unreachable where the original points '
-                      'at code (%s)' % (hx(s_o), hx(v)), ck)
+                F.add(holder, 'D', 'stop', 'the slot at %s holds _fnv_unreachable where the original points at code '
+                      '(%s)' % (hx(s_o), hx(v)), ck, offset=s_o - holder)
             else:
                 F.count(ck, 'traps where the original has no code pointer')
-                F.add(B.item(s_o)[0], 'D', 'debt', 'the slot at %s holds _fnv_unreachable; the original has %s there'
-                      % (hx(s_o), 'no pointer' if v is None else 'a pointer to %s' % hx(v)), ck)
+                F.add(holder, 'D', 'debt', 'the slot at %s holds _fnv_unreachable; the original has %s there' % (
+                    hx(s_o), 'no pointer' if v is None else 'a pointer to %s' % hx(v)), ck, offset=s_o - holder)
             continue
         va, name = rec.map.symbol_at_or_before(s_r)
         at = rec.unit_addr.get(name) if name else None
@@ -1970,8 +1992,55 @@ def check_traps(ctx, F):
         inside = a + off < end
         F.count(ck, 'traps past the original item' if not inside else 'traps inside the original vftable')
         F.add(a, 'D', 'stop' if inside else 'debt', 'slot %d of %s (relink %s) holds _fnv_unreachable; the original\'s '
-              'item ends at %s (slot %d)' % (off // 4, name[:60], hx(va), hx(end), (end - a) // 4), ck,
+              'item ends at %s (slot %d)' % (off // 4, name[:60], hx(va), hx(end), (end - a) // 4), ck, offset=off,
               kind='vftable' if name.startswith('??_7') else None, name=name, relink_addr=va)
+
+
+def check_interior_slots(ctx, F):
+    """The slots the original's code points at inside a vftable (it calls some directly: `call [0x010c4660]`, slot 37
+    of bhkCharacterProxy's 49). This method's definition: an address strictly inside the run of code pointers that
+    starts at a placed vftable, which a base-relocated pointer of the original's .text holds, and which is not itself
+    a vftable start. Each is an item of its own: every relink storage of its vftable must hold it at the same offset,
+    in one storage (the copy not cut there), with a slot that reaches the original's, and the code's references must
+    reach that slot."""
+    o, r, tr, B = ctx.orig, ctx.relink, ctx.tr, ctx.B
+    ck = 'interior slots'
+    runs = ctx.facts['runs']
+    code_refs = collections.defaultdict(list)
+    for s in o.sites:
+        if o.region(s) == '.text':
+            code_refs[o.u32(s)].append(s)
+    for s in sorted(ctx.facts['code_inner']):
+        v = max((x for x, n in runs.items() if x < s < x + n), default=None)
+        name = ctx.facts['vftables'].get(v) or ctx.name_at(v)
+        fields = dict(kind='vftable', name='%s, slot %d' % (name, (s - v) // 4), orig_size=4, relink_size=4)
+        storages = sorted({x for x, k, l in tr.rel_of(v)} | tr.points_by_orig.get(v, set()))
+        bad = []
+        for q in storages:
+            rq = q + s - v
+            sp = tr.span_of_relink(q)
+            if sp is None or not sp[0] <= rq < sp[1]:
+                bad.append('the storage %s ends before it' % describe(ctx, q))
+            elif same_pointer(ctx, o.u32(s), r.u32(rq), 2) is False:
+                bad.append('the storage %s holds another slot there' % describe(ctx, q))
+            fields['relink_addr'] = fields.get('relink_addr') or rq
+        refs = code_refs.get(s, ())
+        reached = 0
+        for site in refs:
+            rr = tr.rel_of(site)
+            if rr and any(r.u32(x) in {q + s - v for q in storages} for x, k, l in rr):
+                reached += 1
+        if bad or not storages:
+            F.count(ck, 'interior slots not held in their vftable\'s copy')
+            F.add(s, 'A', 'stop', 'slot %d of the vftable at %s, which the original\'s code points at %d times: %s' % (
+                (s - v) // 4, hx(v), len(refs), '; '.join(bad) or 'the vftable has no storage'), ck, **fields)
+        else:
+            F.count(ck, 'interior slots held in their vftable\'s copy')
+            F.ok(s, ck, **fields)
+            F.item(s)['ok_detail'] = ('slot %d of the vftable at %s, inside the copy in each of its %d relink '
+                                      'storage(s), holding the original\'s slot; the original\'s code points at it %d '
+                                      'time(s), %d of those references translated and reaching it' % (
+                                          (s - v) // 4, hx(v), len(storages), len(refs), reached))
 
 
 def check_runtime_names(ctx, F):
@@ -1985,9 +2054,159 @@ def check_runtime_names(ctx, F):
               'library\'s %s (relink %s)' % (name[:50], why, hx(a), name[:50], hx(va)), ck)
 
 
+EH_MAGIC = (0x19930520, 0x19930521, 0x19930522)
+
+
+def funcinfo_of(img, a, n):
+    """The C++ EH FuncInfo a function uses: its prologue pushes the handler stub (`push -1; push offset handler`),
+    and the stub loads the FuncInfo (`mov eax, offset FuncInfo; jmp ___CxxFrameHandler3`, after a /GS cookie check
+    where there is one). None for a function without C++ EH."""
+    for s in img.sites_in(a, a + min(n, 32)):
+        h = img.u32(s)
+        if img.region(h) != '.text' or img.read(s - 1, 1) != b'\x68':
+            continue
+        for x in img.sites_in(h, h + 64):
+            fi = img.u32(x)
+            if img.read(x - 1, 1) == b'\xb8' and img.u32(fi) in EH_MAGIC:
+                return fi
+    return None
+
+
+def funcinfo_shape(img, fi):
+    """The FuncInfo's structure without addresses: magic, states and each unwind entry's target state (and whether
+    it has an action), try blocks with their states and catches (adjectives, the caught type's class name, the
+    catch object's displacement), the IP-to-state entry count."""
+    u = img.u32
+    magic, states, unwind, ntry, tries, nip = (u(fi), u(fi + 4), u(fi + 8), u(fi + 12), u(fi + 16), u(fi + 20))
+    if states is None or states > 4096 or ntry is None or ntry > 1024:
+        return None
+    um = tuple((u(unwind + 8 * i), bool(u(unwind + 8 * i + 4))) for i in range(states)) if states else ()
+    tb = []
+    for i in range(ntry):
+        t = tries + 20 * i
+        low, high, catch_high, ncatch, handlers = u(t), u(t + 4), u(t + 8), u(t + 12), u(t + 16)
+        cs = []
+        for j in range(min(ncatch or 0, 64)):
+            h = handlers + 16 * j
+            td = u(h + 4)
+            cs.append((u(h), img.cstr(td + 8) if td else '...', u(h + 8)))
+        tb.append((low, high, catch_high, tuple(cs)))
+    return (magic, states, um, tuple(tb), nip)
+
+
+def check_eh(ctx, F):
+    """The brief's "exception tables are complete": every listed function that has C++ EH in the original must, at
+    its translation, use a FuncInfo of the same structure (funcinfo_shape). Byte-identical code writes the original's
+    state numbers, so a table with fewer states, other try blocks or another caught class unwinds or catches
+    wrongly when an exception passes. The tables are reached from the functions' own code in both images, so the
+    objects' EH tables (no record names them) are covered as well as the original's copies."""
+    o, r, tr = ctx.orig, ctx.relink, ctx.tr
+    ck = 'EH tables'
+    ctx.eh_pairs = {}
+    for a, (ra, name, obj) in sorted(tr.listed_rel.items()):
+        n = ctx.listed_at[a][0]
+        fo = funcinfo_of(o, a, n)
+        if fo is None:
+            continue
+        so = funcinfo_shape(o, fo)
+        fields = dict(kind='table', name='FuncInfo of %s' % name, unit=ctx.unit_of(a))
+        fr = funcinfo_of(r, ra, n)
+        if fr is None:
+            F.count(ck, 'listed functions with EH in the original and no FuncInfo found in the relink')
+            F.add(fo, 'D', 'stop' if so and so[3] else 'note', 'the listed %s (%s) uses this FuncInfo; its relink '
+                  'function %s reaches none' % (hx(a), name[:50], hx(ra)), ck, **fields)
+            continue
+        ctx.eh_pairs[fo] = fr
+        sr = funcinfo_shape(r, fr)
+        if so == sr:
+            F.count(ck, 'FuncInfo of the same structure')
+            F.ok(fo, ck, relink_addr=fr, **fields)
+            continue
+        what = []
+        if so and sr:
+            if so[1] != sr[1]:
+                what.append('states %d against %d' % (so[1], sr[1]))
+            elif so[2] != sr[2]:
+                what.append('another unwind map')
+            if len(so[3]) != len(sr[3]):
+                what.append('try blocks %d against %d' % (len(so[3]), len(sr[3])))
+            elif so[3] != sr[3]:
+                diff = [(x, y) for x, y in zip(so[3], sr[3]) if x != y][0]
+                what.append('a try block %s against %s' % (diff[0], diff[1]))
+            if so[4] != sr[4]:
+                what.append('IP-to-state entries %d against %d' % (so[4], sr[4]))
+            if so[0] != sr[0]:
+                what.append('magic %s against %s' % (hx(so[0]), hx(sr[0])))
+        fewer = not sr or (so and (sr[1] < so[1] or len(sr[3]) < len(so[3]) or so[3] != sr[3]))
+        # only the caught classes differ (a unit's own `exception` where the original catches std::exception):
+        # identity; anything else (states, unwind map, try blocks) is the table's extent or layout
+        types_only = bool(so and sr) and so[:3] == sr[:3] and so[4] == sr[4] and len(so[3]) == len(sr[3]) and all(
+            x[:3] == y[:3] and [c[1:] for c in x[3]] != [c[1:] for c in y[3]] or x == y for x, y in zip(so[3], sr[3]))
+        cls = 'C' if types_only else 'A'
+        F.count(ck, 'FuncInfo of another structure: %s (%s)' % (
+            'another caught class' if types_only else 'another shape', 'stop' if fewer else 'note'))
+        F.add(fo, cls, 'stop' if fewer else 'note', 'the listed %s (%s) uses this FuncInfo; its relink function\'s '
+              '(%s) differs: %s' % (hx(a), name[:50], hx(fr), '; '.join(what) or 'unreadable'), ck, relink_addr=fr,
+              **fields)
+
+
+def load_eh(path):
+    """W3's eh.tsv: {FuncInfo: (functions, states, unwind funclets, try blocks, handlers, catch funclets)}."""
+    out = {}
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            if line.startswith('#') or not line.strip():
+                continue
+            c = line.rstrip('\n').split('\t') + [''] * 8
+            lst = lambda x: [int(y, 16) for y in x.split(',') if y]
+            out[int(c[0], 16)] = (lst(c[1]), int(c[3] or 0), len(lst(c[4])), int(c[5] or 0), int(c[6] or 0),
+                                  len(lst(c[7])))
+    return out
+
+
+def check_w3(ctx, F):
+    """A second column from W3's Ghidra analyses of both programs (C:/fnv-toolchain/ghidra_relink/export, read-only;
+    the records stay primary). EH: every FuncInfo of the original that a listed function uses must have, at that
+    function's translation, a FuncInfo of the same shape (states, unwind funclets, try blocks, handlers, catch
+    funclets); this is the brief's "exception tables complete", which the records alone cannot show (the objects' own
+    EH tables are no record). Locators: W3's slot -1 pointers (colptrs.tsv) against this check's verdicts."""
+    ck = 'W3 second column'
+    base = ctx.w3
+    if not base or not os.path.isdir(base):
+        F.count(ck, 'W3 export not found: skipped')
+        return
+    tr = ctx.tr
+    o_eh = load_eh(os.path.join(base, 'original', 'eh.tsv'))
+    r_eh = load_eh(os.path.join(base, 'relink', 'eh.tsv'))
+    # EH: W3's FuncInfo rows against this check's own walk (check_eh), which decides the findings
+    pairs = getattr(ctx, 'eh_pairs', {})
+    for fo, fr in pairs.items():
+        ro, rr = o_eh.get(fo), r_eh.get(fr)
+        if ro is None or rr is None:
+            F.count(ck, 'EH: a FuncInfo pair of this check that W3 lists on %s' % (
+                'neither side' if ro is None and rr is None else 'one side only'))
+        else:
+            F.count(ck, 'EH: a FuncInfo pair of this check that W3 lists on both sides, %s' % (
+                'of the same counts' if ro[1:] == rr[1:] else 'of other counts'))
+    used = {fo for fo, row in o_eh.items() if any(a in tr.listed_rel for a in row[0])}
+    F.count(ck, 'EH: original FuncInfo W3 attributes to a listed function, not reached by this check\'s walk: %d'
+            % len(used - set(pairs)))
+    # locators: Ghidra's slot -1 pointers of the relink against this check's verdicts
+    cols = set()
+    with open(os.path.join(base, 'relink', 'colptrs.tsv'), encoding='utf-8') as f:
+        for line in f:
+            if line.strip() and not line.startswith('#'):
+                cols.add(int(line.split('\t')[0], 16))
+    for v, q, verdict in getattr(ctx, 'locator_verdicts', ()):
+        seen = (q - 4) in cols
+        F.count(ck, 'locators: this check says %s, W3 %s a locator pointer at slot -1' % (
+            verdict, 'sees' if seen else 'sees no'))
+
+
 def stage2(ctx, F):
     for check in (check_inittab, check_iat, check_tls, check_locators, check_traps, check_pointers, check_extents,
-                  check_bindings, check_aliases, check_storage, check_runtime_names):
+                  check_bindings, check_aliases, check_storage, check_runtime_names, check_interior_slots,
+                  check_eh, check_w3):
         t = time.time()
         check(ctx, F)
         ctx.log('%s [%.0fs]' % (check.__name__, time.time() - t))
@@ -2022,16 +2241,21 @@ def finish_items(ctx, F):
             it['relink_size'] = (min(sp[1], nxt) - q) if sp and nxt > q else (sp[1] - q) if sp else None
         fs = sorted(it['findings'], key=lambda f: (SEVERITY_ORDER[f[1]], CLASS_ORDER[f[0]]))
         if fs:
-            cls, sev, detail, check = fs[0]
+            cls, sev, detail, check, offset = fs[0]
             if len(fs) > 1:
                 detail += ' (+%d more: %s)' % (len(fs) - 1, ', '.join(sorted({f[3] + ' ' + f[0] for f in fs[1:]})))
         else:
-            cls, sev, detail = 'OK', 'note', 'matches through the translation (%s)' % ', '.join(sorted(it['checks'])) \
-                if it['checks'] else 'a record item no check reached'
+            cls, sev, detail = 'OK', 'note', it.get('ok_detail') or (
+                'matches through the translation (%s)' % ', '.join(sorted(it['checks'])) if it['checks']
+                else 'a record item no check reached')
         counts[cls] += 1
+        # extra keys (the spec allows them): the offsets inside the item where findings sit, so slot-level findings
+        # intersect across methods without parsing detail, and every finding of the item, not only the first
         out.append(dict(orig=hx(a), name=it['name'], kind=it['kind'], unit=it['unit'], orig_size=it['orig_size'],
                         relink_addr=hx(it['relink_addr']), relink_size=it['relink_size'], **{'class': cls},
-                        detail=detail, severity=sev))
+                        detail=detail, severity=sev, offsets=sorted({f[4] for f in fs}),
+                        findings=[{'class': f[0], 'severity': f[1], 'check': f[3], 'offset': f[4], 'detail': f[2]}
+                                  for f in fs]))
     out.sort(key=lambda x: x['orig'])
     return counts, out
 
@@ -2052,6 +2276,7 @@ def main():
     ap.add_argument('--image', default=IMAGE)
     ap.add_argument('--units', default=UNITS)
     ap.add_argument('--out', default=OUT)
+    ap.add_argument('--w3', default=W3_EXPORT, help="W3's Ghidra export, a second column (skipped when absent)")
     args = ap.parse_args()
     t0 = time.time()
 
@@ -2077,6 +2302,7 @@ def main():
     if args.stage == 1:
         return 0
     ctx = Context(rec, orig, relink, tr, bounds, coarse, facts, log)
+    ctx.w3 = args.w3
     F = Findings(ctx)
     stage2(ctx, F)
     counts, items = finish_items(ctx, F)
