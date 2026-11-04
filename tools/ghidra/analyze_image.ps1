@@ -1,16 +1,39 @@
 # Import the plain FalloutNV.exe into a Ghidra project outside the repo, auto-analyse it once, and export every
-# function and the code/data coverage of .text to tools/out/ghidra_functions.json (read by tools/out_of_scope.py).
+# function and the code/data coverage of .text to a JSON file (tools/out/ghidra_functions*.json, read by
+# tools/out_of_scope.py). tools/ghidra/README.md explains the procedure, docs/ghidra_reanalysis.md what it changed.
 #
-# The first run imports and analyses (20-40 minutes for 12 MB of x86 code; the project is kept under
-# C:\fnv-toolchain\ghidra so later runs only re-export). -Reanalyze re-imports from scratch (-overwrite).
+# Two headless runs (the default since 2026-11-04):
+#   1. import, no analysis, with ConfigureAnalysis.java: the compiler is set to Visual Studio and "Decompiler Parameter
+#      ID" is switched off;
+#   2. analyse the saved program, then export (ExportFunctions.java).
+# Why two: Ghidra runs its Microsoft analyzers (Windows x86 PE RTTI Analyzer, PE Exception Handling, Thread Environment
+# Block) only on a program whose compiler is Visual Studio, and it recognises Visual Studio output by the Rich header
+# and the Microsoft DOS stub. The plain image keeps the Steam wrapper's header ("VLV" where the DOS stub's text was, no
+# Rich header), so Ghidra records the compiler as "unknown": the A1.3 analysis (project C:\fnv-toolchain\ghidra\fnv)
+# found 0 vftables and 2 exception funclets where these analyzers find 3,269 and 12,491. And headless Ghidra asks
+# every analyzer whether it can analyse the program when it sets up the analysis, before the pre-scripts of that run,
+# so the compiler must be set in a run of its own that saves the program before the run that analyses.
 #
-# usage: powershell -File tools\ghidra\analyze_image.ps1 [-Image <exe>] [-ProjectDir C:\fnv-toolchain\ghidra]
-#        [-Out tools\out\ghidra_functions.json] [-Reanalyze] [-MaxCpu 12] [-TimeoutSeconds 7200]
+# -Legacy keeps the A1.3 procedure for comparison: one run, the compiler as Ghidra detects it. Defaults never touch
+# what the link depends on (tools\out\ghidra_functions.json feeds tools\out_of_scope.py, whose out_of_scope.json the
+# link reads): the two-run procedure writes C:\fnv-toolchain\ghidra_v2 and tools\out\ghidra_functions_v2.json, -Legacy
+# C:\fnv-toolchain\ghidra_legacy and tools\out\ghidra_functions_legacy.json. The A1.3 project (C:\fnv-toolchain\ghidra)
+# and the static check's projects (C:\fnv-toolchain\ghidra_relink) are records: this script refuses to open them (copy
+# a project elsewhere to re-export it). A project that exists is only re-exported (-noanalysis -readOnly: the program
+# is not saved); -Reanalyze imports and analyses again (-overwrite). The export goes to <Out>.partial first and
+# replaces <Out> only if the program was analysed (an interrupted run 2 leaves an imported, unanalysed program) and,
+# outside -Legacy, its compiler is Visual Studio.
+#
+# A first analysis takes about 20 minutes for 12 MB of x86 code (8-12 cores, 8-12 GB of heap).
+#
+# usage: powershell -File tools\ghidra\analyze_image.ps1 [-Image <exe>] [-ProjectDir <dir>] [-Out <json>]
+#        [-Legacy] [-Reanalyze] [-MaxCpu 12] [-TimeoutSeconds 7200] [-HeapSize 12G]
 param(
     [string]$Image = 'C:\fnv-toolchain\image\FalloutNV_1.4.0.525_plain.exe',
-    [string]$ProjectDir = 'C:\fnv-toolchain\ghidra',
+    [string]$ProjectDir = '',
     [string]$ProjectName = 'fnv',
     [string]$Out = '',
+    [switch]$Legacy,
     [switch]$Reanalyze,
     [int]$MaxCpu = 12,
     [int]$TimeoutSeconds = 7200,
@@ -18,7 +41,20 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
-if (-not $Out) { $Out = Join-Path $root 'tools\out\ghidra_functions.json' }
+if (-not $ProjectDir) { $ProjectDir = if ($Legacy) { 'C:\fnv-toolchain\ghidra_legacy' } else { 'C:\fnv-toolchain\ghidra_v2' } }
+if (-not $Out) {
+    $Out = Join-Path $root ('tools\out\' + $(if ($Legacy) { 'ghidra_functions_legacy.json' } else { 'ghidra_functions_v2.json' }))
+}
+$records = @{
+    'C:\fnv-toolchain\ghidra' = 'the A1.3 analysis (tools\out\ghidra_functions.json came from it)'
+    'C:\fnv-toolchain\ghidra_relink' = "the static check's analyses (tools\image_diff\ghidra_run.py)"
+}
+$full = [IO.Path]::GetFullPath($ProjectDir).TrimEnd('\')
+foreach ($r in $records.Keys) {
+    if ($full -ieq $r) {
+        throw "$full holds $($records[$r]), a record this script never opens; copy $ProjectName.gpr and $ProjectName.rep elsewhere and pass that folder as -ProjectDir"
+    }
+}
 if (-not (Test-Path $Image)) { throw "image not found: $Image (make it with tools\dump_image.py; keep it outside every repo)" }
 . (Join-Path $root 'tools\ghidra_env.ps1')
 $headless = Join-Path $env:GHIDRA_HOME 'support\analyzeHeadless.bat'
@@ -30,20 +66,48 @@ $log = Join-Path $ProjectDir 'headless.log'
 $scriptLog = Join-Path $ProjectDir 'script.log'
 $imported = Test-Path (Join-Path $ProjectDir "$ProjectName.gpr")
 $name = [IO.Path]::GetFileName($Image)
+$partial = "$Out.partial"
+if (Test-Path $partial) { Remove-Item $partial }
+$logs = @('-log', $log, '-scriptlog', $scriptLog)
+$export = @('-scriptPath', $PSScriptRoot, '-postScript', 'ExportFunctions.java', $partial)
 
-$common = @('-scriptPath', $PSScriptRoot, '-postScript', 'ExportFunctions.java', $Out,
-            '-log', $log, '-scriptlog', $scriptLog, '-max-cpu', $MaxCpu)
-if (-not $imported -or $Reanalyze) {
-    Write-Host "Importing and analysing $Image into $ProjectDir\$ProjectName (heap $HeapSize, $MaxCpu cores, timeout ${TimeoutSeconds}s)..."
-    $args = @($ProjectDir, $ProjectName, '-import', $Image, '-overwrite',
-              '-preScript', 'ConfigureAnalysis.java', '-analysisTimeoutPerFile', $TimeoutSeconds) + $common
-} else {
-    Write-Host "Project exists; re-exporting from the analysed program $name (no new analysis; pass -Reanalyze to redo it)..."
-    $args = @($ProjectDir, $ProjectName, '-process', $name, '-noanalysis') + $common
+function Invoke-Headless([string]$what, [string[]]$arguments) {
+    Write-Host $what
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    & $headless @arguments
+    $code = $LASTEXITCODE
+    Write-Host ("analyzeHeadless exit {0} after {1:n0} s; log {2}" -f $code, $sw.Elapsed.TotalSeconds, $log)
+    if ($code -ne 0) { exit $code }
 }
-$sw = [Diagnostics.Stopwatch]::StartNew()
-& $headless @args
-$code = $LASTEXITCODE
-Write-Host ("analyzeHeadless exit {0} after {1:n0} s; log {2}" -f $code, $sw.Elapsed.TotalSeconds, $log)
-if (Test-Path $Out) { Write-Host ("wrote {0} ({1:n0} bytes)" -f $Out, (Get-Item $Out).Length) } else { Write-Warning "no output at $Out; see $scriptLog" }
-exit $code
+
+if ($imported -and -not $Reanalyze) {
+    Invoke-Headless "Project exists; re-exporting $name read-only (no new analysis; -Reanalyze redoes it)..." `
+        (@($ProjectDir, $ProjectName, '-process', $name, '-noanalysis', '-readOnly') + $export + $logs)
+} elseif ($Legacy) {
+    Invoke-Headless "Legacy (A1.3): importing and analysing $Image into $ProjectDir\$ProjectName in one run, the compiler as Ghidra detects it..." `
+        (@($ProjectDir, $ProjectName, '-import', $Image, '-overwrite', '-scriptPath', $PSScriptRoot,
+           '-preScript', 'ConfigureAnalysis.java', 'legacy', '-analysisTimeoutPerFile', $TimeoutSeconds,
+           '-max-cpu', $MaxCpu) + $export + $logs)
+} else {
+    Invoke-Headless "Run 1 of 2: importing $Image into $ProjectDir\$ProjectName, compiler set to Visual Studio, no analysis..." `
+        (@($ProjectDir, $ProjectName, '-import', $Image, '-overwrite', '-noanalysis', '-scriptPath', $PSScriptRoot,
+           '-preScript', 'ConfigureAnalysis.java') + $logs)
+    Invoke-Headless "Run 2 of 2: analysing (heap $HeapSize, $MaxCpu cores, timeout ${TimeoutSeconds}s) and exporting..." `
+        (@($ProjectDir, $ProjectName, '-process', $name, '-scriptPath', $PSScriptRoot, '-preScript',
+           'ConfigureAnalysis.java', '-analysisTimeoutPerFile', $TimeoutSeconds, '-max-cpu', $MaxCpu) + $export + $logs)
+}
+if (-not (Test-Path $partial)) { Write-Warning "no export at $partial; see $scriptLog"; exit 1 }
+# ExportFunctions.java writes the program's header fields first: read those, not the whole file.
+$reader = New-Object IO.StreamReader($partial)
+try { $buf = New-Object char[] 4096; $n = $reader.Read($buf, 0, $buf.Length); $head = [string]::new($buf, 0, $n) }
+finally { $reader.Close() }
+$compiler = if ($head -match '"compiler":"([^"]*)"') { $Matches[1] } else { '?' }
+if ($head -notmatch '"analyzed":true') {
+    throw "$name in $ProjectDir was never analysed (an interrupted run 2 leaves the imported program): pass -Reanalyze; $Out is unchanged"
+}
+if (-not $Legacy -and $compiler -notlike 'visualstudio*') {
+    throw "$name in $ProjectDir has the compiler '$compiler', so the Microsoft analyzers did not run: pass -Reanalyze; $Out is unchanged"
+}
+Move-Item -Force $partial $Out
+Write-Host ("wrote {0} ({1:n0} bytes); compiler {2}, analysed" -f $Out, (Get-Item $Out).Length, $compiler)
+exit 0
