@@ -11,6 +11,8 @@ What it measures (one key of the JSON each):
   headers      the PE header fields and the 16 data directories, original against relink
   sections     each section's place and size, and its raw bytes compared at the same address with no masking: equal
                bytes, the equal prefix, the first difference, the longest equal run. These are the acceptance numbers.
+               As a diagnostic only, the bytes that differ outside the dwords both images relocate (code in place
+               whose data is not yet differs only there).
   file         the whole file compared at the same offset, the link's time stamp and checksum (8 bytes) set aside
   groups       the relink's section groups from its map, and the original's .text groups (.text, .text$x, .text$yc,
                .text$yd) inferred from the inventory: the original has no map
@@ -292,6 +294,8 @@ class Layout:
             self.scope = json.load(f)
         self.islands = self.load(args.islands)
         self.gmap = self.load(args.globals_map)
+        self.relocs_orig, self.relocs_new = base_relocations(self.orig), base_relocations(self.new)
+        self.relocs_both = self.relocs_orig & self.relocs_new
 
     @staticmethod
     def load(path):
@@ -359,9 +363,19 @@ class Layout:
                 row['bytes'] = dict(compared=0, equal=0, prefix=0, first_difference=hx(o.base + so['rva']),
                                     longest_run=0, longest_run_at=None, from_va=None, of_original_raw=so['rawsize'])
                 if hi > lo:
-                    c = compare_bytes(o.data[so['rawptr'] + lo - so['rva']:so['rawptr'] + hi - so['rva']],
-                                      n.data[sn['rawptr'] + lo - sn['rva']:sn['rawptr'] + hi - sn['rva']])
+                    x = o.data[so['rawptr'] + lo - so['rva']:so['rawptr'] + hi - so['rva']]
+                    y = n.data[sn['rawptr'] + lo - sn['rva']:sn['rawptr'] + hi - sn['rva']]
+                    c = compare_bytes(x, y)
                     base = o.base + lo
+                    # Diagnostic only (the acceptance is raw): the bytes outside the dwords both images relocate.
+                    # Code in place but with data elsewhere differs exactly there.
+                    fields = sorted(v - base for v in self.relocs_both if base <= v < base + len(x) - 3)
+                    masked = bytearray(len(x))
+                    for f in fields:
+                        masked[f:f + 4] = b'\1\1\1\1'
+                    differ = sum(1 for i in range(len(x)) if x[i] != y[i] and not masked[i]) \
+                        if c['equal'] < len(x) else 0
+                    c.update(relocated_fields_in_both=len(fields), differing_outside_relocated_fields=differ)
                     c.update(first_difference=hx(base + c['first_difference']) if c['first_difference'] is not None
                              else None, longest_run_at=hx(base + c['longest_run_at']), from_va=hx(base),
                              of_original_raw=so['rawsize'])
@@ -714,7 +728,7 @@ class Layout:
 
     # -- relocations, imports, resources ----------------------------------------------------------------------------
     def relocations(self):
-        a, b = base_relocations(self.orig), base_relocations(self.new)
+        a, b = self.relocs_orig, self.relocs_new
         by = collections.defaultdict(collections.Counter)
         for va in a:
             by[self.section_of(self.orig, va)]['original'] += 1
@@ -801,8 +815,11 @@ def summary(r):
         lines.append('%-10s %10s %10s %10s | %10s %10s %10s | %s' % (
             s['name'], o['va'] if o else '-', o['virtual_size'] if o else '-', o['raw_size'] if o else '-',
             n['va'] if n else '-', n['virtual_size'] if n else '-', n['raw_size'] if n else '-',
-            ('%d of %d, prefix %d, longest run %d at %s' % (b['equal'], b['compared'], b['prefix'], b['longest_run'],
-                                                          b['longest_run_at'])) if b else '-'))
+            ('%d of %d, prefix %d, longest run %d at %s%s' % (
+                b['equal'], b['compared'], b['prefix'], b['longest_run'], b['longest_run_at'],
+                '; %d differ outside the %d dwords both relocate' % (b['differing_outside_relocated_fields'],
+                                                                     b['relocated_fields_in_both'])
+                if 'differing_outside_relocated_fields' in b else '')) if b else '-'))
     f = r['file']
     lines.append('file: %d of %d bytes equal at the same offset (relink %d bytes), equal prefix %d, first difference '
                  'at offset %s' % (f['equal'], f['original_bytes'], f['relink_bytes'], f['prefix'],

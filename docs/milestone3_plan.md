@@ -30,7 +30,8 @@ options it measures the current relink in `C:/fnv-toolchain/link/` against `tool
   bytes equal, the equal prefix, the first difference, the longest equal run. A relocated field that points elsewhere
   is a difference here (the matcher would mask it): milestone 3 needs the addresses to be the original's too. These
   are the acceptance numbers of every stage. `file` does the same for the whole file, the link's time stamp and
-  checksum (8 bytes) set aside.
+  checksum (8 bytes) set aside. As a diagnostic only, it also counts the bytes that differ outside the dwords both
+  images relocate: code in place whose data is not yet differs only there.
 - **Listed functions**: every address the recipe lists, against the relink's address of that function's own symbol.
   A function counts as placed when its symbol is in the map from its unit's object (or under link.py's rename
   `<name>$fnv<address>`), or, for 17 names, from the copy link.exe kept from another object that defines the name.
@@ -324,7 +325,8 @@ literals of `/Od` units are part of the 520 sections that need a split.
   bytes against the original's 80): Part 3.
 - **`CONST`**: an object section named `CONST` becomes an image section between `.tls` and `.rsrc`, as in the
   original. Its contribution must be NVAPI's two strings, 31 bytes (`const` made it 512: globals.obj's island holds
-  the raw section's padding).
+  the raw section's padding), and writable like the original's (characteristics 0xc0000040; globals.obj's `.rdata`
+  flags made it 0x40000040).
 - **Imports**: the original's kept set brings back the 9 missing imports (`noref`). The IAT's DLL order is the order
   of first pulls: with the import libraries in the original's order and a generated object linked first that names
   every original import, in slot order, as an undefined external, the DLL order is exactly the original's
@@ -335,3 +337,171 @@ literals of `/Od` units are part of the 520 sections that need a split.
 - **TLS**: the directory is tlssup.obj's `.rdata$T`, an extracted member's section like any other; the template's
   bytes are already the original's (rule 1).
 - **Exports**: none in either.
+
+## Part 3. What cannot match, stated up front
+
+Your plain image is the Steam file with only `.text` replaced from memory (`tools/dump_image.py`), so it carries what
+Steam's wrapper changed after the original's link. And a link writes a few values of its own every time. Neither can
+be rebuilt from source.
+
+| what | why it cannot match | fallback |
+|---|---|---|
+| `.bind` (466,944 bytes) | Steam's wrapper, added after the link | left out of the comparison (layout_diff compares sections by name) |
+| the wrapper's header fields: entry point 0x014092ee (its stub), 8 sections, size of image | the wrapper's | compared with what a link without the wrapper writes: entry point 0x00ecc4db (libcmt's `_WinMainCRTStartup`, named by the library match and by the stub's own header), 7 sections, the image ending with `.reloc`. Facts link.exe writes itself, not copies |
+| the security directory (file offset 0x00fc7200, 5,448 bytes, past the end of the file) | the stripped Authenticode signature of the file before the wrapper | a known difference of 8 header bytes |
+| the bytes from 0x40 to the PE header | link.exe writes its DOS stub and a Rich header that counts our objects by compiler build (11 records for 2,988 objects); the original's 224 bytes hold neither, and its PE header starts at 0x120, ours at 0x108. By our reading the wrapper's; unverified: an unwrapped executable (the GOG build) would show what the original's link wrote | a known difference for 0x40..0x120; a `/STUB` of ours of the right size puts the PE header at 0x120, so every field after it is at the original's offset (decision c) |
+| the time stamp, the checksum | the link's own | zeroed, as the kit's checkpoint does |
+| the debug directory's time stamp (4 bytes), the CodeView record's GUID (16) and age (4) | the link's own; the GUID is random per link | zeroed in the comparison like the header's stamp. `/DEBUG` puts the directory and the record at the original's places (Part 2) |
+| the PDB path in the record | the original's is 55 characters (`D:\_Fallout3\...\FalloutNV.pdb`), ours names where we write the PDB | a `/PDB:` path of ours of the same length keeps the record's size and everything after it in place; the path's bytes stay a known difference (decision b) |
+| the IAT's order inside a DLL (not yet pinned) | link.exe's own resolution order | three candidates (Part 2, imports); failing those, a post-link step that reorders the IAT's slots and the references to them: it only moves bytes our objects produced |
+| `.rsrc` as cvtres writes it | three fields and the alignment (Part 2) | a resource writer of ours that lays out the user's resources the original's way |
+
+**Where the line runs.** Legitimate: whatever link.exe writes from our objects and generated objects; generated
+objects that write the original's facts (an address, an alignment, a layout rule, a list of names) without its bytes;
+a post-link step that only moves bytes our objects produced; and the debt, the islands of code nothing compiles and
+data nothing defines, copied from your image at build time into `code.obj` and `globals.obj`, outside the repository.
+Not legitimate: copying any other bytes of the image into the relink, which would be the CodeView record, the header
+area from 0x40, the security entry, `.bind`. A relink made that way would match by construction and prove nothing.
+
+**The debt grows a little.** Byte identity needs every unlisted code item of the original in place, not only the ones
+something references: about 97 KB in place of today's 87,921 bytes (the EH that compiles differently 11,447, the
+initialisers, destructors and their EH 73,548, the unlisted functions 4,741, NVAPI's stubs and loader 2,302, and
+DirectInput's data formats 4,976, which move from globals.obj's `.rdata` into code). The runtime's members are not
+debt: they come from the user's own toolchain libraries, extracted at link time like today's library search, and are
+Microsoft's code, not the game's.
+
+**Decisions for the manager** (asked at G2): (a) the design of Part 2: link.py keys every contribution by original
+address, extracts the 318 runtime members, links `/OPT:NOREF,NOICF` and removes non-original sections itself; (b)
+`/DEBUG` with the record's contents a known difference, and whether to give `/PDB:` a path of the original's length;
+(c) whether to give link.exe a `/STUB` of ours so the PE header starts at 0x120.
+
+## Part 4. The stages
+
+Every stage is measured by `tools/layout_diff.py` on its own relink, raw bytes, no masking (the column "differ
+outside the dwords both relocate" is a diagnostic: code in place whose data is not yet differs only there). Every
+stage changes what runs, so each ends with the manager's boot and play test (`docs/rebuild.md` steps 8 and 9), and the
+static checks of `docs/image_diff/` are rerun where the stage touches what they read. Each is sized for one worker
+session; 3b and 3c are split in two. The numbers in brackets are the baseline's.
+
+The order differs from the sketch in the brief that asked for this plan (functions at their addresses first, the
+functions nothing reaches after) for two measured reasons. Every listed function the relink drops shifts everything
+after it: in `secnames` 1,302 of the 1,414 breaks were dropped functions, so the kept set comes first. And `.text`
+cannot equal the original byte for byte before the data does, because its relocated dwords hold data addresses: code
+in place is checked outside those dwords until 3d, and raw from there on.
+
+### 3a. The original's kept set, and the original's link options
+
+- **What changes**: `tools/link.py` links `/OPT:NOREF /OPT:NOICF`. Its prune (`--step final`) becomes a kept set: the
+  owners of original addresses stay (listed functions, their funclets and EH tables, data verified at an address, the
+  literals kept at one, the islands, the runtime), one section per original address; every other object section
+  leaves the image (`IMAGE_SCN_LNK_REMOVE`, its associative sections with it), the renamed duplicates among them. No
+  listed function is emptied any more. The 17 names link.exe takes from another object's copy keep the listed unit's
+  copy.
+- **Done when**: listed functions placed 68,657 [65,795]; folds 0 [350 addresses, 1,380 functions]; code attribution:
+  renamed duplicate copies 0, other object symbols outside `.text$x` 0 bytes [56,914]; runtime members with code 318
+  and 318, none only on one side [17 and 16]; imports 280, none missing or extra [9 missing]; link.exe 0 unresolved, 0
+  LNK2005; the static checks' stop counts not up.
+- **First**: whether a removed section's relocations still pull library members (if they do, the 16 extra members
+  stay); then each kept piece that reaches a removed section is a rule, a source patch or a reason to keep it.
+- **Depends on**: nothing. **Risk**: code that runs today reaching decomp-only code (the 56,914 bytes): each case is
+  found by the link (an unresolved name) or by the attribution. **Boot**: yes.
+
+### 3b1. Game code at its original addresses
+
+- **What changes**: `tools/coff_edit.py` writes long section names (`/<offset>`). `tools/link.py` names every kept code
+  section `.text$<original address>`: listed functions (statics and the generated initialisers included), funclets and
+  handler stubs by their own address, and sets each section's alignment by the rule (the smallest power of two that
+  divides the address and exceeds the gap before it, at most 16). `tools/gen_code.py` writes one island per unlisted
+  code item of the inventory (every one, referenced or not), each unpadded, named and aligned the same way.
+- **Done when**: listed functions at their original address 68,657 [0]; islands at theirs, all [0]; displacement
+  breaks 0 [44,642]; `.text` virtual size and the code before the runtime (0x00401000..0x00ec3093) equal outside the
+  relocated dwords.
+- **Depends on**: 3a. **Risk**: the keys' prefix around the runtime (next stage); link time (66 s measured with
+  110,000 names). **Boot**: yes.
+
+### 3b2. The runtime and the rest of `.text`
+
+- **What changes**: `tools/link.py` extracts the original's 318 members from the user's SP1 `libcmt.lib` and
+  `libcpmt.lib` into its out-dir at link time, keys their sections by the inventory's placements and links them as
+  objects before the libraries (the 98 sections the trial could not key need their member's own section numbers); the
+  11 WSOCK32 import thunks become generated code at 0x00ee6d44 (`jmp dword ptr [slot]`, so link.exe makes none and
+  nothing sits in plain `.text`); DirectInput's data formats move from globals.obj into a code contribution at
+  0x00ee6e60; NVAPI's stubs keep their 2-byte alignment; the game's own definitions of runtime names (operator new and
+  delete, the 15 `basic_string` members) are reconciled with the members now linked as objects (LNK2005 otherwise).
+- **Done when**: runtime sections at their original address 702 of 702 [0]; plain `.text` empty; `.text` 12,440,971
+  bytes at 0x00401000, every byte equal outside the relocated dwords that point into data [11,431,008 differ]; the
+  rest waits for 3c and 3d.
+- **Depends on**: 3b1. **Risk**: the members as objects (every section of a member is linked, not only what is
+  pulled); same-bytes runtime functions (findings section 11) placed by evidence, as the inventory does. **Boot**: yes.
+
+### 3c1. Read-only data at its original addresses
+
+- **What changes**: `tools/link.py` keys every kept read-only data section by its original address with the prefix of
+  the group the original has it in (`.rdata$G` between the debug directory and `.rdata$T`, `.rdata$r` after the
+  CodeView record, `.xdata$x` for EH tables; the CRT tables keep their `.CRT$X*` names), the inferred groups anchored
+  like `.text`'s (the IAT, the CRT tables, the debug directory, the TLS directory, the record, the import directory);
+  the 520 sections that hold items of several original places are split into one section per item (a new
+  `coff_edit` operation: bytes, symbols and relocations moved, references through the section symbol rebased); each
+  literal keyed by the address link.py keeps it at, one copy per address; globals.obj's islands keyed with the same
+  prefixes (`tools/gen_globals.py`); the runtime's read-only data keyed (the extracted members); `/DEBUG` and `/PDB`
+  (decision b).
+- **Done when**: `.rdata` data symbols at their original address, all [0 of 28,387]; `.rdata` at 0x00fdf000, 1,716,300
+  bytes, every byte equal but the relocated dwords that point into `.data`, `.bss` and `.tls` and the record's GUID
+  and age; the debug directory at 0x01011410, the TLS directory at 0x0110147c, the import directory at 0x0118062c.
+- **Depends on**: 3b2 (`.rdata` starts where `.text` ends). **Risk**: the split (the largest new edit); RTTI records
+  and vftables that link.py copies from the image already sit in globals.obj's islands and must keep their owners
+  (rules 2 and 3). **Boot**: yes.
+
+### 3c2. The import table and `CONST`
+
+- **What changes**: the import libraries in the original's DLL order and a generated object naming the original's 280
+  imports in slot order, linked first (`importorder`); the order inside each DLL by the first of the three candidates
+  that works (the names reversed; one import library per DLL holding the original's imports in slot order; one object
+  per import), else the post-link reordering of Part 3; `CONST` as a writable section of NVAPI's 31 bytes.
+- **Done when**: imports at the same slot 280 of 280 [0]; the IAT at 0x00fdf000, 1,188 bytes, and the import
+  directory, lookup table and names equal; `CONST` at 0x01273000, 31 bytes, equal.
+- **Depends on**: 3c1. **Risk**: the order inside a DLL is open. **Boot**: yes (imports bind at load).
+
+### 3d. Writable data: `.data`, `.bss`, `.tls`
+
+- **What changes**: the same keys for writable sections (`.data$G`, `.bss$G`), split where a section holds several
+  items; the runtime's writable data keyed; globals.obj's `.bss$Gplaceholders` (7,616 bytes after all `.bss` today)
+  given original addresses or removed; the TLS template's section at the original's place (its bytes are already the
+  original's).
+- **Done when**: `.data` at 0x01183000, 977,564 bytes virtual and 262,656 raw, equal; `.tls` 709 bytes at 0x01272000,
+  equal; data symbols at their original address, all [0 of 27,979]; with 3c, the relocated dwords that differ are 0 in
+  every section; the base relocation sets equal (351,931 both, none on one side only) [41,952 common].
+- **Depends on**: 3c2. **Boot**: yes.
+
+### 3e. Headers, `.rsrc`, `.reloc`
+
+- **What changes**: `tools/link.py` writes the resource section itself (one `.rsrc$01` with the directory in the
+  original's layout: version 4.0 in every table, code page 1252 in every entry, data from the directory's end aligned
+  to 4, DIR32NB relocations at the 17 entries) in place of `original.res`; `/STUB` (decision c).
+- **Done when**: `.rsrc` at 0x01274000, 834,184 bytes, equal [17 of the same size, 0 at the same offset]; `.reloc`
+  821,732 bytes equal; every directory but the security directory equal; every header field equal but the wrapper's,
+  the stamps and the checksum.
+- **Depends on**: 3d. **Boot**: yes, short.
+
+### 3f. The whole image
+
+- **What changes**: `tools/layout_diff.py` learns the known differences of Part 3 and prints one checkpoint: the
+  SHA-256 of the relink and of your plain image with those bytes zeroed and `.bind` left out, which must be equal.
+  `docs/rebuild.md` gets the new checkpoint, `docs/plan.md` the milestone.
+- **Done when**: every byte of the file equal at the same offset except the time stamp (4), the checksum (4), the debug
+  time stamp (4), the record's GUID and age (20, and the path if decision b keeps ours), the bytes 0x40..0x120 (if
+  decision c), the security entry (8), the wrapper's header fields, and `.bind` with its section header.
+- **Depends on**: 3e. **Boot**: the manager's full play test, and the static checks rerun on the new relink.
+
+## The trial links and their records
+
+Under `C:/fnv-toolchain/link_m3/` (outside the repository; 1.24 GB in all; each holds an executable or objects of your
+bytes, never shared): `base` (the baseline, 148 MB with its edited and generated objects), `noicf`, `noref` (with its
+one edited object), `order`, `order_statics`, `liborder`, `objorder`, `importorder`, `importorder_noref` (42 to 57 MB
+each: an executable, a map and a response file), `secnames` and `secnames_noref` (122 and 137 MB, with a renamed copy
+of every object), `runtime_keyed` (65 MB, with the 318 extracted members), `places` (115 MB: a link.py run with the
+places dump, no link), `keyed` (143 MB), `debug` (92 MB, with its PDB), `const` (49 MB). The scripts that made each (`rsp_link.py`,
+`secnames.py`, `runtime_keyed.py`, `keyed.py`, `make_order.py`, `make_input_order.py`, `import_order.py`,
+`drop_bad_secrel.py`, `rename_section.py`) and the one change to `tools/link.py` (`places_dump.diff`: the places dump)
+are in the hand-over folder `m3-experiments/` with a README of the commands, so an implementation session can replay
+any trial.
