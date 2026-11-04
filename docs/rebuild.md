@@ -304,8 +304,9 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    **Checkpoints.** `tools/out/code_islands.json`
    `285a8e2e69eccb97d243f5959fb23b8639678ade3edb82f64d48fa49de669d5f`, and the relink itself. link.exe stamps the
    link's time into the PE header (the COFF header's `TimeDateStamp`, 4 bytes at `e_lfanew + 8`) and `/RELEASE` writes
-   a checksum over the file (the optional header's `CheckSum`, 4 bytes at `e_lfanew + 88`); `e_lfanew` is `0x108` for
-   this relink, so they sit at file offsets `0x110` and `0x160`. Set those 8 bytes to zero and hash the rest:
+   a checksum over the file (the optional header's `CheckSum`, 4 bytes at `e_lfanew + 88`); the command reads
+   `e_lfanew` from the file (`0x100` for the stage 3a relink, `0x108` before it), so today they sit at file offsets
+   `0x108` and `0x158`. Set those 8 bytes to zero and hash the rest:
 
    ```
    python -c "import hashlib,struct,sys; b=bytearray(open(sys.argv[1],'rb').read()); p=struct.unpack_from('<I',b,0x3c)[0]; b[p+8:p+12]=b[p+88:p+92]=bytes(4); print(hashlib.sha256(b).hexdigest())" C:/fnv-toolchain/link/FalloutNV_relink.exe
@@ -316,7 +317,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    | the value | your relink |
    |---|---|
    | `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3` | **the project's**: the checkpoint (milestone 3, stage 3a: the stage's relink, a second link of the same code in another folder and the project's link folder gave it; the project's own file, its stamp included, is `310eba14171490c0875a45db4a5108d8be478262f7c107d7fb51c42cbf3b2e3d`; before the stage it was `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
-   | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra (the kit trial's, with or without `eh_check.py`) |
+   | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra, as the code stood before stage 3a (the kit trial's, with or without `eh_check.py`); not re-measured since: the stage's link gives that relink another value |
    | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
 
    Nothing else in the file depends on when or where you link: links of the same inputs on two drives, four hours apart,

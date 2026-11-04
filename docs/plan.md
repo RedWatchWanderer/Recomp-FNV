@@ -181,7 +181,9 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
       Planned 2026-11-04: `docs/milestone3_plan.md` (the gap measured, the linker's mechanisms tested on trial links,
       what cannot match, and eight stages 3a-3f, each one worker session with raw-byte acceptance; the measurement
-      tool is `tools/layout_diff.py`). Not started.
+      tool is `tools/layout_diff.py`). Stage 3a done 2026-11-04 (the original's link options, the kept set by original
+      address, seven binding rules, launches 107 and 108; `docs/milestone3_plan.md` section 3a, `docs/link.md` step 5).
+      Next: 3b1.
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).
