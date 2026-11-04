@@ -583,6 +583,7 @@ class Linker:
         self.literal_places = collections.defaultdict(set)   # (oid, section) -> {(offset, original address)} of the
         #                                                      literals kept as the original's bytes (bind_literal)
         self.short_items = {}            # original address -> (name, its storage, the original's item): short_of_item
+        self.literal_to_runtime = {}     # a units' literal -> the runtime's name of that item (plan_duplicates)
         self.owner_moves = collections.Counter()   # (kind of the owner) -> references of a name globals.obj stores
         self.fake_vftables = set()       # ... of them, vftables (their complete-object locator pointer comes too)
         self.inner_other = set()         # addresses inside an object's item past its original bytes (data_target)
@@ -634,6 +635,39 @@ class Linker:
         if at and len(at) == 1:
             return next(iter(at))
         return self.sv.rtti_placed.get(name)
+
+    def runtime_literals_at(self):
+        """{original address: (public name, bytes)} of the literals the original's runtime code reads there (A1.3's
+        lib_data, the image's bytes). The survey names a literal a member references from another member; one the
+        member defines itself it keys by section, without a name: that member's one literal COMDAT whose bytes are
+        the image's there."""
+        sv = self.sv
+        named, own = {}, collections.defaultdict(list)
+        for a, size, name, member in sv.lib_data:
+            if name and LITERAL.match(name):
+                named.setdefault(a, name)
+            elif not name and size:
+                own[member].append((a, size))
+        found, by_name = {}, {}
+        for rel in RUNTIME_LIBS:
+            lib = os.path.basename(rel)
+            for member, obj in coff_lib.Archive(os.path.join(self.args.msvc_root, rel)).objects():
+                label = '%s(%s)' % (lib, coff_lib.basename(member))
+                lits = [(s.name, bytes(obj.sections[s.section].data or b'')) for s in obj.symbols.values()
+                        if s.storage == 2 and s.section > 0 and s.value == 0 and LITERAL.match(s.name)
+                        and obj.sections[s.section].is_comdat]
+                for n, d in lits:
+                    by_name.setdefault(n, d)
+                for a, size in own.get(label, ()):
+                    image = self.prog.read(a, size)
+                    hits = {n for n, d in lits if d == image}
+                    if len(hits) == 1:
+                        found.setdefault(a, (hits.pop(), image))
+        for a, name in named.items():
+            d = by_name.get(name)
+            if d is not None and self.prog.read(a, len(d)) == d:
+                found.setdefault(a, (name, d))
+        return found
 
     def plan_duplicates(self):
         """Step 1: one definition per name. Returns counts."""
@@ -688,18 +722,50 @@ class Linker:
         # pulled the member that defines it (libcmt's _bessel_.obj for __real@4000000000000000, libcpmt's wlocale.obj
         # for "true", undname.obj for ""), whole under /OPT:NOREF, and the members those pull in turn (stage 3a: 65
         # the original does not have). So the objects keep their copies, the kept set one of them: a literal or float
-        # constant (named by its bytes) unless the original's runtime code reads it, or reads at an address the units
-        # bind it to (one item for both: the units' __real@00000000 at 0x01011d78 is where __crtLCMapStringA_stat
-        # reads L"", the same four zero bytes), and other data or code where no member of the original defines the
-        # name either; vftables, throw infos and RTTI records of runtime classes the original took from its runtime
-        # members stay the library's (rules 2 and 3 bind them by address).
-        lib_data_names = {name for a, size, name, member in sv.lib_data if name}
-        lib_data_addrs = {a for a, size, name, member in sv.lib_data}
+        # constant (named by its bytes; the runtime's code reads the game's copy by that name, as in the original),
+        # and other data or code where no member of the original defines the name either; vftables, throw infos and
+        # RTTI records of runtime classes the original took from its runtime members stay the library's (rules 2 and
+        # 3 bind them by address).
+        #
+        # The original's linker also folded identical read-only COMDATs of different names (/OPT:ICF): where the
+        # units place a literal at the one address the original's runtime code reads a literal of its own under
+        # another name, with the same bytes, the two were one item. The units' __real@00000000 at 0x01011d78 is where
+        # __crtLCMapStringA_stat and __crtGetStringTypeA_stat (a_map.obj, a_cmp.obj) read their L"\0", four zero
+        # bytes. Under /OPT:NOICF that is two storages unless the game takes the runtime's name: every reference to
+        # the units' name, at every site (the name stands for its bytes, the units agree on the address and the
+        # runtime's bytes are the image's there), and the game's copies give way. Given to the library instead, the
+        # units' name pulled a member the original does not have (_xmmi2_fp_emul_.obj for __real@00000000).
+        self.literal_to_runtime = {}
+        lit_at = self.runtime_literals_at()
+        for name, ds in sorted(mergeable.items()):
+            at = sv.raddr.get(name)
+            if not LITERAL.match(name) or name in strong or not at or len(at) != 1:
+                continue
+            r = lit_at.get(next(iter(at)))
+            obj, s = ds[0]
+            if r is not None and r[0] != name and s.value == 0 and \
+                    bytes(obj.coff.sections[s.section].data or b'') == r[1]:
+                self.literal_to_runtime[name] = r[0]
+        for name, own in sorted(self.literal_to_runtime.items()):
+            groups.pop(name, None)
+            for obj in self.objs:
+                syms = {s.index for s in obj.coff.by_name.get(name, ())}
+                if not syms:
+                    continue
+                for sn, sec in enumerate(obj.coff.sections):
+                    for n, (off, si, typ) in enumerate(sec.relocs if sn else ()):
+                        if si in syms and (sn, n) not in obj.redirect:
+                            obj.redirect[(sn, n)] = (obj.ext(own), 0)
+                            stats['references of a literal the runtime holds under another name: the runtime\'s'] += 1
+                for si in syms:
+                    if obj.coff.symbols[si].section > 0:
+                        obj.rename[si] = '%s$fnvdup%d' % (name, obj.oid)
+            self.duplicate_report.append(dict(name=name, owner='the runtime, as %s' % own, killed=[]))
+        stats['literals the runtime holds under another name'] = len(self.literal_to_runtime)
 
         def game_copy(name, ds):
             if not all(o.coff.sections[s.section].is_comdat and o.coff.sections[s.section].comdat_selection not in
-                       (1, 5) for o, s in ds) or name in self.game_named or name in lib_data_names or \
-                    any(x in lib_data_addrs for x in sv.raddr.get(name, ())):
+                       (1, 5) for o, s in ds) or name in self.game_named:
                 return False
             return bool(LITERAL.match(name)) or (not name.startswith('??_R') and not any(
                 member_names[m] & in_image for m, sel in lib_defs.get(name, ())))
@@ -2522,6 +2588,9 @@ class Linker:
         (slot 1 is whatever the linker puts after it). At a verified site such a reference is bound to what the
         original points at: when the original's bytes there differ, are not read-only data, or hold a pointer."""
         t = obj.sym(si)
+        if t is None and obj.name_of(si) in self.literal_to_runtime.values():
+            stats['literal: the runtime\'s, by name (step 1)'] += 1
+            return
         p, ok = obj.site(sec.index, off)
         prog = self.prog
         if typ != DIR32 or t is None or t.section <= 0 or p is None or not ok or p not in prog.site_set:
