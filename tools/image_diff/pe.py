@@ -885,7 +885,7 @@ def check_sections(rel, org, T, res):
     pe_o = struct.unpack_from('<I', org.data, 0x3c)[0]
     optsize = struct.unpack_from('<H', org.data, pe_o + 20)[0]
     for k, (lo, hi, name, s) in enumerate(org.secs):
-        va = lo
+        va = org.base + pe_o + 24 + optsize + 40 * k     # the section's entry in the header: its VA is an IAT slot's
         if name == '.bind':
             res.extra['not in the universe'] = res.extra.get('not in the universe', []) + [
                 'section .bind (0x%08x, %d bytes): the Steam wrapper\'s, not part of the game\'s link' % (lo, s['vsize'])]
@@ -976,8 +976,8 @@ def check_cookie(rel, org, T, res):
     rc, oc = rel.u32(T.by_name['___security_cookie_complement']), org.u32(o + 4)
     ok = vr == vo and rc == oc
     res.add(o, '___security_cookie', 'data', 'OK' if ok else 'B',
-            'initial value 0x%08x and complement 0x%08x in both' % (vo, oc) if ok else
-            'initial 0x%08x/0x%08x against 0x%08x/0x%08x' % (vr, rc, vo, oc), 'stop', orig_size=8, relink_addr=r,
+            'the same initial value and complement in both (libcmt\'s default; __security_init_cookie replaces it at '
+            'start-up)' if ok else 'another initial value or complement', 'stop', orig_size=8, relink_addr=r,
             relink_size=8)
 
 
@@ -998,6 +998,8 @@ def callers_in_original(org, T, slot):
             row = T.listed(x)
             if row:
                 out.append((x, row, T.here(row[0]) is not None))
+            elif RUNTIME_SPAN[0] <= x < RUNTIME_SPAN[1]:
+                out.append((x, ('runtime code', x), T.here(x) is not None))
             else:
                 isl = T.island(x)
                 out.append((x, ('island', isl[0]) if isl else None, isl is not None))
@@ -1034,7 +1036,7 @@ def check_imports(rel, org, T, res):
                 placed = [c for c in callers if c[2]]
                 desc = []
                 for site, row, pl in callers[:6]:
-                    if row and row[0] in ('island', 'thunk'):
+                    if row and row[0] in ('island', 'thunk', 'runtime code'):
                         desc.append('%s 0x%08x%s' % (row[0], row[1], ' (placed)' if pl else ''))
                     elif row:
                         desc.append('%s 0x%08x%s' % (row[2], row[0], ' (placed)' if pl else ' (not placed)'))
@@ -1046,9 +1048,9 @@ def check_imports(rel, org, T, res):
                         'stop' if placed else 'debt', orig_size=4)
                 res.extra.setdefault('missing imports', []).append(
                     {'import': label, 'slot': hx(slot), 'callers': [
-                        {'site': hx(site), 'function': (row[2] if row and row[0] not in ('island', 'thunk') else
+                        {'site': hx(site), 'function': (row[2] if row and row[0] not in ('island', 'thunk', 'runtime code') else
                                                         (row[0] + ' ' + hx(row[1]) if row else None)),
-                         'address': hx(row[0]) if row and row[0] not in ('island', 'thunk') else None,
+                         'address': hx(row[0]) if row and row[0] not in ('island', 'thunk', 'runtime code') else None,
                          'placed': pl} for site, row, pl in callers]})
                 continue
             rh, rs = rslot[name]
@@ -1131,19 +1133,20 @@ def check_tls(rel, org, T, res):
                           for vr, c in rs.most_common(4))
         init_o = org.bytes(oa, w)
         diff = [vr for vr in rs if rel.bytes(tr['start'] + vr, w) != init_o]
+        init = 'nonzero' if any(init_o) else 'zero'
         if len(rs) > 1:
             res.add(oa, T.name(tr['start'] + rs.most_common(1)[0][0]), 'tls', 'C',
-                    'the original\'s per-thread variable at offset 0x%x (%d bytes, initial %s) is %d storages in the '
+                    'the original\'s per-thread variable at offset 0x%x (%d bytes, %s initially) is %d storages in the '
                     'relink\'s template, so code in different units reads and writes different variables: %s%s; '
                     '%d of the %d copies start with other initial bytes' % (
-                        vo, w, init_o.hex(), len(rs), names, ' ...' if len(rs) > 4 else '', len(diff), len(rs)),
+                        vo, w, init, len(rs), names, ' ...' if len(rs) > 4 else '', len(diff), len(rs)),
                     'stop', orig_size=w, relink_addr=tr['start'] + rs.most_common(1)[0][0], relink_size=w)
         elif diff:
             vr = diff[0]
             res.add(oa, T.name(tr['start'] + vr), 'tls', 'B',
-                    'offset 0x%x, at 0x%x in the relink\'s template (%s): each thread starts with other initial bytes '
-                    '(%s against %s)' % (vo, vr, names, rel.bytes(tr['start'] + vr, w).hex(), init_o.hex()), 'stop',
-                    orig_size=w, relink_addr=tr['start'] + vr, relink_size=w)
+                    'offset 0x%x (%s initially), at 0x%x in the relink\'s template (%s): each thread starts with other '
+                    'initial bytes' % (vo, init, vr, names), 'stop', orig_size=w, relink_addr=tr['start'] + vr,
+                    relink_size=w)
         else:
             vr = next(iter(rs))
             res.add(oa, T.name(tr['start'] + vr), 'tls', 'OK', 'offset 0x%x, one storage at 0x%x in the relink\'s '
