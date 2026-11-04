@@ -14,7 +14,7 @@ Python 3.8, standard library only; nothing installed. It reads the snapshot (`C:
 your plain image, `fnv_decomp/build/units.json`, the A1.3 inventory (`out_of_scope.json`, main checkout's
 `tools/out/`), the built objects (`C:/fnv-toolchain/obj`, and the link's edited copies for the records) and a Ghidra
 analysis of the original: W3's export (`C:/fnv-toolchain/ghidra_relink/export/original`, default when present; `--ghidra-
-export none` takes A1.3's `ghidra_functions.json`). The decoded branches are cached (`--cache`, default `tools/out/`).
+export none` takes `tools/out/ghidra_functions.json`, the v2 export since 2026-11-04, with A1.3's kept as `ghidra_functions_a13.json`). The decoded branches are cached (`--cache`, default `tools/out/`).
 
 ## The data source (the gate's question)
 
