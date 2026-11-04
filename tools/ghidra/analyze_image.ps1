@@ -48,7 +48,7 @@ if (-not $Out) {
     $Out = Join-Path $root ('tools\out\' + $(if ($Legacy) { 'ghidra_functions_legacy.json' } else { 'ghidra_functions.json' }))
 }
 $records = @{
-    'C:\fnv-toolchain\ghidra' = 'the A1.3 analysis (tools\out\ghidra_functions.json came from it)'
+    'C:\fnv-toolchain\ghidra' = 'the A1.3 analysis (tools\out\ghidra_functions_a13.json came from it)'
     'C:\fnv-toolchain\ghidra_relink' = "the static check's analyses (tools\image_diff\ghidra_run.py)"
 }
 $full = [IO.Path]::GetFullPath($ProjectDir).TrimEnd('\')
