@@ -545,6 +545,48 @@ def vftable_stores(img):
     return out
 
 
+def is_immediate(code, i, k):
+    """True when the field at k is the instruction's immediate (push offset x, mov reg, offset x, cmp reg, offset x,
+    mov [mem], offset x): the address is a value, which may point one past the end of an item (a loop's bound)."""
+    try:
+        length, branch = decode_one(code, i)
+    except DecodeError:
+        return False
+    j = i
+    while j < len(code) and code[j] in (0x66, 0xf2, 0xf3, 0x2e, 0x3e, 0x26, 0x36, 0x64, 0x65, 0xf0):
+        j += 1
+    op = code[j]
+    if op == 0x68 or 0xb8 <= op <= 0xbf or op == 0x3d:           # push imm32, mov r32, imm32, cmp eax, imm32
+        return k == j + 1
+    if op in (0x81, 0xc7, 0x69):                                  # group-1 ALU, mov r/m32, imm32, imul
+        return k == i + length - 4
+    return False
+
+
+TLS_WRITE = {0x89, 0x88, 0xc7, 0xc6, 0x01, 0x29, 0x09, 0x21, 0x31, 0x00, 0x08, 0x20, 0x28, 0x30}
+
+
+def access(code, i):
+    """'w' when the instruction at i writes its memory operand (mov, ALU to memory, inc/dec, fst, an SSE store),
+    else 'r'."""
+    while i < len(code) and code[i] in (0x66, 0xf2, 0xf3):
+        i += 1
+    if i + 1 >= len(code):
+        return 'r'
+    op, reg = code[i], (code[i + 1] >> 3) & 7
+    if op in TLS_WRITE:
+        return 'w'
+    if op in (0xff, 0xfe):
+        return 'w' if reg in (0, 1) else 'r'
+    if op in (0x80, 0x81, 0x83):
+        return 'r' if reg == 7 else 'w'
+    if op == 0x0f and code[i + 1] in (0x11, 0x29, 0x7f, 0xd6):
+        return 'w'
+    if op in (0xd9, 0xdd):
+        return 'w' if reg in (2, 3) else 'r'
+    return 'r'
+
+
 def compares_address(code, i, k):
     """True when the field at k is the immediate of a `cmp` at i (`cmp eax, offset x`, `cmp r/m32, offset x`): the
     code compares a pointer with the address itself, so only the same storage matches, whatever its bytes."""
@@ -754,25 +796,28 @@ class Comparer:
             k += 1
         return n, run, None
 
-    def target(self, o, v, size=None, identity=False):
-        """How a field holding v in the relink compares with the original's o: 'translated', 'zero', 'trap', a
-        literal (literal_equal), 'another type descriptor', 'another writable storage', 'copy, equal through T' or
-        'copy that differs' (read-only data the relink holds at another storage), 'code at another place, equal
-        through T', 'untranslatable' (no name stands for v) or 'other target'. size: the operand size of the
-        instruction that reads the field's target; identity: the code compares the address itself, so no copy can
-        stand in for it."""
-        c = self._target(o, v, size, identity)
+    def target(self, o, v, size=None, identity=False, value=False):
+        """How a field holding v in the relink compares with the original's o: 'translated', 'one past the end of
+        the item before', 'zero', 'trap', a literal (literal_equal), 'another type descriptor', 'another writable
+        storage', 'copy, equal through T' or 'copy that differs' (read-only data the relink holds at another
+        storage), 'code at another place, equal through T', 'another value', 'untranslatable' (no name stands for v)
+        or 'other target'. size: the operand size of the instruction that reads the field's target; identity: the
+        code compares the address itself, so no copy can stand in for it; value: the comparison may be against one
+        past the end of an item (a loop's bound)."""
+        c = self._target(o, v, size, identity, value)
         self.results.append((o, v, c))
         return c
 
     def pairs_all(self):
         return self.results
 
-    def _target(self, o, v, size, identity):
+    def _target(self, o, v, size, identity, value):
         self.pairs.append((o, v))
         if o in self.T.inverse(v):
             self.reached.append((o, v))
             return 'translated'
+        if value and not self.orig.is_code(o) and o - 1 in self.T.inverse(v - 1):
+            return 'one past the end of the item before'
         if v == 0:
             return 'zero'
         if v == self.unreachable:
@@ -787,14 +832,22 @@ class Comparer:
             return lit
         if self.orig.section(o) and self.rel.section(v) and not self.orig.is_code(o) and not self.rel.is_code(v):
             if self.orig.is_writable(o) and self.rel.is_writable(v):
-                return 'another writable storage'        # another variable, whatever its bytes are now
+                # another variable, whatever its bytes are now; a string literal the decomp keeps writable is a
+                # copy (a table of string pointers into .data) when its bytes are the original's
+                if any(x.startswith('$SG') or x.startswith('??_C@') for x in self.T.orig_names.get(o, ())):
+                    n = self.literal_size(o, v)
+                    if n > 0 and self.orig.read(o, n) == self.rel.read(v, n):
+                        return 'another writable storage, a string with the original\'s bytes'
+                return 'another writable storage'
             if not self.orig.is_writable(o) and not self.rel.is_writable(v):
                 n, run, diff = self.copy_compare(o, v, size)
                 self.detail[(o, v)] = (n, run, diff)
                 if diff is None and any(x.startswith(COMPILER_TABLES) for x in self.T.orig_names.get(o, ())):
                     return 'the function\'s own compiler table, equal through T'
                 return 'copy, equal through T' if diff is None else 'copy that differs'
-        if self.orig.is_code(o) and self.rel.is_code(v) and not self.T.inverse(v) and self.code_copy_equal(o, v):
+        if self.orig.is_code(o) and self.rel.is_code(v) and self.code_copy_equal(o, v):
+            # code no name places, or another function whose code is the same (/OPT:ICF folds equal functions,
+            # and the two images fold differently)
             return 'code at another place, equal through T'
         if size and self.orig.section(o) and self.rel.section(v) and not self.orig.is_code(o) and \
                 not self.rel.is_code(v) and self.orig.read(o, size) != self.rel.read(v, size):
@@ -856,7 +909,7 @@ class Comparer:
         """(class, what) of a field's comparison, or None when it matches. A copy of a run that agrees for its first
         slots and then not is an item shorter in the relink (A); any other copy is another identity (C)."""
         if c == 'translated' or c.startswith('literal equal') or c.startswith('the function\'s own') or \
-                c.startswith('code at another place'):
+                c.startswith('code at another place') or c.startswith('one past the end'):
             return None
         if c in ('zero', 'trap'):
             return 'D', c
@@ -895,8 +948,10 @@ def compare_code(a, n, r, ob, rb, oreloc, rel32, starts, rel, cmp, fields, tls_f
         if k in oreloc and k in rreloc:
             i = bisect.bisect_right(starts, k) - 1          # operand_size checks k is that instruction's displacement
             size = operand_size(ob, starts[i], k) if i >= 0 else None
+            # one past the end of an item is a plausible reading only for a comparison (a loop's bound, `cmp esi,
+            # offset table+0x10`); a `mov edi, offset x` before `rep movsd` writes through it, so x is an item's start
             if i >= 0 and compares_address(ob, starts[i], k):
-                c = cmp.target(o, v, identity=True)
+                c = cmp.target(o, v, identity=True, value=True)
             else:
                 c = cmp.target(o, v, size)
             cmp.code_fields.append((o, v, c))
@@ -919,7 +974,7 @@ def compare_code(a, n, r, ob, rb, oreloc, rel32, starts, rel, cmp, fields, tls_f
         if a <= o < a + n and o - a == v - r:
             fields['rel32: inside the function'] += 1
             continue
-        c = cmp.target(o, v)
+        c = cmp.target(o, v, value=False)                  # a branch target is code, never an end
         fields['rel32: ' + c] += 1
         fc = cmp.field_class(c, o, v)
         if fc:
@@ -947,7 +1002,8 @@ def compare_code(a, n, r, ob, rb, oreloc, rel32, starts, rel, cmp, fields, tls_f
             k, o, v = hit
             seen.update(range(k, k + 4))
             covered.update(range(k, k + 4))
-            tls_fields.append((o, v, a, k))
+            j = bisect.bisect_right(starts, k) - 1
+            tls_fields.append((o, v, a, k, access(ob, starts[j]) if j >= 0 else 'r'))
             fields['TLS offset'] += 1
             problems.append(('T', k, 'TLS offset', o, v))
         else:
@@ -1043,17 +1099,17 @@ def stage1(orig, rel, T, cmp, log, limit=None, code=None):
     # TLS fields: every original TLS offset must become one relink offset inside the relink's template, or two
     # units' code reads two thread-local copies of one variable (or memory past every thread's TLS block)
     by_orig = collections.defaultdict(set)
-    for o, v, a, k in tls_fields:
+    for o, v, a, k, acc in tls_fields:
         by_orig[o].add(v)
     split = {o for o, vs in by_orig.items() if len(vs) > 1}
     rsize = cmp.rel_tls[1] - cmp.rel_tls[0]
-    outside = {v for o, v, a, k in tls_fields if v + 4 > rsize}
+    outside = {v for o, v, a, k, acc in tls_fields if v + 4 > rsize}
     tls = {'fields': len(tls_fields), 'original offsets': len(by_orig),
-           'relink offsets': len({v for o, v, a, k in tls_fields}),
+           'relink offsets': len({v for o, v, a, k, acc in tls_fields}),
            'original offsets reached through two or more relink offsets': len(split),
-           'fields at those offsets': sum(1 for o, v, a, k in tls_fields if o in split),
+           'fields at those offsets': sum(1 for o, v, a, k, acc in tls_fields if o in split),
            'relink offsets past the end of the relink TLS template': sorted(h(v) for v in outside),
-           'fields past the end': sum(1 for o, v, a, k in tls_fields if v in outside),
+           'fields past the end': sum(1 for o, v, a, k, acc in tls_fields if v in outside),
            'template sizes': {'original': cmp.orig_tls[1] - cmp.orig_tls[0], 'relink': rsize},
            'per original offset': {h(o): sorted(h(v) for v in vs) for o, vs in sorted(by_orig.items())}}
     for it in items:
@@ -1575,6 +1631,166 @@ def stage2(orig, rel, T, cmp, oi, oos, rows, publics, log):
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# the findings grouped by the link rule that would fix each class, with a whole-image count per rule
+
+def descriptor_class(name):
+    """The type descriptor's name string a `??_R0?AVTESForm@@@8` symbol stands for (`.?AVTESForm@@`), or None."""
+    return '.' + name[5:-2] if name.startswith('??_R0') and name.endswith('@8') else None
+
+
+def rules(orig, rel, T, cmp, oi, units, tls_fields):
+    """Each rule: what it says, the whole-image count of what it would change, and the evidence per case. Returns
+    (rules, fields): fields maps (original target, relink target) of a compared field to the rule it belongs to."""
+    out, fields = {}, {}
+
+    # rule 1: one storage per original TLS offset, the template laid out and initialised as the original's
+    rt0, rsize = cmp.rel_tls[0], cmp.rel_tls[1] - cmp.rel_tls[0]
+    ot0 = cmp.orig_tls[0]
+    per = collections.defaultdict(lambda: collections.defaultdict(lambda: {'fields': 0, 'reads': 0, 'writes': 0,
+                                                                          'functions': set()}))
+    for o, v, a, k, acc in tls_fields:
+        c = per[o][v]
+        c['fields'] += 1
+        c['reads' if acc == 'r' else 'writes'] += 1
+        c['functions'].add(a)
+    table, split, crossed, init = {}, 0, [], []
+    for o in sorted(per):
+        copies = per[o]
+        oi_ = orig.u32(ot0 + o)
+        rows_ = {}
+        for v, c in sorted(copies.items()):
+            ri = rel.u32(rt0 + v) if v + 4 <= rsize else None
+            rows_[h(v)] = {'fields': c['fields'], 'reads': c['reads'], 'writes': c['writes'],
+                           'functions': [h(a) for a in sorted(c['functions'])],
+                           'initial value': 'past the end of the template' if ri is None else
+                           ('the original\'s' if ri == oi_ else 'another')}
+        written = [v for v, c in copies.items() if c['writes']]
+        only_read = [v for v, c in copies.items() if not c['writes']]
+        split += len(copies) > 1
+        if written and only_read:
+            crossed.append({'offset': h(o), 'copies': len(copies),
+                            'written through': {h(v): [T.functions[a]['symbols'][0] if a in T.functions else h(a)
+                                                        for a in sorted(copies[v]['functions'])][:8] for v in written},
+                            'read through (never written there)': len(only_read),
+                            'functions that only read': sum(len(copies[v]['functions']) for v in only_read)})
+        bad = [v for v in copies if v + 4 > rsize or rel.u32(rt0 + v) != oi_]
+        if bad:
+            init.append({'offset': h(o), 'copies': len(copies), 'copies with another initial value': len(bad),
+                         'past the end of the template': [h(v) for v in bad if v + 4 > rsize]})
+        table[h(o)] = rows_
+    out['1 TLS: one storage per original TLS offset'] = {
+        'rule': 'give .tls the original\'s layout and initial bytes (one island of the original\'s template, 708 '
+                'bytes), and bind every TLS field (SECREL) of verified code by the original\'s offset at that spot to '
+                'island + offset, as the layout rule does for .bss and the external-COMDAT rule for statics',
+        'whole image': {'TLS fields': len(tls_fields), 'original offsets': len(per),
+                        'relink offsets': len({v for o, v, a, k, acc in tls_fields}),
+                        'original offsets with two or more relink copies': split,
+                        'functions': len({a for o, v, a, k, acc in tls_fields}),
+                        'offsets written through one copy and read through another': len(crossed),
+                        'offsets whose copies start with another value than the original\'s': len(init)},
+        'written through one copy, read through another': crossed, 'initial values': init,
+        'per original offset (relink offset: fields, reads, writes, functions, initial value)': table}
+
+    # rule 2: a descriptor name may stand only for an original descriptor that carries that name
+    orig_desc = {p: n for n, ps in T.descriptors['orig'].items() for p in ps}
+    bound = collections.defaultdict(lambda: collections.defaultdict(list))     # name -> address -> [units]
+    for u in units['units']:
+        for n, a in u.get('symbols', {}).items():
+            if descriptor_class(n):
+                bound[n][int(a, 16)].append(u['source'])
+    verdict = collections.Counter()
+    wrong = []
+    for n, at in sorted(bound.items()):
+        want = descriptor_class(n)
+        for a, us in sorted(at.items()):
+            have = orig_desc.get(a)
+            if have is None:
+                v = 'no descriptor at that address in the original'
+            elif have == want:
+                v = 'the original\'s name'
+            elif have[4:] == want[4:] and {have[:4], want[:4]} == {'.?AU', '.?AV'}:
+                v = 'the original\'s name but struct for class (or the reverse)'
+            else:
+                v = 'another class'
+                wrong.append({'name': n, 'address': h(a), 'the original\'s descriptor there': have,
+                              'units': us[:6], 'units binding the name elsewhere': sum(len(x) for b, x in at.items()
+                                                                                    if b != a),
+                              'other addresses': [h(b) for b in sorted(at) if b != a][:4]})
+            verdict[v] += 1
+    live = [(h(o), cmp.detail[(o, v)][1], cmp.detail[(o, v)][0]) for o, v, c in cmp.results
+            if c == 'another type descriptor']
+    for o, v, c in cmp.results:
+        if c == 'another type descriptor':
+            fields[(o, v)] = '2 descriptor identity'
+    out['2 descriptors: a name stands only for a descriptor carrying it'] = {
+        'rule': 'bind a reference whose original target is a type descriptor to the descriptor at that address (the '
+                'image\'s pointer at the spot), whatever name the unit uses; refuse a unit binding that places a '
+                'descriptor name where the original\'s descriptor carries another class',
+        'whole image (every unit binding of a ??_R0 name: name, address)': dict(verdict),
+        'bindings to another class\'s descriptor': wrong,
+        'fields of the relink that reach another class\'s descriptor (code and data)': len(live),
+        'those fields (original target, relink class, original class)': sorted(set(live))[:60]}
+
+    # rule 3: a reference binds to the island containing its address, never to an island below plus an offset past
+    # that island's end
+    isl = sorted((r, s, n) for s, n, r, label in T.exact.items if label.startswith('globals island'))
+    rstarts = [x[0] for x in isl]
+    by_orig = sorted((s, n, r) for r, s, n in isl)
+    ostarts = [x[0] for x in by_orig]
+    past = []
+    for o, v, c in set(cmp.results):
+        if c in ('translated', 'one past the end of the item before') or c.startswith('literal equal'):
+            continue
+        # an island J below the relink target, with the target at J's start + (o - J's original start) but past
+        # J's end: the islands just below v (another island may start at v itself)
+        i = bisect.bisect_right(rstarts, v) - 1
+        for r, s, n in isl[max(0, i - 3):i + 1]:
+            if v >= r + n and v - r == o - s:
+                j = bisect.bisect_right(ostarts, o) - 1
+                holder = by_orig[j] if j >= 0 and by_orig[j][0] <= o < by_orig[j][0] + by_orig[j][1] else None
+                past.append({'original target': h(o), 'relink target': h(v), 'island': '%s+%d' % (h(s), n),
+                             'offset': o - s, 'the island holding the target': '%s+%d' % (h(holder[0]), holder[1])
+                             if holder else None, 'what the relink reads there': T.name_at(v)[0] if T.name_at(v)
+                             else None})
+                fields[(o, v)] = '3 island binding'
+                break
+    out['3 islands: a reference binds to the island that holds its address'] = {
+        'rule': 'a reference binds to the globals.obj island that contains its original address (at a boundary, '
+                'the island that starts there), never to an island below it plus an offset past that island\'s end',
+        'whole image (compared fields bound as island + offset >= the island\'s size)': len(past),
+        'of which the target lies in another island': sum(1 for x in past if x['the island holding the target']),
+        'cases': past}
+
+    # rule 4: every reference to a vftable address reaches the copy with the original's extent
+    runs = {s: v[1] // 4 for s, v in oi.typed.items() if v[0] == 'vftable'}
+    rs = sorted(runs)
+    short = collections.defaultdict(lambda: collections.defaultdict(int))
+    for o, v, c in cmp.results:
+        i = bisect.bisect_right(rs, o) - 1
+        if i < 0 or not rs[i] <= o < rs[i] + 4 * runs[rs[i]]:
+            continue
+        s = rs[i]
+        storage = v - (o - s)
+        if rel.section(storage) is None:
+            continue
+        rr = cmp.run_length(rel, storage)
+        if rr < runs[s]:
+            short[s][(storage, rr)] += 1
+            fields[(o, v)] = '4 vftable identity'
+    out['4 vftables: every reference reaches the copy with the original\'s extent'] = {
+        'rule': 'when a copy with the original\'s extent exists for a vftable address, every reference to any storage '
+                'standing for that address binds to that copy (identity by address, as redirect_descriptors does '
+                'for type descriptors)',
+        'whole image (references reaching a storage shorter than the original\'s vftable)':
+            sum(n for x in short.values() for n in x.values()),
+        'vftables': len(short),
+        'cases': [{'vftable': h(s), 'original slots': runs[s],
+                   'storages reached': [{'relink': h(st), 'slots': rr, 'references': n} for (st, rr), n in sorted(x.items())]}
+                  for s, x in sorted(short.items())]}
+    return out, fields
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # the output: the spec's items, classes and severities
 
 def problem_severity(p, it):
@@ -1588,7 +1804,8 @@ def problem_severity(p, it):
     if 'relink storages stand for this address' in w and \
             (it['kind'] in ('function', 'island', 'vftable', 'descriptor', 'data', 'string') or it.get('read_only')):
         return 'note'                                           # copies of code or read-only data, each reached
-    if w.startswith('a copy, equal through T') or w in ('untranslatable', 'the relink item ends before this field'):
+    if w.startswith('a copy, equal through T') or w in ('untranslatable', 'the relink item ends before this field') \
+            or w.endswith('a string with the original\'s bytes'):
         return 'note'
     if p[0] == 'F':
         return 'note'
@@ -1617,33 +1834,74 @@ def detail_of(it, problems, what):
     return '%s%s%s' % (where + ': ' if where else '', first[2], ' (and %d more)' % more if more else '')
 
 
-def output_items(items1, items2, T):
+def rule_of(p, fields):
+    """The link rule a problem belongs to: the per-field verdicts of rules(), else by what the problem is."""
+    if p[3] is not None and p[4] is not None and (p[3], p[4]) in fields:
+        return fields[(p[3], p[4])]
+    w = re.sub(r'^(address|rel32): ', '', p[2])
+    for prefix, rule in (('TLS offset', '1 TLS layout'), ('the type descriptor of', '2 descriptor identity'),
+                         ('no complete-object locator', 'debt: classes compiled without RTTI'),
+                         ('the relink does not import', 'debt: imports'),
+                         ('an initialiser the relink', 'debt: initialisers'),
+                         ('runtime initialisers run', 'debt: initialisers')):
+        if w.startswith(prefix) or prefix in w:
+            return rule
+    if p[1] == -4 and (w.startswith('zero') or w == 'other target'):
+        return '5 vftable copies start at slot -1'
+    if p[0] == 'A' and 'run' in w:
+        return '4 vftable identity'
+    if 'relink storages stand for this address' in w:
+        return 'identity of copies'
+    if w == 'another value':
+        return '6 statics keep the original\'s read-only bytes'
+    return 'other'
+
+
+def output_items(items1, items2, T, fields):
     out = []
     unit_of = {}
     for u in T.units_list:
         for n, a in u.get('symbols', {}).items():
             unit_of.setdefault(int(a, 16), u['source'])
+
+    def extra(problems, cls, it):
+        """The spec's optional keys: the rule of the item's most serious problem (the first a stop, else the first
+        of its class), the offsets of all."""
+        if not problems:
+            return {}
+        stops = [p for p in problems if problem_severity(p, it) == 'stop']
+        first = stops[0] if stops else next(p for p in problems if p[0] == cls)
+        if first[2].startswith('a copy that differs') and it.get('what') == 'EH try-block map':
+            return {'rule': '2 descriptor identity', 'offsets': ['0x%x' % first[1]]}   # its handler array's catch type
+        offs = []
+        for p in problems:
+            x = ('-0x%x' % -p[1]) if p[1] < 0 else ('0x%x' % p[1])
+            if x not in offs:
+                offs.append(x)
+        return {'rule': rule_of(first, fields), 'offsets': offs[:16]}
+
     for it in items1:
         f = it['f']
         cls = it['class']
         kind = 'island' if f['kind'] == 'island' else 'function'
-        out.append({'orig': h(it['orig']), 'name': f['symbols'][0], 'kind': kind, 'unit': f['units'][0],
-                    'orig_size': f['size'], 'relink_addr': h(it['relink']) if it['relink'] is not None else None,
-                    'relink_size': f['size'] if it['relink'] is not None else None, 'class': cls,
-                    'detail': detail_of(it, it['problems'], 'function'),
-                    'severity': severity(cls, it['problems'], {'kind': kind})})
+        out.append(dict({'orig': h(it['orig']), 'name': f['symbols'][0], 'kind': kind, 'unit': f['units'][0],
+                         'orig_size': f['size'], 'relink_addr': h(it['relink']) if it['relink'] is not None else None,
+                         'relink_size': f['size'] if it['relink'] is not None else None, 'class': cls,
+                         'detail': detail_of(it, it['problems'], 'function'),
+                         'severity': severity(cls, it['problems'], {'kind': kind})}, **extra(it['problems'], cls, {'kind': kind})))
     for it in items2:
         ps = it['problems']
         cls = ('F' if it.get('relink') is None else 'OK') if not ps else min((p[0] for p in ps),
                                                                                key=CLASS_ORDER.index)
         kind = it['kind'] if it['kind'] in ('function', 'island', 'vftable', 'descriptor', 'rtti', 'static', 'data',
                                             'table', 'string', 'iat', 'inittab', 'tls') else 'data'
-        out.append({'orig': h(it['orig']), 'name': it.get('name') or it.get('what') or '', 'kind': kind,
-                    'unit': unit_of.get(it['orig'], ''), 'orig_size': it.get('orig_size'),
-                    'relink_addr': h(it['relink']) if it.get('relink') is not None else None,
-                    'relink_size': it.get('relink_size'), 'class': cls,
-                    'detail': detail_of(it, ps, it.get('what') or kind),
-                    'severity': severity(cls, ps, dict(it, read_only=not T.orig.is_writable(it['orig'])))})
+        out.append(dict({'orig': h(it['orig']), 'name': it.get('name') or it.get('what') or '', 'kind': kind,
+                         'unit': unit_of.get(it['orig'], ''), 'orig_size': it.get('orig_size'),
+                         'relink_addr': h(it['relink']) if it.get('relink') is not None else None,
+                         'relink_size': it.get('relink_size'), 'class': cls,
+                         'detail': detail_of(it, ps, it.get('what') or kind),
+                         'severity': severity(cls, ps, dict(it, read_only=not T.orig.is_writable(it['orig'])))},
+                        **extra(ps, cls, it)))
     # one item per original address: a function and a target at the same address merge, the worse class kept
     def rank(c):
         return CLASS_ORDER.index(c) if c in CLASS_ORDER else len(CLASS_ORDER)
@@ -1762,7 +2020,10 @@ def main():
     # stage 2
     items2, s2, inittab, cb, trap_list, split = stage2(orig, rel, T, cmp, oi, oos, rows, publics, log)
     acc = acceptance(orig, rel, T, cmp, oi, items1, items2, trap_list, split)
-    out_items = output_items(items1, items2, T)
+    by_rule, rule_fields = rules(orig, rel, T, cmp, oi, units, tls_fields)
+    out_items = output_items(items1, items2, T, rule_fields)
+    per_rule = collections.Counter((x.get('rule'), x['severity']) for x in out_items if x.get('rule'))
+    by_rule['items per rule and severity'] = {'%s: %s' % k: n for k, n in sorted(per_rule.items())}
     counts = collections.Counter(x['class'] for x in out_items)
     out = {'method': 'reloc',
            'snapshot': {'commit': snapshot_commit(args.snapshot), 'relink_sha256': sha256(exe),
@@ -1780,9 +2041,13 @@ def main():
     with open(stats_path, 'w', encoding='utf-8') as f:
         json.dump({'reloc': {'original': orig.reloc_counts(), 'relink': rel.reloc_counts()}, 'T': dict(T.stats),
                    'stage 1': {k: v for k, v in s1.items() if k != 'examples'}, 'stage 2': s2,
-                   'initialiser tables': inittab, 'TLS callbacks': cb, 'acceptance': acc,
+                   'initialiser tables': inittab, 'TLS callbacks': cb, 'acceptance': acc, 'rules': by_rule,
                    'items by kind, class and severity': {'%s %s %s' % k: n for k, n in sorted(by.items())}},
                   f, indent=1)
+    for name, r in by_rule.items():
+        if isinstance(r, dict) and 'whole image' in ' '.join(r):
+            log('rule %s: %s' % (name, json.dumps({k: v for k, v in r.items() if k.startswith('whole image')})))
+    log('items per rule: %s' % json.dumps(by_rule['items per rule and severity']))
     log('stage 2: %s' % json.dumps({k: v for k, v in s2.items() if not k.startswith('placement pass')}))
     log('initialiser tables: %s' % json.dumps(inittab))
     log('acceptance: %s' % json.dumps(acc))
