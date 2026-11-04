@@ -14,7 +14,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from launch_probe import MapSymbols      # noqa: E402
+from launch_probe import Symbols         # noqa: E402
 from pe_info import Image                # noqa: E402
 
 
@@ -23,7 +23,7 @@ def main():
     ap.add_argument('--exe', default='C:/fnv-toolchain/link/FalloutNV_relink.exe')
     args = ap.parse_args()
     img = Image(args.exe)
-    syms = MapSymbols(os.path.splitext(args.exe)[0] + '.map')
+    syms = Symbols(args.exe, relink=True)      # the map lies beside the exe
     by_name = {name: a for a, name, obj in syms.rows}
     text = next(s for s in img.sections if s['name'] == '.text')
     lo, hi = img.base + text['rva'], img.base + text['rva'] + text['vsize']
