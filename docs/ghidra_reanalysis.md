@@ -273,7 +273,10 @@ prediction of this document held. The link moved more than predicted, in which c
 keeps and the layout behind it (below).
 
 **The inventory** (steps 1 and 2). `tools/out/ghidra_functions.json` is the v2 export now; the A1.3 files are kept
-beside it as `tools/out/*_a13.json` (gitignored like the rest).
+beside it as `tools/out/*_a13.json` (gitignored like the rest). `analyze_image.ps1` still writes its export as
+`ghidra_functions_v2.json`, which `out_of_scope.py` does not read: its default output name is being changed to
+`ghidra_functions.json` on the kit-trial branch (`claude/a4-kit-trial-6aa6e8`, with `docs/rebuild.md` step 6), and
+until then `docs/out_of_scope.md`'s re-running steps copy the file.
 
 - Controls: in this worktree the A1.3 export reproduces the link's `out_of_scope.json` byte for byte (1e33ebb9...);
   the first v2 run equals `out_of_scope_v2.json` above (0b7e545d...); `eh_check.json` made from the v2 inventory
@@ -311,8 +314,9 @@ and so is `tools/check_inittab.py` (61,684 slots, 17,741 entries, every one a fu
   the same bytes and relocations, so there what moved is which copy carries the name, and the layout behind it, not
   the code. The `.xdata$x` +8 has no explanation yet.
 - Controls: a second v2 link (into `C:\fnv-toolchain\link\control_v2b`) gives the same map, and today's link.py on
-  the A1.3 inventory (`control_a13`) gives the final relink's map exactly, and its `code.obj` byte for byte. The link
-  is deterministic, and every move above comes from the new `code.obj`. That link.exe's choice of a representative
+  the A1.3 inventory (`control_a13`) gives the final relink's map exactly, and its `code.obj` byte for byte (both
+  folders were deleted once compared: they held executables). The link is deterministic, and every move above comes
+  from the new `code.obj`. That link.exe's choice of a representative
   depends on the list of sections is how this reads; it was not traced inside link.exe.
 
 **The boot** (step 4), launch 106 (`docs/link.md`, "Launches"): `tools/launch_probe.py --no-debugger --windowed
@@ -370,5 +374,5 @@ switch they would compare v2 with itself.)
   `tools/out/ghidra_functions.json` is the v2 export, the A1.3 files are `tools/out/*_a13.json`, and the v2 link's
   outputs are kept as `*_v2.json` too; the checks wrote `tools/out/image_diff_{reloc,bytes,reach,reach_none}_v2.json`
   and the before of W8 `none` `image_diff_reach_none_a13_rules.json`. The relink is snapshotted in
-  `C:\fnv-toolchain\image_diff\snapshot_v2`; the two control links are `C:\fnv-toolchain\link\control_v2b` and
-  `control_a13`.
+  `C:\fnv-toolchain\image_diff\snapshot_v2`; the two control links (`C:\fnv-toolchain\link\control_v2b` and
+  `control_a13`) were deleted once compared.
