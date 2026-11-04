@@ -411,10 +411,13 @@ Also:
 - The original has no Rich header; the relink's lists 12 tool rows, VC9 SP1 and RTM compilers among them.
 - 10 functions thrown objects name are libcpmt's (above).
 
-**Try blocks and catch clauses, accounted.** The original's 190 try blocks and 219 catch clauses are 164 and 193 in
-the 4,218 placed functions, and 26 and 26 in the 128 pruned ones. The relink's 164 and 193 are 162 and 191 in the
-counterparts (2 originals share a folded record) plus 2 and 2 in the records with no counterpart. No try block or
-catch clause the original has is missing from a function both have.
+**Try blocks and catch clauses, accounted.** Of the 26 try blocks and 26 catch clauses the relink has fewer (190
+against 164, 219 against 193), all 26 and 26 belong to the 128 functions the relink does not place (pruned), and
+none to anything else. No try block or catch clause the original has is missing from a function both have.
+
+The rest balances. The original's other 164 and 193 are in the 4,218 placed functions. The relink's 164 and 193 are
+162 and 191 in their counterparts (two originals share one folded record) plus 2 and 2 in records with no
+counterpart.
 
 ### D: missing (11)
 
@@ -464,11 +467,23 @@ members it does not link). This is W8's reach question. *Worked example*: the Fu
   runtime members. Their EH is unverified, like the code.
 - **Not checked here**: TLS variables no listed code touches.
 
-## Corrections to docs/link.md (measured on this snapshot)
+## Corrections to docs/link.md and the spec (measured on this snapshot)
 
-| docs/link.md says | measured |
-|---|---|
-| "Imports: 272 functions from the original's 17 DLLs, against 280 ... adds `GetFullPathNameW`" (Checks; Hazards) | 271 imported; 9 missing (as listed), none added |
-| "the 8 missing imports" (spec acceptance 2) | 9 |
-| Hazards: "the three libcpmt initialisers (wclog, iosptrs, locale0) run together after the first two game initialisers instead of at slots 3, ~8,000 and ~17,700" | the original's are at slots 3, 7 and 51,133 (entries 3, 7, 17,719); the relink runs 16 libcpmt initialisers, 15 in `.CRT$XCC` before every game initialiser and `classic_locale` after the first two game ones; wclog.obj is not linked at all (wcerr.obj instead), so the original's first one has no counterpart |
-| Hazards: "TLS ... the binding sends every access to one of them. Harmless, but each thread copies it." | 21 of the 30 per-thread variables placed code uses are 2-104 storages ("TLS bound by name" 1,980 is each object's own copy); one access lands past the template's end |
+One row per place where a measured number differs.
+
+| where | it says | measured |
+|---|---|---|
+| link.md, Checks of the executable, Imports | "272 functions from the original's 17 DLLs, against 280" | 271 against 280 |
+| link.md, Checks of the executable, Imports | "Fifteen DLLs import exactly the original's functions" | 14: all but kernel32, user32 and wsock32 |
+| link.md, Checks of the executable, Imports | "kernel32 lacks `CreateFileW` and `GlobalMemoryStatus` and adds `GetFullPathNameW`" | kernel32 lacks those two and adds nothing |
+| link.md, Hazards, Imports | "272 against the original's 280 ... Imported in addition: `GetFullPathNameW`" | 271; none in addition |
+| spec, Acceptance 2 | "the 8 missing imports (D)" | 9: kernel32 2, user32 6, wsock32 1, every caller pruned |
+| link.md, Hazards, Initialiser order | "the three libcpmt initialisers (`wclog`, `iosptrs`, `locale0`) run together after the first two game initialisers instead of at slots 3, ~8,000 and ~17,700" | see below |
+| link.md, Hazards, TLS | "the TLS template is 106,560 bytes (the original's: 709)" | 106,560 against 708; 709 is the `.tls` section's size |
+| link.md, Hazards, TLS | "the binding sends every access to one of them. Harmless, but each thread copies it." | 21 of the 30 per-thread variables placed code uses are 2 to 104 storages ("TLS bound by name" 1,980 is each object's own copy); the original's 0x288 has no storage, since an access lands past the template's end |
+
+The initialiser order, as measured:
+- the original's three are at slots 3, 7 and 51,133 (entries 3, 7 and 17,719 of 17,728);
+- the relink runs 16 libcpmt initialisers: 15 in `.CRT$XCC` before every game initialiser (cout x4, cin x4, xlock,
+  wcerr x4, iosptrs x2) and locale0's after the first two game ones;
+- wclog.obj is not linked (wcerr.obj instead), so the original's slot-3 initialiser has no counterpart.
