@@ -79,6 +79,12 @@ The effect is small, so W2's boundaries stay primary and Ghidra's are kept besid
 | `s_TaskletManager`, `g_vtblAgent`, TESWorldSpace descriptor, vftable 0x010c45cc | 2,168, 56, 28, 196 | the same |
 | stage 2: addresses measured otherwise / verdicts that change | | 273 / 1 (an A note becomes OK) |
 
+Over the 18,152 declared addresses, W2's boundaries give A 40 (9 stops), B 2, C 828 (4 stops), D 117 (2 stops),
+F 326, OK 16,839; the Ghidra export's give the same with A 39 and OK 16,840, and the same 17 stops. The one change is
+zlib's `order` table at 0x010a6318: Ghidra types it as 19 shorts, 40 bytes with its padding, where W2's gap runs to
+96, so the declaration's 38 bytes cover it. (The earlier report's 15 stops became 17 through the manager's severity
+rule for writable items, not through Ghidra.)
+
 The 279 that turn from equal to longer are declarations Ghidra cuts inside (it types a field of a structure or a
 string inside a table as an item of its own); its 37-slot count for the vftable at 0x010c45cc (its RTTI model ends a
 table at a slot the code references directly, the cut of launch 63) does not enter, because a vftable is measured by
