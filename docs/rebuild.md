@@ -151,10 +151,11 @@ byte, with the SHA-256 above.
 
 ## 3. The steps
 
-Each step gives the command, the time it took on the project's machine (16 threads), and what success looks like.
-Paths are this project's defaults; pass your own where yours differ (your game folder in particular). Run every
-command from the repository's root folder: several tools take relative default paths (`tools/out/...`). A fresh clone
-has no `tools/out/` (git ignores it); the first tool that writes there creates it.
+Each step gives the command, the time it took in the kit trial (the project's machine: 16 threads, an NVMe drive, a
+50 MB/s line), and what success looks like. Paths are this project's defaults; pass your own where yours differ (your
+game folder in particular). Run every command from the repository's root folder: several tools take relative default
+paths (`tools/out/...`). A fresh clone has no `tools/out/` (git ignores it); the first tool that writes there creates
+it.
 
 **The toolchain root.** Every default path outside the repository (the compilers, your image, the objects, the link,
 the probe's folders, the static checks' snapshot) lies under one folder: the environment variable `FNV_TOOLCHAIN` when
@@ -163,49 +164,69 @@ the variable in the shell you run the tools from: `$env:FNV_TOOLCHAIN = 'D:\fnv-
 `set FNV_TOOLCHAIN=D:\fnv-toolchain` in cmd, `export FNV_TOOLCHAIN=D:/fnv-toolchain` in Git Bash. Dot-sourcing
 `tools\toolchain_env.ps1 -Root D:\fnv-toolchain` sets it together with the three compiler variables, and `-Persist`
 stores all four for your user. An option you pass still wins over the root (`--image`, `--objs`, `--out-dir`, `--exe`,
-`--backup-dir` and the others). The usage lines that `--help` prints name the default root.
+`--backup-dir` and the others). The usage lines that `--help` prints name the default root. The kit trial ran with its
+root at `E:\fnv-kit-trial\toolchain`; a root on another drive than your Documents folder needs `--saves` in steps 8
+and 9.
 
-The commands of steps 1 and 4 were not run for this revision [unverified]; the patch of step 4 is, byte for byte, the
-diff of the project's clone's commit `269ce01` on top of `87eb937`.
+**PowerShell's execution policy.** Windows PowerShell runs no script under its default policy: "cannot be loaded
+because running scripts is disabled on this system" (the trial's machine sets no policy, which is that default). So
+every `powershell -File` below carries `-ExecutionPolicy Bypass`, which holds for that one run and stores nothing. To
+dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first run
+`Set-ExecutionPolicy -Scope Process Bypass` in it: it lasts until you close that window. Change no other setting.
 
-1. **Get the decomp.** `powershell -File setup.ps1`. It clones `https://github.com/momusdigital/fnv_decomp` into
-   `fnv_decomp\` (depth 50), lists the compiler variables as `[OK]` or `MISSING`, and prints the upstream HEAD. Then
-   pin the commit this kit was made against:
+1. **Get the decomp** (11 s).
 
    ```
+   powershell -ExecutionPolicy Bypass -File setup.ps1
    git -C fnv_decomp checkout -b fnv-spellcraft/a2.1-import-names 87eb937
    ```
 
-   A depth-50 clone holds `87eb937` only while upstream is within 50 commits of it. If the checkout cannot find the
-   commit, fetch the whole history first: `git -C fnv_decomp fetch --unshallow`.
+   `setup.ps1` clones `https://github.com/momusdigital/fnv_decomp` into `fnv_decomp\` (depth 50), checks for Python 3.8
+   or later, reports the toolchain root and the compiler variables as `[OK]` or `[MISSING]`, and prints upstream's
+   HEAD. The `git` command pins the commit this kit was made against. A depth-50 clone holds `87eb937` only while
+   upstream is within 50 commits of it (two on 2026-11-04). If the checkout cannot find the commit, fetch the whole
+   history first: `git -C fnv_decomp fetch --unshallow`.
 
-2. **Get the compilers.** `powershell -File tools\get_compilers.ps1`, then `. tools\toolchain_env.ps1 -Persist`.
+2. **Get the compilers** (190 s, the downloads about 55 s of it).
+
+   ```
+   powershell -ExecutionPolicy Bypass -File tools\get_compilers.ps1
+   . tools\toolchain_env.ps1
+   ```
+
    Success: the three trees under `C:\fnv-toolchain\{sp1,rtm,vc8}`, each reported `MATCHES fnv_decomp CI`, and
-   `setup.ps1` shows all three `[OK]`.
+   `setup.ps1` run again shows all three `[OK]`. Dot-source `toolchain_env.ps1` in every PowerShell you build from, or
+   add `-Persist` once to store the variables for your user [unverified: the trial never stored them]. The unpacking
+   scratch `C:\fnv-toolchain\work` (2.5 GB) is not needed once the digests match.
 
-3. **Capture your plain executable.** Start the game through Steam to the main menu, then:
+3. **Capture your plain executable** (2.3 s). Start the game through Steam to the main menu, then:
 
    ```
    python tools/dump_image.py --game "<your game folder>/FalloutNV.exe"
    ```
 
-   The default output is `C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe`. Success: exit 0 and the
-   fingerprint check passing. Then quit the game.
+   The default output is `C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe`; the tool makes the folder. Success:
+   exit 0 and "IMAGE CHECK on the written file: 16 of 16 probes match -> OK". Then quit the game. **Checkpoint:** the
+   image's SHA-256 is `826949ea2e94e5c7f02f47cd1fdb7edf305ac1c55d02119d64b543ecb486e672` for the Steam 1.4.0.525
+   (section 2). This is the one run of your real game outside the probe, with your settings and saves; in the trial,
+   with the game already at the main menu when the digests were taken, its exit changed only `FalloutPrefs.ini`'s
+   time, nothing under `Saves`.
 
 4. **Apply this project's patches** to the clone, on that branch:
 
    ```
-   git -C fnv_decomp am ../patches/0001-Call-the-API-each-IAT-slot-imports-12-imports-were-c.patch
+   git -c user.name="<your name>" -c user.email="<your e-mail>" -C fnv_decomp am ../patches/0001-Call-the-API-each-IAT-slot-imports-12-imports-were-c.patch
    ```
 
    With `-C`, git reads that path from inside `fnv_decomp`, so `../patches/` is this repository's folder. `git am`
-   needs a committer name and e-mail; add `-c user.name="..." -c user.email="..."` after `git` if the clone has none.
-   Today there is one patch: 12 imports the decomp called under another API's name, in 14 units and
-   `build/units.json`. The branch then holds one commit on top of `87eb937`. Never commit changes to `fnv_decomp` for
-   your own features: keep them as patches (`CLAUDE.md`).
+   records a committer; with no identity configured it stops with "Committer identity unknown" (exit 128) and applies
+   nothing, and the two `-c` give it one for this command only. Today there is one patch: 12 imports the decomp called
+   under another API's name, in 14 units and `build/units.json`. The branch then holds one commit on top of `87eb937`,
+   whose tree is the project's (`2134314123e9...`, the tree of the project's clone's `269ce01`). Never commit changes
+   to `fnv_decomp` for your own features: keep them as patches (`CLAUDE.md`).
 
-5. **Build and match every unit** (about 3 minutes [unverified: `docs/plan.md`]). The matcher writes `--out` at the
-   very end without creating its folder, so create the folder first:
+5. **Build and match every unit** (188 s; the project's run 170 s). The matcher writes `--out` at the very end without
+   creating its folder, so create the folder first:
 
    ```
    New-Item -ItemType Directory -Force C:\fnv-toolchain\results
@@ -213,57 +234,98 @@ diff of the project's clone's commit `269ce01` on top of `87eb937`.
    ```
 
    Success: exit 0; 2,988 units ok, functions 68,667 of 68,667, bytes 11,458,254 of 11,458,254, exception-handling
-   tails 1,954 of 1,954 [unverified: `docs/plan.md`, A0, measured at `87eb937` before the patch; the patch's 14 units
-   still match, by the patch's own message; a full run on the patched tree is not recorded]. A quick first check is
-   `--only miscstats`: 5 of 5 functions match [unverified: `docs/plan.md`, A0].
+   tails 1,954 of 1,954 (138,526 bytes; 525 through 1,001 names bound from the original, 0 conflicting). These are the
+   kit trial's numbers on the patched tree, every unit's record equal to the project's run at `87eb937` before the
+   patch. A quick first check is `--only miscstats`: 5 of 5 functions, 496 of 496 bytes, in a second.
 
-6. **Build the objects and the inventories for the link** (a few minutes):
+6. **Build the objects and the inventories for the link** (about 22 minutes, 17 of them Ghidra's):
 
    ```
    python tools/build_objs.py
+   powershell -ExecutionPolicy Bypass -File tools\ghidra\analyze_image.ps1
+   python tools/out_of_scope.py
+   python tools/eh_check.py
    python tools/out_of_scope.py
    python tools/undefined_symbols.py
    ```
 
-   `build_objs.py` writes the 2,988 objects to `C:\fnv-toolchain\obj` (about 2 minutes [unverified: `docs/link.md`]).
-   `out_of_scope.py` writes `tools/out/out_of_scope.json`: what your image holds besides the decomp's functions (the
-   C and C++ runtime, matched byte for byte against the SP1 libraries; import thunks; NVAPI's and DirectInput's static
-   code; exception handling; initialisers). It reads Ghidra's function list, `tools/out/ghidra_functions.json`, when
-   present, and runs without it. With Ghidra (section 2), `powershell -File tools\ghidra\analyze_image.ps1` writes
-   that file (about 20 minutes on 8 cores [unverified: `tools/ghidra/README.md`]), so run it before `out_of_scope.py`.
-   Whether the inventory, and so the link, comes out the same without it was not tested [unverified]. This step is required:
-   `undefined_symbols.py` and `link.py` open that file and stop without it. `undefined_symbols.py` writes
-   `tools/out/undefined.json`. Pass neither tool `--doc`: it rewrites part of a tracked document.
+   - `build_objs.py` writes the 2,988 objects to `C:\fnv-toolchain\obj` (137 s). Each object records its own path in
+     its `.debug$S` section, which the link drops: your objects differ from the project's there and in their time
+     stamps only.
+   - `analyze_image.ps1` imports your image into a Ghidra project, `C:\fnv-toolchain\ghidra_v2`, analyses it in two
+     headless runs with the Microsoft analyzers, and writes Ghidra's function list to `tools/out/ghidra_functions.json`
+     (1,035 s on 12 cores, 986 s of it the analysis; 79,112 functions). It needs `tools\ghidra_env.ps1` (section 2).
+   - `out_of_scope.py` writes `tools/out/out_of_scope.json`: what your image holds besides the decomp's functions (the
+     C and C++ runtime, matched byte for byte against the SP1 libraries; import thunks; NVAPI's and DirectInput's
+     static code; exception handling; initialisers). It cuts the code no unit compiles at Ghidra's function starts
+     (40 s).
+   - `eh_check.py` compiles the 470 units that own the parents of unlisted exception-handling code and records which
+     pieces their objects already hold (32 s); `out_of_scope.py`, run again, marks each piece by that. Without this
+     pair the link comes out the same, but the inventory's records do not.
+   - `undefined_symbols.py` writes `tools/out/undefined.json` (16 s). It and `link.py` open the inventory and stop
+     without it. Pass neither tool `--doc`: it rewrites part of a tracked document.
 
-7. **Link** (about 2 minutes [unverified: `docs/link.md`]):
+   **Checkpoints.** These files hold no byte of your game, and with the image of step 3 they come out the same for
+   every reader: `tools/out/out_of_scope.json`
+   `0b7e545d1d00c6a79957308d85754b4516601843f0d4dc9bb216bdfa91f59482`, `tools/out/eh_check.json`
+   `a5df44be0d5d9ebf932c98666c4206f8665fb4562b41c9d728d0f13538cd8271`. Ghidra's export is no checkpoint: a fresh
+   analysis may differ in details that never reach the inventory. The trial's did, in one listed function's switch
+   tables (`TickPlayer` at `0x0093e860`: 2 ranges of 22,971 bytes against 5 of 22,603, and 48 more case labels), and
+   its inventory was still the project's byte for byte.
+
+   **Without Ghidra**, `out_of_scope.py` runs without the function list, and you get another inventory and another
+   link: in the trial, 54 pieces of unlisted code stayed merged with a neighbour, and the link placed 32 islands
+   fewer, copied 572 more bytes of your image and named 14 more data items. That relink booted, played and saved
+   through steps 8 and 9 like the project's (section 0), but none of the checkpoints here and in step 7 hold for it.
+
+7. **Link** (135 s):
 
    ```
    python tools/link.py
+   python tools/check_inittab.py
    ```
 
    Output: `C:\fnv-toolchain\link\FalloutNV_relink.exe` and its `.map`, plus the generated `globals.obj`,
    `code.obj`, `aliases.obj` and `original.res` (your bytes), all outside the repository. Before it runs link.exe,
    `link.py` checks that `globals.obj` reproduces your image byte for byte at the original addresses and stops if not.
    Success: link.exe exits 0 with **0 unresolved externals and 0 duplicate definitions** (`tools/out/link.json`,
-   `final`: `unresolved` 0, `lnk2005` 0) [unverified: `docs/link.md`, "Measured, step by step", step `final`]. Then:
+   `final`: `unresolved` 0, `lnk2005` 0), and one warning, LNK4078 for `modelloader.obj`'s `.tls` sections. Then
+   `check_inittab.py` checks that every entry of the initialiser tables is the start of a function, exits 0 when all
+   are, and prints `___xi_a..___xi_z: 8 slots, 8 entries`, `___xc_a..___xc_z: 61684 slots, 17741 entries` and
+   `0 entries that are not the start of a function in .text`. `tools/out/link.json` also holds the link's own checks
+   against your image: headers, entry point, imports, sections [unverified for the expected values: `docs/link.md`,
+   "Checks of the executable"].
+
+   **Checkpoints.** `tools/out/code_islands.json`
+   `285a8e2e69eccb97d243f5959fb23b8639678ade3edb82f64d48fa49de669d5f`, and the relink itself. link.exe stamps the
+   link's time into the PE header (the COFF header's `TimeDateStamp`, 4 bytes at `e_lfanew + 8`) and `/RELEASE` writes
+   a checksum over the file (the optional header's `CheckSum`, 4 bytes at `e_lfanew + 88`); `e_lfanew` is `0x108` for
+   this relink, so they sit at file offsets `0x110` and `0x160`. Set those 8 bytes to zero and hash the rest:
 
    ```
-   python tools/check_inittab.py
+   python -c "import hashlib,struct,sys; b=bytearray(open(sys.argv[1],'rb').read()); p=struct.unpack_from('<I',b,0x3c)[0]; b[p+8:p+12]=b[p+88:p+92]=bytes(4); print(hashlib.sha256(b).hexdigest())" C:/fnv-toolchain/link/FalloutNV_relink.exe
    ```
 
-   It checks that every entry of the initialiser tables is the start of a function, and exits 0 when all are.
-   `tools/out/link.json` holds the link's own checks against your image: headers, entry point, imports, sections
-   [unverified for the expected values: `docs/link.md`, "Checks of the executable"].
+   The project's relink and the trial's give `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621` (the
+   project's own file, stamp included, is `eb216714651bfe2b3035aff6c4e93aaf117da10595dac793eac00495baebeab3`). Nothing
+   else in the file depends on when or where you link: links of the same inputs on two drives, four hours apart,
+   differed in those 8 bytes only. The map differs in its time stamp line and, when your objects sit in another
+   folder, in the order of names that share an address.
 
-8. **First run, through the probe:**
+8. **First run, through the probe** (129 s):
 
    ```
    python tools/launch_probe.py --no-debugger --windowed --seconds 120 --game "<your game folder>"
    ```
 
    It runs the relink from where it is, with your game folder as the working folder, and `SteamAppId=22380` set so
-   that Steam's API starts. It protects your settings and saves (section 4). Success: the run ends with **"your files:
-   as they were"**; the report names the game's window and says whether it was alive at the end. On the project's
+   that Steam's API starts. It protects your settings and saves (section 4). The run's own save folder,
+   `C:\fnv-toolchain\link\saves\<time>\` by default, must be on the drive of your Documents folder, because the game
+   appends it to `Documents\My Games\FalloutNV`: with a root on another drive the probe refuses before it makes
+   anything, and you pass `--saves <a folder on that drive>` (the trial passed `--saves C:\fnv-kit-trial\saves\<run>`).
+   It also refuses a `--game` folder without `FalloutNV.exe` (its default is this project's game folder). Success: the
+   run ends with **"your files: as they were"**; the report names the game's window and says whether it was alive at
+   the end. In the trial: alive at 120 s, the window in the foreground, 0 exceptions, both relinks. On the project's
    machine the main menu showed at about 60 s [unverified: `docs/link.md`, launch 42].
 
    *Why not by double-click:* a double-click gives the relink your real Saves folder and INIs to write to, with
@@ -271,23 +333,26 @@ diff of the project's clone's commit `269ce01` on top of `87eb937`.
    `%LOCALAPPDATA%\FalloutNV` first, and point `sLocalSavePath` in both INIs at a scratch folder. No run by hand is
    recorded [unverified].
 
-9. **The play test** (milestone 2's sequence):
+9. **The play test** (198 s; milestone 2's sequence):
 
    ```
    python tools/launch_probe.py --no-debugger --windowed --seconds 330 --play tools/play/goodsprings_save.txt --game "<your game folder>"
    ```
 
-   The script starts a new game in Goodsprings by `coc` from the main menu, takes the DLC message boxes, walks for
-   about 60 s among the town's actors, saves (`fnvrelink01`), and quits through the game's own `qqq`. Success: exit
-   code 0 [unverified: `docs/plan.md`, launch 66], the save `fnvrelink01.fos` in the run's own folder
-   `C:\fnv-toolchain\link\saves\<time>\`, pictures in `C:\fnv-toolchain\link\shots\`, and "your files: as they were".
-   The 330 s are the runtime check's limit for its own plays; the launches of milestone 2 did not record theirs.
+   The script waits 64 s for the main menu, starts a new game in Goodsprings by `coc`, takes the DLC message boxes,
+   walks for about 60 s among the town's actors, saves (`fnvrelink01`), and quits through the game's own `qqq`.
+   Success: exit code 0, the save `fnvrelink01.fos` (about 1.5 MB) in the run's own folder, and "your files: as they
+   were". In the trial, on both relinks: loaded at 94 s, the save written at 186 s, the game's own exit with code 0 at
+   192 s. Its pictures go to `C:\fnv-toolchain\link\shots\`, and may be black (section 4). The 330 s are the runtime
+   check's limit for its own plays.
 
    `tools/play/load_save.txt` loads a save through the Load menu, plays 30 s and quits; `--place-save <file>` copies
-   a save into the run's folder first [unverified: `docs/link.md`, launches 66-68]. Run the same scripts on your own
-   image for comparison: `--exe C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe`. The probe then runs a copy whose
-   entry point skips the Steam stub, `<image>_oep.exe`, made once next to the image. `--attach 60` starts without a
-   debugger and attaches one at 60 s, which records where a failure happens.
+   a save into the run's folder first. In the trial, the relink loaded its own step 9 save this way: exit 0 in 151 s,
+   loaded by 102 s, the game's own exit with code 0. Run the same scripts on your own image for comparison:
+   `--exe C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe`. The probe then runs a copy whose entry point skips the
+   Steam stub, `<image>_oep.exe`, made once next to the image (section 5 makes it without a run); the trial did not
+   run your image [unverified]. `--attach 60` starts without a debugger and attaches one at 60 s, which records where
+   a failure happens.
 
 ## 4. The environment: what can bite, and what to do
 
