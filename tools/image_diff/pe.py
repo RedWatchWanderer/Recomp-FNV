@@ -770,14 +770,15 @@ def stage1(rel, org, oep, T):
         '%d / %d' % (sum(f['ntry'] for f in org.fis), sum(len(t['handlers']) for f in org.fis for t in f['tries'])))
     rt_o = sum(1 for fi, v in os_.items() if any(RUNTIME_SPAN[0] <= st < RUNTIME_SPAN[1] or any(RUNTIME_SPAN[0] <= p < RUNTIME_SPAN[1] for p in org.code_refs().get(st, ())) for st, s, j in v))
     row('EH: FuncInfos whose stub or parent is runtime code', sum(1 for fi, v in rs.items() if any(T.runtime_object(st) for st, s, j in v)), rt_o)
-    eh4_r = [s for s in rel.reloc_list if rel.in_text(s) and rel.u32(s) == T.by_name['__except_handler4']]
-    eh4_o = [s for s in org.reloc_list if org.in_text(s) and org.u32(s) == 0x00ecc8e0]
-    row('SEH4: push offset __except_handler4 sites', len(eh4_r), len(eh4_o))
     thr_r = calls_to(rel, T.by_name['__CxxThrowException@8'])
     thr_o = calls_to(org, 0x00ec7894)
     row('throw sites: call __CxxThrowException (raw)', len(thr_r), len(thr_o))
     walk, data = startup(rel, org, T)
     row('start-up code walked in lockstep: functions / equal', '%d / %d' % (len(walk), sum(1 for w in walk if w[2])), '')
+    p4 = T.by_name['__SEH_prolog4']
+    row('SEH4 sites (push __except_handler4, call __SEH_prolog4)',
+        len(seh4_sites(rel, T.by_name['__except_handler4'], p4)),
+        len(seh4_sites(org, T.orig(T.by_name['__except_handler4']), T.orig(p4))))
     for (a, z), (oa, oz) in table_bounds(T).items():
         ra, rz = T.by_name[a], T.by_name[z]
         e = table_entries(rel, ra, rz)

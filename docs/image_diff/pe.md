@@ -155,6 +155,10 @@ storages and 44 copies that start at zero:
 
 Offset 0x268, a debug flag of 1 byte, is 104 storages.
 
+link.json's own counters agree: "TLS bound by name" 1,980 and "rebound (image, TLS)" 22. Bound by name means each
+object's SECREL field reaches that object's own copy of the decomp's TLS block, and that is the mechanism of the
+split. Only 22 fields were bound by the original's offset.
+
 *Link rule*: bind every SECREL field of verified code by the original's offset to one storage. That means the
 original's 708-byte template as a globals.obj `.tls` island, with the decomp's per-object TLS blocks made references
 to it. It is the rule writable variables already follow (`plan_layout`), applied to `.tls`. This is also the first
@@ -179,14 +183,15 @@ the name the unit gives. The source fix is the class declarations in that unit (
 
 **The original's wide-stderr filebuf is never constructed (1 initialiser entry, stop).** The original's C++
 initialiser at slot 3 (0x00fc78de, libcpmt code the recipe does not list) constructs a `wfilebuf` over stderr at
-0x0126fbc0: wclog.obj's `wflog`. The listed game initialiser `??__Eg_0126fc10@@YAXXZ` then constructs `wclog` at
-0x0126fc10 with a pointer to it (`g_0126fc10_arg0`). The relink links wcerr.obj instead: its `??__Ewferr` runs the
-same instructions over libcpmt's own object (0x01154258). globals.obj's storage for 0x0126fbc0 is referenced (by
-that game initialiser) and constructed by nothing. So the relink's `wclog` sits on a zero filebuf: harmless unless
-something writes to `std::wclog`.
+0x0126fbc0. docs/link.md calls it wclog's (`wflog`). The code alone cannot tell, since wcerr.cpp's `wferr` is the
+same construction over stderr; the finding holds either way. The listed game initialiser `??__Eg_0126fc10@@YAXXZ`
+then constructs a wide stream at 0x0126fc10 with a pointer to it (`g_0126fc10_arg0`). In the relink the nearest
+match, wcerr.obj's `??__Ewferr`, runs the same instructions over libcpmt's own object (0x01154258). globals.obj's
+storage for 0x0126fbc0 is referenced (by that game initialiser) and constructed by nothing. So the relink's stream at
+0x0126fc10 sits on a zero filebuf: harmless unless something writes to it.
 
 *Link rule*: a runtime initialiser the original's table holds must run over the storage the game's code points at.
-Link the member the original linked (wclog.obj), or bind the game's reference to the runtime's object.
+Link the member the original linked, or bind the game's reference to the runtime's object.
 
 **A funclet calls a decomp-only function (1 funclet, stop).** The unwind funclet of `??1FUN_009fabb0` calls
 `??1SixIntegerRecord@fnv_009fabb0@@QAE@XZ` (blk_009e0000_o2.obj, no original address). The original's calls the
