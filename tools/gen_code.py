@@ -11,8 +11,12 @@ should replace it, and tools/out/code_islands.json lists every one.
 How a range of the original's code becomes movable:
 
   islands      Each needed item of tools/out/out_of_scope.json (a function, initialiser, destructor, funclet, stub) is a
-               range; touching ranges merge into one island, and each island is one section .text$fnv<address>,
-               starting on a 16-byte boundary (INT3 before the first byte) so every byte keeps its alignment mod 16.
+               range; touching ranges merge into one island, and each island is one section .text$<address> (eight
+               lowercase hex digits), its own bytes and nothing else, aligned by the rule link.py gives every code
+               piece (milestone 3, stage 3b1: the smallest power of two that divides the address and exceeds the gap
+               after the original's previous piece), so that link.exe, sorting the keys, puts it where the original
+               has it among the objects' sections keyed the same way. Without that rule (align_of None) an island
+               starts on a 16-byte boundary, INT3 before its first byte, as before the stage.
   rel32        Branches are relative and have no base relocation, so each island is decoded (tools/x86_len.py) from
                its first byte. A call or jump that leaves the island becomes a REL32 relocation to whatever the link
                provides at the target (link.py's binding); one that stays inside needs nothing. A short branch that
@@ -54,9 +58,13 @@ class CodeIslands:
     """resolve_code(v) -> (name, addend) when the link provides code at v another way, else None.
     resolve_data(v) -> (name, addend) for a data address (link.py makes one exist), or None (left as a raw dword)."""
 
-    def __init__(self, sv, resolve_code, resolve_data, log=print, extra_items=()):
+    def __init__(self, sv, resolve_code, resolve_data, log=print, extra_items=(), align_of=None, cuts=()):
         self.sv, self.prog, self.log = sv, sv.prog, log
         self.resolve_code, self.resolve_data = resolve_code, resolve_data
+        self.align_of = align_of    # original address -> alignment (link.py's code_alignment), or None
+        # addresses inside an inventory item where an object's verified piece begins that owns the address (the
+        # inventory merged two functions there): an island of that item ends there
+        self.cuts = sorted(cuts)
         # more code ranges an island may copy (the recipe's EH tails, for listed functions whose compiled EH differs)
         self.extra = sorted(extra_items, key=lambda x: x[0])
         self.extra_starts = [x[0] for x in self.extra]
@@ -74,6 +82,12 @@ class CodeIslands:
         found = self.sv.scope_item(a)
         if found and found[2]['cls'] in CODE_CLASSES and not (found[2]['cls'] == 'third-party'
                                                                and 'nvapi' not in found[2]['provider']):
+            s, e, it = found
+            i = bisect.bisect_right(self.cuts, s)
+            if i < len(self.cuts) and self.cuts[i] < e:     # (an object's verified piece owns the rest)
+                if a >= self.cuts[i]:
+                    return None
+                return s, self.cuts[i], it
             return found
         i = bisect.bisect_right(self.extra_starts, a) - 1
         if i >= 0 and self.extra[i][0] <= a < self.extra[i][1]:
@@ -172,18 +186,30 @@ class CodeIslands:
                 out.append([s, e, [s]])
         return out
 
-    def emit(self, path, init_table=None, thunks=()):
+    def emit(self, path, init_table=None, thunks=(), placeholders=()):
+        """placeholders: [(start, end, what)] of code stage 3b2 provides (link.py's placeholder_spans), each written as
+        INT3 of its size keyed at its original address: none of the image's bytes, no symbol, never reached."""
         prog = self.prog
         w = CoffWriter()
         w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
         stats = collections.Counter()
+        self.placeholders = list(placeholders)
+        for s, e, what in self.placeholders:
+            align = (self.align_of(s) if self.align_of else None) or ISLAND_ALIGN
+            w.section('.text$%08x' % s, CODE_FLAGS | align_flag(align), bytearray(b'\xcc' * (e - s)), e - s)
+            stats['placeholders'] += 1
+            stats['placeholder bytes'] += e - s
         isl = self.islands()
         starts = [x[0] for x in isl]
         layout = []
         for s, e, members in isl:
-            base = s & ~(ISLAND_ALIGN - 1)
+            if self.align_of is not None:       # keyed by its original address, its own bytes only
+                base, align, name = s, self.align_of(s) or ISLAND_ALIGN, '.text$%08x' % s
+                stats['aligned %d' % align] += 1
+            else:
+                base, align, name = s & ~(ISLAND_ALIGN - 1), ISLAND_ALIGN, '.text$fnv%08x' % s
             data = bytearray(b'\xcc' * (s - base)) + bytearray(prog.read(s, e - s))
-            number, symindex = w.section('.text$fnv%08x' % s, CODE_FLAGS | align_flag(ISLAND_ALIGN), data, len(data))
+            number, symindex = w.section(name, CODE_FLAGS | align_flag(align), data, len(data))
             layout.append((s, e, base, number, symindex, data, members))
             stats['bytes'] += e - s
 
