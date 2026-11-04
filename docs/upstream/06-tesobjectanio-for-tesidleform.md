@@ -45,18 +45,24 @@ class's descriptor name to another class's descriptor makes a cast to the wrong 
 
 ## The behavioural effect, per site
 
-A lone `dynamic_cast` to the wrong class returns NULL for every object of the right class, here every idle form:
+A lone `dynamic_cast` to the wrong class returns NULL for every object of the right class, here every idle form. All
+five functions are on the original's strict reachability walk, from the entry point and the initialiser tables, so
+they run in the game [unverified: `docs/image_diff/compiled.md`: "all eight casting functions are on W8's own strict
+walk"].
 
-1. `HighProcess::LoadGame`: the idle read from the save (`iAnimationStateCode`) becomes NULL on every load.
-2. `BGSIdleCollection::InitItem`: every idle of the collection fails the cast, so each one is reported missing
-   (`kBGSIdleCollectionMissingIdle`) and removed; the collection ends up empty.
-3. `PackageEventActionData::InitItem`: `m_item` becomes 0 and "MASTERFILE: Unable to find Idle" is reported for every
-   idle.
-4. `TESIdleForm::BuildIdleParentPath`: no element of the array counts as an idle, so the parent path is not built.
-5. `TESObjectANIO::InitItem`: the animated object's idle (`pObject`) becomes NULL.
+1. `HighProcess::LoadGame`, a lone cast, stop: the idle read from the save (`iAnimationStateCode`) becomes NULL on
+   every load.
+2. `BGSIdleCollection::InitItem`, a lone cast, stop: every idle of the collection fails the cast, so each one is
+   reported missing (`kBGSIdleCollectionMissingIdle`) and removed; the collection ends up empty.
+3. `PackageEventActionData::InitItem`, a lone cast, stop: `m_item` becomes 0 and "MASTERFILE: Unable to find Idle" is
+   reported for every idle.
+4. `TESIdleForm::BuildIdleParentPath`, a lone cast, stop: no element of the array counts as an idle, so the parent
+   path is not built.
+5. `TESObjectANIO::InitItem`, a lone cast, stop: the animated object's idle (`pObject`) becomes NULL.
 
 That is our reading of the code; no run measured it. An executable this project linked from the objects pushes
-`TESObjectANIO`'s descriptor at all five sites (read in its linked bytes) [the effect in play: not measured].
+`TESObjectANIO`'s descriptor at all five sites (read in its linked bytes; the compile step found the same from both
+images' bytes [unverified: `compiled.md`, "The wrong-class casts"]) [the effect in play: not measured].
 
 ## Suggested fix (byte-preserving)
 

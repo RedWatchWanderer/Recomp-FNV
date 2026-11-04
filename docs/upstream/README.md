@@ -18,7 +18,7 @@ change.
 | file | unit and line (upstream `87eb937`) | in one line | kind |
 |---|---|---|---|
 | [01-hashstring-tolower.md](01-hashstring-tolower.md) | `src/staging/blk_00ec0000_od.cpp:2373` | `HashString` calls `_tolower` where the original calls `tolower`, and the map binds `__tolower` to C `tolower`'s address; the hash stops being case-insensitive | issue, source + map fix, compiled |
-| [02-testopicinfo-descriptor-swap.md](02-testopicinfo-descriptor-swap.md) | `src/fallout_shared/testopicinfo.cpp:472` | two `dynamic_cast`s in the other order, two descriptor names swapped in the map to compensate; the fix swaps both; no behavioural change found | issue, source + map fix, compiled |
+| [02-testopicinfo-descriptor-swap.md](02-testopicinfo-descriptor-swap.md) | `src/fallout_shared/testopicinfo.cpp:472` | two `dynamic_cast`s in the other order, two descriptor names swapped in the map to compensate: order-insensitive when linked by name, a misfire when one site is bound by address (this project's relink never tests `BGSPerk`); the fix swaps both | issue, source + map fix, compiled |
 | [03-pathbounds-neg-infinity.md](03-pathbounds-neg-infinity.md) | `src/staging/blk_00680000_od.cpp:3132` | −FLT_MAX declared as a `.bss` static with its own dynamic initialiser, which a relink running the original's initialiser table never runs (0.0); the fix is the literal | issue, source fix, compiled |
 | [04-speedtree-std-exception-question.md](04-speedtree-std-exception-question.md) | `src/speedtree/speedtreert_ob1_variant.cpp:1352` | private `std::exception` copies caught where the original catches the runtime's | question |
 | [05-tesfaction-for-tesnpc.md](05-tesfaction-for-tesnpc.md) | `src/fallout_shared/bipedanim.cpp:558`, `src/fallout/ai/lowprocess.cpp:1021` | lone casts to `TESFaction` where the original casts to `TESNPC`: NULL for every NPC | issue, source + map fix, compiled |
@@ -30,10 +30,20 @@ checked for it: in the decomp's source and recipe, in the objects built from it,
 addresses and offsets only), in this project's snapshot relink, and by compiling. The diffs apply at `87eb937`; drafts
 05 and 06 also carry the exact patch that was compiled.
 
-The texts hold addresses, names and source lines only, no bytes of the game. Before pasting, replace the
-project-internal references (`docs/image_diff/...`, "W1"…"W8", the marks, "this project's relink") with a short
-description, or link a public copy of those reports if the owner decides to publish them. The "For the owner" lines
-in the "Evidence" sections are not for the issue.
+The texts hold addresses, names and source lines only, no bytes of the game.
+
+## Before filing (the owner)
+
+1. Check each cited line and map entry against upstream's current `main`: the drafts were checked at `87eb937`
+   (2026-11-02), the commit this project's clone is based on, and lines may have moved since.
+2. Apply each fix on a branch of your own clone and run `python tools/build_and_match.py --image <your plain image>
+   --only <unit>` yourself (each draft's verdict names the units). The verdicts in the drafts come from a throwaway
+   clone at `87eb937`; a run on the current upstream is still yours to make before anything goes out.
+3. Decide issue or pull request for each. Drafts 05 and 06 carry the exact patch that was compiled; the others carry
+   short diffs.
+4. Replace the project-internal references (`docs/image_diff/...`, "W1"…"W8", the marks, "this project's relink") with
+   a short description, or link a public copy of those reports if you decide to publish them. The "For the owner" lines
+   in the "Evidence" sections are not for the issue.
 
 Related, not drafted: `patches/0001-*` (12 imports called under another API's name, in 14 units) is the same blind spot,
 fixed locally and byte-preserving by its own message; and `docs/link.md`, "RTTI hierarchies", check 2: 521 code

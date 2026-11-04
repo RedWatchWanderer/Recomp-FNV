@@ -41,16 +41,20 @@ class's descriptor name to another class's descriptor makes a cast to the wrong 
 
 ## The behavioural effect, per site
 
-A lone `dynamic_cast` to the wrong class returns NULL for every object of the right class:
+A lone `dynamic_cast` to the wrong class returns NULL for every object of the right class. Both functions are on the
+original's strict reachability walk, from the entry point and the initialiser tables, so they run in the game
+[unverified: `docs/image_diff/compiled.md`: "all eight casting functions are on W8's own strict walk"].
 
-1. `QueueBipedObjectLoads`: the whole body is under `if (npc)`. For every NPC the cast returns NULL, so none of the
-   biped objects the flags select (2, 4, 8) and not the race's modified body texture are queued for loading.
-2. `ResolvePackageTarget`: for a target object that is not an actor, the original looks its owner up
+1. `QueueBipedObjectLoads`, a lone cast, stop: the whole body is under `if (npc)`. For every NPC the cast returns NULL,
+   so none of the biped objects the flags select (2, 4, 8) and not the race's modified body texture are queued for
+   loading.
+2. `ResolvePackageTarget`, a lone cast, stop: for a target object that is not an actor, the original looks its owner up
    (`DAT_011e0e80.GetValueFromForm(owner, false)`) when the owner is an NPC. The source does so only when the owner is a
    faction, which the original never does here, and never when it is an NPC.
 
 That is our reading of the code; no run measured it. An executable this project linked from the objects pushes
-`TESFaction`'s descriptor at both sites (read in its linked bytes) [the effect in play: not measured].
+`TESFaction`'s descriptor at both sites (read in its linked bytes; the compile step found the same from both images'
+bytes [unverified: `compiled.md`, "The wrong-class casts"]) [the effect in play: not measured].
 
 ## Suggested fix (byte-preserving)
 
