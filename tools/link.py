@@ -584,6 +584,10 @@ class Linker:
         #                                                      literals kept as the original's bytes (bind_literal)
         self.short_items = {}            # original address -> (name, its storage, the original's item): short_of_item
         self.literal_to_runtime = {}     # a units' literal -> the runtime's name of that item (plan_duplicates)
+        self.runtime_literal_owner = {}  # ... its original address -> (the runtime's name, its bytes): the owner there
+        self.gave_way = []               # object definitions at such an address that gave way to the runtime's
+        self.gave_to = {}                # ... their names -> the runtime's name; A1.4 aliases onto them retargeted
+        self.gave_aliases = 0
         self.owner_moves = collections.Counter()   # (kind of the owner) -> references of a name globals.obj stores
         self.fake_vftables = set()       # ... of them, vftables (their complete-object locator pointer comes too)
         self.inner_other = set()         # addresses inside an object's item past its original bytes (data_target)
@@ -746,6 +750,7 @@ class Linker:
             if r is not None and r[0] != name and s.value == 0 and \
                     bytes(obj.coff.sections[s.section].data or b'') == r[1]:
                 self.literal_to_runtime[name] = r[0]
+                self.runtime_literal_owner[next(iter(at))] = r
         for name, own in sorted(self.literal_to_runtime.items()):
             groups.pop(name, None)
             for obj in self.objs:
@@ -822,6 +827,23 @@ class Linker:
             stats['names'] += 1
             self.duplicate_report.append(dict(name=name, owner=owner[0].rel, address=hx(owner[2]) if owner[2] else None,
                                               killed=[o.rel for o, s, a in others]))
+        # ... and the runtime's literal owns that address (index_owners puts it in lib_data_at): the units' other
+        # names for the item follow it, and an object's definition of one of them there, with the same bytes, gives
+        # way (hkdisplaybox_rtm_variant.obj's ?DAT_01011d78@@3MB, onto which A1.4 aliased 17 more of the item's names)
+        for a, (own, data) in sorted(self.runtime_literal_owner.items()):
+            for obj in self.objs:
+                for s in list(obj.coff.symbols.values()):
+                    if s.storage != 2 or s.section <= 0 or s.index in obj.undefine or s.index in obj.rename:
+                        continue
+                    sec = obj.coff.sections[s.section]
+                    if kind_of_section(sec) == 'code' or self.def_address(obj, s.index) != a:
+                        continue
+                    end = min([x.value for x in sec.symbols if x.value > s.value] or [len(sec.data or b'')])
+                    if bytes((sec.data or b'')[s.value:end]) == data:
+                        self.kill(obj, s, s.name)
+                        self.gave_way.append('%s %s (%s)' % (hx(a), s.name, obj.rel))
+                        self.gave_to[s.name] = own
+        stats['definitions at an address the runtime\'s literal owns: given way'] = len(self.gave_way)
         return stats
 
     def owner_score(self, cand, cache):
@@ -928,6 +950,15 @@ class Linker:
                         self.addr_of_name.setdefault(name, a)
                         owned.add('%s %s' % (hx(a), name))
             self.log('runtime variables a unit places, the runtime\'s own: %s' % sorted(owned))
+        # ... and the runtime's own literal at an address the units name otherwise (plan_duplicates: the original's
+        # linker folded the two items into one; libcmt's L"\0" at 0x01011d78, the units' __real@00000000 and 18 names)
+        for a, (name, data) in self.runtime_literal_owner.items():
+            self.lib_data_at.setdefault(a, name)
+            self.addr_of_name.setdefault(name, a)
+        for k, v in list(self.generator.aliases.items()):     # (/ALTERNATENAME does not chain: an A1.4 alias onto a
+            if v in self.gave_to:                               # definition that gave way names the runtime's literal)
+                self.generator.aliases[k] = self.gave_to[v]
+                self.gave_aliases += 1
         # ... and the runtime's thread-local storage, placed by the original's TLS directory (plan_tls). libcmt's
         # tlssup.obj defines the template's first byte (_tls_start: .tls offset 0), the byte after its end (_tls_end)
         # and the index the loader writes for the executable (_tls_index). No runtime code addresses them, so A1.3 did
@@ -2624,7 +2655,10 @@ class Linker:
             self.fake_vftables.add(a)
 
     def literal_holds(self, name, a):
-        """The literal an object defines under name holds the original's bytes at a (literal_is_original)."""
+        """The literal an object defines under name holds the original's bytes at a (literal_is_original), or name is
+        the runtime's own literal the original reads there (runtime_literals_at checked its bytes against the image)."""
+        if self.runtime_literal_owner.get(a, (None,))[0] == name:
+            return True
         return any(self.literal_is_original(o, o.sym(i), a) for o, i in (self.defs.get(name) or ())[:1])
 
     def literal_is_original(self, obj, t, a):
@@ -3639,6 +3673,9 @@ def main():
             items=len(L.short_items), bytes_of_the_original=sum(e for n, s, e in L.short_items.values()),
             addresses={hx(a): '%s: %d of %d bytes' % v for a, v in sorted(L.short_items.items())})
         result['names globals.obj stores, at an address another storage owns'] = dict(L.owner_moves.most_common(60))
+        result['literals the runtime holds under another name'] = dict(
+            names={n: r for n, r in sorted(L.literal_to_runtime.items())}, definitions_given_way=L.gave_way,
+            a14_aliases_retargeted=L.gave_aliases)
         census, without = L.kept_census()
         L.kept_without = without
         result['kept set census'] = census
