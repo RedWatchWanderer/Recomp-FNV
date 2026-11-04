@@ -113,6 +113,27 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      carries the original's class name; 1,779 owners carried another one and 71 descriptors had none, and those are
      the original's copies, in `.data` with the first field bound to the runtime's `type_info` vftable. The 146
      classes the original compiled without RTTI keep what they have. `--no-original-rtti` turns this off.
+   - **every reference that names a type descriptor goes to the descriptor at its original address**
+     (`redirect_descriptors`, launch 47): 3,202 relocations in code, 74 in exception tables, 11,375 in RTTI records,
+     for 5,113 names. A unit that spells a class `struct` where the original has `class` compiles its own
+     descriptor (`.?AUTESWorldSpace@@`), placed at the original's; `dynamic_cast` and `catch` find a type by address,
+     then by name, so against the original's copy that option A uses it matched neither, and `coc` to an exterior
+     cell found no world. This makes the `struct` against `class` residual harmless at run time; the source fix
+     stays a readability change. A name placed at several addresses, or where the original has no descriptor,
+     is left alone;
+   - **an external variable in a COMDAT section gets the original's layout too** (launch 54): the static of an
+     inline function (18), its guard flag (17), a template's static member (2). Every object's references go to a
+     name globals.obj provides at the original address; the COMDAT definitions stay, unreferenced (undefining one
+     gives LNK1143). `GetTaskletManager`'s `s_TaskletManager` was 0x44 bytes where the original's has 0x878, its
+     neighbours wrote a new handle over its job semaphore, and the job threads slept through the navmesh tasks a
+     cell load waits for (type descriptors, writable COMDATs too, keep their own rules);
+   - **a vftable the decomp declares as plain data is a vftable** (launch 57): a placement of another name (not a
+     literal) where the original has a longer run of code pointers is treated as a short vftable (5, among them
+     `hkpBvTreeStreamAgent`'s `static void* g_vtblAgent[4]` for a vftable of 14 slots, whose slot 4 a collision
+     dispatch called as address 0);
+   - **a vftable run is one item** (launch 63): an address the original's code points at inside a run (it calls
+     some slots directly, `call [0x010c4660]`) no longer ends a copy (244). Cut there, the slots after it were
+     dropped, and the decomp's reference to the same slot, written as vftable + 0x94, landed in the next island.
 
    Runtime code is named through the A1.3 inventory (`tools/out/out_of_scope.json`): a game call bound by address
    to 0x00ec68e4 takes the name the inventory gives that address. Several runtime functions compile to the same
@@ -180,6 +201,7 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
 | writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | 6,881 names | |
 | A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,081 names | |
+| external COMDAT variables given the original's layout (milestone 2 part 2: statics of inline functions, guard flags, template static members) and the vftables the decomp declares as plain data, as the original's | `globals.obj` | 37 + 5 names | |
 | the original's RTTI of every placed class (option A): 2,182 locators, 2,015 hierarchies, 2,015 base class arrays and 2,389 base descriptors; 1,850 type descriptors (1,779 owners of another class name renamed to the original's, 71 that had no owner); 361 A1.4 aliases moved to the copies; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` (2,154 declarations) | `globals.obj` | 8,601 records, 1,850 descriptors, 361 names | about 180 KB |
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
@@ -256,16 +278,43 @@ save), where the probe also runs the game with no debugger and drives it (below 
 | 43 | same, no debugger, `--play tools/play/input_check.txt`, one save placed in the run's folder | **input reaches the game**: the console opens on `~` (scan code 0x29) and shows the typed text; three Downs and Enter open Load from the untouched menu. The Load menu lists the placed save and nothing else, so the redirect governs the game's saves | | |
 | 44 | same, no debugger, `tools/play/coc_probe.txt`, and the original the same way | `coc Goodsprings` from the main menu: the console takes the command and closes, and the relink stays at the menu; the original loads Goodsprings (and shows the Tribal Pack's "items added" box) | | see 45-47 |
 | 45-46 | same, under the debugger, both images | both run the same path: the console's handler (0x005bd5e0), `CenterOnCell` (0x0093db60), no interior of that name (0x00461ae0 returns 0), then the worldspace lookup (0x00461cf0): a world in the original, 0 in the relink; the record-type constants it compares (`GRUP`, `WRLD`, `CELL`) are equal | | |
-| 47 | same, both images, traces inside 0x00461cf0 | the relink reads the same records (the same `WRLD` form IDs, the same `EDID` comparisons), but `dynamic_cast<TESWorldSpace*>(LookupFormByID(id))` (+0x2d2) returns NULL for every world, the original the world | the function names `??_R0?AUTESWorldSpace@@@8`, its unit's `struct` spelling of the original's descriptor 0x01183fd0; option A gives the hierarchies the original's copy (`.?AVTESWorldSpace@@`), so the cast's target matches neither by address nor by name | open: the descriptor rule below |
+| 47 | same, both images, traces inside 0x00461cf0 | the relink reads the same records (the same `WRLD` form IDs, the same `EDID` comparisons), but `dynamic_cast<TESWorldSpace*>(LookupFormByID(id))` (+0x2d2) returns NULL for every world, the original the world | the function names `??_R0?AUTESWorldSpace@@@8`, its unit's `struct` spelling of the original's descriptor 0x01183fd0; option A gives the hierarchies the original's copy (`.?AVTESWorldSpace@@`), so the cast's target matches neither by address nor by name | references name the descriptor at their address (`redirect_descriptors`) |
+| 48 | + descriptors at their address | the world is found; then the window stops answering (black, no frames) | | see 49-54 |
+| 49 | same, no debugger, `--sample` | three samples agree: the main thread sleeps in `NavMeshObstacleManager::ForceUpdate` (0x006c39c0, named by its own profiling string) until its two task arrays are the same size | | |
+| 50-53 | same, both images, traces and watchpoints | both queue the same 8 navmesh obstacle tasks; in the original 8 job threads run `ObstacleTaskData::Process` within 10 ms (thread procedure `FUN_00b023f0`, `JobThread::FUN_00b02460`) and file them; in the relink none does | | |
+| 54 | same, both images | in both, the 6 job threads and `QueueItem` (0x00b02130) use one manager, but in the relink its semaphore handle is another one at every `QueueItem` (0xfdc, 0xee0, 0x1004 ...) while the threads wait on 0xb4c | the manager is `s_TaskletManager`, the static of the inline `GetTaskletManager`, an external COMDAT variable the layout rule skipped: 0x44 bytes declared where the original's has 0x878, and other functions' statics after it | external COMDAT variables get the original's layout (37) |
+| 55-57 | + those variables | no hang: 2 s after `coc` a call to address 0 from `hkpCachingShapePhantomEx::DispatchCollisionAgents` (0x00d4c920), slot 4 of a collision agent's vftable | the vftable at 0x010ce838 is `static void* g_vtblAgent[4]` in its unit: 4 slots of the original's 14, and the copy ended there | vftables under other names (5) |
+| 58 | + those vftables | **in Goodsprings without a debugger**: the exterior, with the Tribal Pack's box, as in the original | | |
+| 59-61 | same, `goodsprings_save.txt` | the boxes (4 packs, 4 DLCs, later Gun Runners' Arsenal's) are modal: Down highlights the OK, Enter takes it (launch 60); the game puts off a save until they are gone | | play script |
+| 62 | same, no debugger | an access violation about 21 s into the walk (exit code 0xC0000005) | | open: not seen again in launches 65-72 |
+| 63-64 | same, under the debugger (64 with `--no-debug-heap`) | the walk passes and **the save is written** (1.59 MB, in the run's folder); after `qqq` the exit executes data (0x0112cb24) called from the destructor `FUN_00cabf50` | its `call [0x010c4660]` (slot 37 of a vftable of 49) is bound as vftable + 0x94; the copy ended at 0x010c4660, a slot the original's own code points at, and the next island followed | a vftable run is one item: 244 slots no longer cut a copy |
+| 65 | as 62, no debugger | the walk passes and the save is written without a debugger; the same exit stop (0x4000001F) | | |
+| 66 | + whole vftable runs | **no debugger, from end to end**: new game, the boxes, 60 s of walking, `save fnvrelink01` (1,599,227 bytes), `qqq`, exit code 0 | | |
+| 67-68 | same, `load_save.txt`, that save placed in the run's folder | **the save loads after a relaunch, through the Load menu**: "#0001 fnvrelink01", its details as the relink wrote them (level 1, Drifter, 3 min 3 s, its screenshot), "Load this game?" Yes (67 waited there), the saved view, 30 s of walking, exit code 0 | | milestone 2 part 2 |
+| 72 | as 66, the debugger attached at 60 s (`--attach 60`) | the whole sequence again (save 1,597,574 bytes); `qqq` reaches the runtime's exit (`___crtExitProcess`); no crash | | |
+| original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
 
-**Where it stands**: the relink boots to the main menu on your installed data (launch 40), through the C
-runtime's start-up, all 17,725 game initialisers, Steam and Direct3D, the hardware check, the interface atlas,
-Havok's class registration, the audio manager, the loading of the data files and the intro. Each stop since launch
-12 was a binding the matcher cannot see, and each fix is a rule that changed many places at once (9 runtime
-functions, 21 constants, 139 pointers, 1,467 RTTI records, 486 statics, the original's hierarchy for 2,182 classes,
-361 aliases). Not tried yet: loading a save, a new game, the rest of the plan's milestone 2.
+**Compared with your original** (launches 66-71, both without a debugger, the same scripts). The same points come
+in the same order and at the same times: the menu at 60 s, Goodsprings 25 s after `coc`, the same eight boxes, the
+save, a clean exit. Pictures after loading are the same view (68 and 71 both load the relink's save). Where a walk
+ends differs from run to run in both images (the keys are the same, frame timing and collisions are not: the
+original's walk of 69 ran into a hillside). The two saves have the same header (version 48, form version 27, a
+512x288 screenshot, save 1, "Drifter", level 1, Goodsprings, play time 000.03.03) and the same ten plugins in the
+same order; the relink's is 1,599,227 bytes with 8,477 form IDs, the original's 1,552,441 with 5,830, from walks
+that touched different parts of the town. The original loads the relink's save to the same view, so the format is
+the original's.
+
+**Where it stands**: the relink plays on your installed data with no debugger attached (launches 66-68): from the
+main menu a new game in Goodsprings, 60 s of walking among the town's actors, a save, the game's own quit, and that
+save loaded through the Load menu after a relaunch. Getting there took the C runtime's start-up, all 17,725 game
+initialisers, Steam and Direct3D, the hardware check, the interface atlas, Havok's class registration, the audio
+manager, the data files, the intro, and since launch 42 the worldspace lookup, the job threads, collision agents
+and the exit. Each stop since launch 12 was a binding the matcher cannot see, and each fix is a rule that changed
+many places at once (9 runtime functions, 21 constants, 139 pointers, 1,467 RTTI records, 486 statics, the
+original's hierarchy for 2,182 classes, 361 aliases; then 14,651 descriptor references, 37 COMDAT variables, 5
+vftables under other names, 244 vftable slots). Open: one crash while walking without a debugger (launch 62).
 
 The probe (`tools/launch_probe.py`) names points by what they are in the original, so one command line runs both
 images: `--break`/`--trace`/`--trace-ret SPEC` (a recipe or map name, or an original address, `+0x<offset>`),
@@ -336,9 +385,18 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   `tools/rtti_split.py`: 3,520 references by name to a non-owner copy of a type descriptor (638 classes) and 131 to
   a non-owner vftable (6 classes), an upper bound (it counts sections the prune empties). Each makes a second class
   for `dynamic_cast` and `catch`. Since launch 35 every placed class has the original's hierarchy and every
-  descriptor reached by address carries the original's class name (below, "RTTI hierarchies"). What is left: code
-  that names a descriptor itself (not bound by address) and gets the decomp's, 523 references, 521 of them a
-  descriptor that differs only by `struct` against `class`.
+  descriptor reached by address carries the original's class name (below, "RTTI hierarchies"). What was left, code
+  that names a descriptor itself and got the decomp's (523 references by `tools/rtti_split.py`, 558 counted over
+  the objects as linked), now goes to the descriptor at its address (`redirect_descriptors`, launch 47).
+- **A crash while walking without a debugger** (launch 62): an access violation about 21 s into the walk of
+  `goodsprings_save.txt`, once in the runs without a debugger since launch 58; not seen under the debugger, with or
+  without the debug heap. Open; `--attach` (a debugger attached after start-up) is the way to catch it.
+- **Items shorter than, or different from, the original's.** The last stops of milestone 2 were all one kind: a
+  decomp item laid out shorter than the original's (a 0x44-byte static for an 0x878-byte object, a 4-slot vftable
+  for a 14-slot one, a copy cut at a slot) or under another identity (a `struct`-spelled descriptor). A static check
+  over the whole image (for every address verified code and data point at, the relink's bytes over the original's
+  item extent, relocated fields compared through the map) would find the rest without launches; proposed to the
+  manager as `tools/image_diff.py`.
 - **Initialiser order**: the game's 17,725 initialisers run in the original's order, but the three libcpmt
   initialisers (`wclog`, `iosptrs`, `locale0`) run together after the first two game initialisers instead of at slots
   3, ~8,000 and ~17,700.
@@ -450,11 +508,14 @@ cannot find (the units bind their names to several addresses), and the link trea
 - `tools/launch_probe.py --windowed` sets `bFull Screen=0` for the run, and every run sets `sLocalSavePath` (above);
   both INIs come back from the run's backup. A hard kill of the probe (a shell `timeout` firing) skips that and
   leaves `prefs_backup\pending.json`: `--restore` puts things back. `--no-debugger`, `--no-debug-heap`, `--play`,
-  `--saves`, `--place-save`: above, "Launches". Pictures are named `<run start>_<seconds>s[_<label>].png` and taken
-  by the game's window handle only.
+  `--saves`, `--place-save`: above, "Launches". `--sample SECONDS` stops every thread for a moment and records where
+  each is, with or without the debugger (it found the hang of launch 49); `--attach SECONDS` starts the game
+  without a debugger and attaches one later (a double-click's heap and start-up, then exceptions as usual).
+  Pictures are named `<run start>_<seconds>s[_<label>].png` and taken by the game's window handle only.
 - `tools/game_input.py`: the play-script steps and the input to the game's window. `tools/play/`: the scripts
-  (`input_check.txt`, launch 43; `coc_probe.txt` and `coc_probe_debugger.txt`, launches 44-47, the second for runs
-  under the debugger, where the menu comes about 10 s later).
+  (`input_check.txt`, launch 43; `coc_probe.txt`, launches 44-58; `boxes_check.txt`, launch 60;
+  `goodsprings_save.txt`, a new game, 60 s of walking, a save and the quit; `load_save.txt`, the Load menu, 30 s and
+  the quit; the `_debugger` variants wait for the menu about 16 s longer, as runs under the debugger need).
 - `tools/gen_globals.py` gained COMDAT sections, pointer-reached storage roots and a clearer error; it still writes
   the A1.4 `globals.obj` on its own. `tools/undefined_symbols.py`: a string literal's extent ends at its terminator.
 - `patches/0001-Call-the-API-each-IAT-slot-imports-12-imports-were-c.patch`: the first source patch (14 units and

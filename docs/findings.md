@@ -446,3 +446,47 @@ From `tools/launch_probe.py` runs of the relink and of your plain image side by 
   rendered in a window (screenshots stay outside the repository). By code: `InitStartMenu` returns true at 4.31 s,
   the main loop runs from 4.37 s, and the start menu's per-frame `Update` from 4.58 s, every frame. Loading a save is
   the next step.
+
+### Playing (milestone 2, part 2)
+
+From launches 42-72 (`docs/link.md`, "Launches"): the relink, with no debugger attached, starts a new game in
+Goodsprings, plays, saves, quits, and loads that save through the Load menu after a relaunch.
+
+- **A debugger changes little here.** Both images ask `IsDebuggerPresent` from the same three places, all on fatal
+  paths: the game's "exit the process" warning response and the runtime's `_invoke_watson` and `__report_gsfailure`.
+  What a debugger does change is the heap Windows gives a process it creates (the NT debug heap, unless
+  `_NO_DEBUG_HEAP=1`), the timing (every thread and DLL event stops the process), and invalid handles raising
+  exceptions. The relink went through the menu, a game, a save and its load without a debugger as it did under
+  one; one crash was seen only without a debugger, once (launch 62).
+- **A player's saves are shared data.** On this machine Documents is in OneDrive, Steam Auto-Cloud syncs the
+  Saves folder (its `steam_autocloud.vdf` says so), and `Fallout.ini` is kept read-only, all common. A test run must
+  not write there. The game builds every save path as the My Games folder + `sLocalSavePath` + the name (plain
+  concatenation), so a relative path with `..\` steps sends the saves of a run to a folder of its own, and the Load
+  menu lists only that folder. A digest of every file before and after (size, time, attributes, SHA-256) proves it.
+  The shareable kit (milestone 4) needs the same mechanism.
+- **Driving the game.** It reads DirectInput in the foreground, so keys go in as scan codes through `SendInput`
+  while its window is the foreground window (the console is `~`, scan code 0x29, and takes typed text). A menu or
+  message box takes Enter only after an arrow key has highlighted an item (three Downs from the untouched main menu
+  reach Load). `coc <cell>` from the main menu starts a game in that cell; with the DLCs installed eight modal boxes
+  follow (items added, level cap raised) and one more a little later, and the game puts a save off until they are
+  gone. `qqq` quits.
+- **The stops of a game were the boot's kind**: decomp items shorter than, or different from, the original's, which
+  only a link shows.
+  - A descriptor spelled `struct` where the original has `class`: `dynamic_cast` against the original's hierarchy
+    failed, and `coc` found no world.
+  - The static of an inline function, an external COMDAT variable that no layout rule took: 0x44 bytes for an
+    object of 0x878, so its neighbours overwrote the job semaphore, and a cell load waited forever for tasks no job
+    thread woke for.
+  - A vftable the decomp declares as a 4-slot array: a call through slot 4 went to address 0.
+  - A vftable copy cut at a slot the original's own code points at: the decomp's reference to the same slot,
+    written as vftable + offset, landed in the next item.
+
+  Each became one rule for every place (14,651 descriptor references, 37 variables, 5 vftables, 244 slots). A
+  static check of every item against the original's extent would find the rest without launches (proposed as
+  `tools/image_diff.py`).
+- **A hang is found by sampling.** A frozen window stops answering `PrintWindow`. Stopping every thread for a moment
+  and reading its stack (no debugger needed) put the main thread in a wait loop, and a watchpoint in the original
+  named the job threads that should have ended it. A waiter and a signaller that disagree about one object (two
+  copies of it, or a copy too small for its neighbours) look like this.
+- **The save format is the original's.** The relink's save has the original's header (version 48, form version
+  27) and plugin list, and the original loads it to the same view the relink shows.
