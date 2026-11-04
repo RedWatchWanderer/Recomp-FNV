@@ -601,6 +601,10 @@ class Check:
         self.learned_size = {}
         self._learned_index = None
         self.island_size = {}                   # (generated object, section) -> the island's own extent
+        self.inv_names = collections.defaultdict(set)
+        for it in inputs.inventory['items']:
+            if it['cls'] == 'library':
+                self.inv_names[int(it['start'], 16)].update(it.get('names', ()))
         self.reach = collections.defaultdict(collections.Counter)   # X -> {Y: fields} over every field compared
         self.alternates = set()                 # X reached through another placement than the first: settled at the end
         self.pending = {}                       # (X, Y) -> hint for the piece at Y (followed in stage 2)
@@ -951,7 +955,12 @@ class Check:
             elif self.same_bytes(x, y):
                 res = 'its code is the original\'s'
             else:
-                names = {n for n in self.known.names.get(x, ()) if not self.OWN_NAME.search(n)}
+                if self.runtime_code(x):
+                    # runtime code: only the inventory's identification counts (a unit's map calls the runtime's
+                    # tolower both _tolower and __tolower, two functions that behave differently)
+                    names = set(self.inv_names.get(x, ()))
+                else:
+                    names = {n for n in self.known.names.get(x, ()) if not self.OWN_NAME.search(n)}
                 both = sorted(names & set(self.map.names_at(y)))
                 if both:
                     res = 'the same function by name (%s), another copy' % both[0]
@@ -1375,7 +1384,27 @@ class Check:
         self.follow()
         self.identity()
         self.unreached()
+        self.dead_copies()
         return time.time() - t0
+
+    def dead_copies(self):
+        """A storage compared because a name places it (globals.obj, object or runtime data) that no compared field
+        reaches and no address field of the relink points into is a dead copy: its differences are notes."""
+        targets = sorted({self.r.u32(p) for p in self.r.reloc_list})
+        for row in self.rows:
+            if row['class'] in ('OK', 'F') or row['origin'] not in ('globals', 'objdata', 'libdata') \
+                    or row.get('severity') != 'stop' or not row['relink_addr']:
+                continue
+            x, y = int(row['orig'], 16), int(row['relink_addr'], 16)
+            n = max(1, row['relink_size'])
+            if y in self.reach.get(x, ()):
+                continue
+            i = bisect.bisect_left(targets, y)
+            if i < len(targets) and targets[i] < y + n:
+                continue
+            row['severity'] = 'note'
+            row['detail'] = row.get('detail', '') + '; nothing in the relink points at this storage (a dead copy)'
+            self.notes['differences in storages nothing in the relink points at (dead copies)'] += 1
 
     def globals_islands(self):
         """Each globals.obj island compared over its whole range (its relocations are the fields), then cut into the
