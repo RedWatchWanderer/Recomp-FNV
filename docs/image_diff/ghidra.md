@@ -201,11 +201,13 @@ array where the original has a vftable, 1 a literal where the original has a vft
   undefined, so the extent comes from globals.obj's map, and the reference engine is the test.)
 - **hkpBvTreeStreamAgent's vftable** (0x010ce838): the island holds all 14 slots, each reaching the original's
   function through T: the extent is OK. But two findings stand next to it. Slot -1 holds no locator (D, below). And the
-  class's own constructor (`FUN_00d2eae0`, `hkpbvtreestreamagent.cpp`) stores another array as the vftable: at
-  0x00d2eae3 the original writes `mov [esi], 0x010ce838`, the relink `mov [esi], 0x00fba400`, an array in the data of
-  `hkpbvtreeagent.obj` next to `str_010cea04` whose slots 0-3 are the original's, slot 4 is another class's function
-  (`FUN_00538e50`), slot 5 is 0, slots 6-7 are the trap. That is launch 57's crash, still reachable through the
-  constructor; the link rule fixed the island, not this reference (C, stop, rule `vftable-reference`). The map names
+  class's scalar deleting destructor (`FUN_00d2eae0`, `hkpbvtreestreamagent.cpp`: slot 0 of 0x010ce838, decorated
+  signature `QAEPAXI@Z`, one unsigned int in and a pointer out; it stores the class's vftable at entry and hkBaseObject's
+  at +0x47) stores another array as the vftable: at 0x00d2eae3 the original writes `mov [esi], 0x010ce838`, the relink
+  `mov [esi], 0x00fba400`, an array next to `str_010cea04` whose slots 0-3 are the original's, slot 4 is another class's
+  function (`FUN_00538e50`), slot 5 is 0, slots 6-7 are the trap. The scalar deleting destructor stores the 4-slot array
+  during destruction; a virtual call through slot 4 or later during destruction reaches the wrong function, 0 or the
+  trap. The link rule fixed the island, not this reference (C, stop, rule `vftable-reference`). The map names
   nothing at 0x00fba400: it lies after `hkpbvtreeagent.obj`'s last public name (its `"LtBvTree"` string at 0x00fba3f4)
   and before `hkpbvtreestreamagent.obj`'s first (0x00fba424), a static; by its four matching slots it is the decomp's
   own 16-byte `_g_vtblAgent`. Launch 57's rule redirected the references *by name* to the original's run (one
@@ -300,6 +302,6 @@ FuncInfo at the relink's function; 133 are not placed. The FuncInfo and catch-ha
 | `_fnv_unreachable` | 146 vftable slots and 2 table entries | 110 dwords of the image, all past an original item's end (53 items) |
 | slots the original's code points at inside vftables | 244 | 67 by Ghidra's references, all inside one storage |
 | one storage per original descriptor address | every reference reaches it (link.md's invariant) | 4 references from verified code reach a descriptor of another class; 24 descriptors have a reached second storage of the same name |
-| hkpBvTreeStreamAgent's vftable | 14 slots since launch 57 | the island has 14, but the constructor stores an array with 4 of them |
+| hkpBvTreeStreamAgent's vftable | 14 slots since launch 57 | the island has 14, but the scalar deleting destructor stores an array with 4 of them during destruction |
 | the A1.3 Ghidra analysis (`ghidra_functions.json`) | the reference inventory | ran without the RTTI, exception-handling and TEB analyzers (Steam header): 0 vftables, 2 funclets |
 | FuncInfo / catch handlers | | 4,346 / 4,561 and 219 / 193 (W7: the same) |
