@@ -918,7 +918,7 @@ def check_sections(rel, org, T, res):
             diffs.append('%d bytes (%d in the file) against %d (%d)' % (rs['vsize'], rs['rawsize'], s['vsize'], s['rawsize']))
             cls = 'A' if cls == 'OK' else cls
             if name == '.tls':
-                sev = 'debt'
+                sev = 'note'
         detail = '; '.join(diffs) if diffs else 'equal size and characteristics'
         if name == '.tls' and cls != 'OK':
             detail += ' (docs/link.md Hazards: every object that defines the decomp\'s TLS block adds its copy)'
@@ -1038,9 +1038,9 @@ def check_imports(rel, org, T, res):
                 desc = []
                 for site, row, pl in callers[:6]:
                     if row and row[0] in ('island', 'thunk', 'runtime code'):
-                        desc.append('%s 0x%08x%s' % (row[0], row[1], ' (placed)' if pl else ''))
+                        desc.append('%s 0x%08x%s' % (row[0], row[1], ' (placed)' if pl else ' (pruned: the relink does not link it)'))
                     elif row:
-                        desc.append('%s 0x%08x%s' % (row[2], row[0], ' (placed)' if pl else ' (not placed)'))
+                        desc.append('%s 0x%08x%s' % (row[2], row[0], ' (placed)' if pl else ' (pruned)'))
                     else:
                         desc.append('0x%08x (no function known)' % site)
                 res.add(slot, label, 'iat', 'D',
@@ -1099,10 +1099,21 @@ def check_resources(rel, org, T, res):
 def check_tls(rel, org, T, res):
     to, tr = tls_directory(org), tls_directory(rel)
     so, sr = to['end'] - to['start'], tr['end'] - tr['start']
+    # who brings the relink's template: every map name in .tls with the bytes to the next name, summed per object
+    first = {}
+    for a, n, o in sorted(T.syms.rows):
+        if tr['start'] <= a < tr['end']:
+            first.setdefault(a, o)                  # several names at one address: the bytes count once
+    starts = sorted(first) + [tr['end']]
+    per_obj = collections.Counter()
+    for k, a in enumerate(starts[:-1]):
+        per_obj[first[a]] += starts[k + 1] - a
+    top = ', '.join('%s %d' % kv for kv in per_obj.most_common(6))
     res.add(to['start'], 'TLS template', 'tls', 'OK' if so == sr else 'A',
-            '%d bytes against %d: every object that defines the decomp\'s TLS block adds its copy and the binding sends '
-            'every access to one of them (docs/link.md Hazards: TLS); each thread copies the whole template' % (sr, so),
-            'debt', orig_size=so, relink_addr=tr['start'], relink_size=sr)
+            '%d bytes against %d, from %d objects (largest: %s): every object that defines the decomp\'s TLS block '
+            'brings its own copy; the loader gives every thread a block of the template\'s size and copies the '
+            'template into it' % (sr, so, len(per_obj), top), 'note', orig_size=so, relink_addr=tr['start'],
+            relink_size=sr)
     ir = tr['index']
     io = T.orig(ir)
     res.add(to['index'], 'TLS index variable (__tls_index)', 'tls', 'OK' if io == to['index'] else 'C',
@@ -1126,15 +1137,33 @@ def check_tls(rel, org, T, res):
     # offset for each original one: one copy per variable, and the copy's initial bytes equal to the original's
     uses, sites = tls_uses(rel, org, T, so, sr)
     offs = sorted(uses)
+    storages = {}
     for k, vo in enumerate(offs):
         rs = uses[vo]
         w = T.tls_widths[vo] or 4
         oa = to['start'] + vo
-        names = ', '.join('%s (+0x%x, %d uses in %d units)' % (T.name(tr['start'] + vr), vr, c, len(T.tls_users[vo][vr]))
+        names = ', '.join('%s (+0x%x, %d uses in %d units)' % (T.name(tr['start'] + vr) if vr < sr else
+                                                               'past the end', vr, c, len(T.tls_users[vo][vr]))
                           for vr, c in rs.most_common(4))
         init_o = org.bytes(oa, w)
-        diff = [vr for vr in rs if rel.bytes(tr['start'] + vr, w) != init_o]
+        diff = [vr for vr in rs if vr >= sr or rel.bytes(tr['start'] + vr, w) != init_o]
         init = 'nonzero' if any(init_o) else 'zero'
+        storages['0x%x' % vo] = [
+            {'relink offset': '0x%x' % vr, 'name': T.name(tr['start'] + vr) if vr < sr else None, 'uses': c,
+             'units': sorted(T.tls_users[vo][vr]),
+             'initial bytes': ('past the template\'s end' if vr >= sr else
+                               'the original\'s' if rel.bytes(tr['start'] + vr, w) == init_o else 'other'),
+             'how': sorted(set(h for s, u, h in T.tls_funcs.get((vo, vr), ())))}
+            for vr, c in rs.most_common()]
+        past = [vr for vr in rs if vr >= sr]
+        if past:
+            fn = sorted(set(s for s, u, h in T.tls_funcs.get((vo, past[0]), ())))
+            res.add(oa, T.name(tr['start'] + rs.most_common(1)[0][0]), 'tls', 'D',
+                    'the original\'s per-thread variable at offset 0x%x has no storage in the relink\'s template: %s '
+                    'reaches offset 0x%x, past its end (0x%x), so it reads and writes the heap after every thread\'s '
+                    'TLS block; %d storages in all: %s' % (vo, ', '.join(fn[:3]), past[0], sr, len(rs), names), 'stop',
+                    orig_size=w, relink_addr=tr['start'] + past[0])
+            continue
         if len(rs) > 1:
             res.add(oa, T.name(tr['start'] + rs.most_common(1)[0][0]), 'tls', 'C',
                     'the original\'s per-thread variable at offset 0x%x (%d bytes, %s initially) is %d storages in the '
@@ -1156,9 +1185,11 @@ def check_tls(rel, org, T, res):
     nz = [k for k, b in enumerate(org.bytes(to['start'], so)) if b]
     res.extra['tls'] = {'original template': [hx(to['start']), hx(to['end'])],
                         'relink template': [hx(tr['start']), hx(tr['end'])],
+                        'template bytes per object': dict(per_obj.most_common()),
                         'functions using TLS compared': sites, 'original offsets used': len(uses),
+                        'accesses': sum(sum(c.values()) for c in uses.values()),
                         'original template offsets with nonzero initial bytes': ['0x%x' % k for k in nz],
-                        'used offsets': {'0x%x' % vo: {'0x%x' % vr: c for vr, c in uses[vo].items()} for vo in offs}}
+                        'storages per original offset': storages}
 
 
 TLS_LOAD = re.compile(rb'\x64(?:\xa1|\x8b[\x05\x0d\x15\x1d\x25\x2d\x35\x3d])\x2c\x00\x00\x00')
@@ -1212,6 +1243,8 @@ def tls_uses(rel, org, T, size_o, size_r):
     uses = collections.defaultdict(collections.Counter)
     widths = collections.defaultdict(int)
     users = collections.defaultdict(lambda: collections.defaultdict(set))
+    T.tls_funcs = {}
+    T.tls_sites = []                     # (original instruction, relink instruction, field offset, vo, vr, how)
     n = 0
     pieces = [(a, size, sym, unit, False) for a, size, sym, unit in T.recipe_rows] + [
         (s, e - s, 'code.obj island', 'code.obj', True) for s, e, r, it in T.islands]
@@ -1248,22 +1281,39 @@ def tls_uses(rel, org, T, size_o, size_r):
                         insn[fw[0] - 1] >> 6) == 2:
                     vo = struct.unpack_from('<I', ob, i + fw[0])[0]
                     vr = struct.unpack_from('<I', rb, i + fw[0])[0]
-                    if vo < size_o and vr < size_r:
+                    if vo < size_o and vr < size_r + 0x10000:
                         uses[vo][vr] += 1
                         widths[vo] = max(widths[vo], fw[1])
                         users[vo][vr].add('code.obj 0x%08x' % a)
+                        T.tls_funcs.setdefault((vo, vr), set()).add(('code.obj island 0x%08x' % a, 'code.obj', 'disp'))
+                        T.tls_sites.append((a + i, r + i, fw[0], vo, vr, 'disp'))
                 i += ln
                 continue
             if ob[i:i + ln] != rb[i:i + ln]:
+                # the differing bytes, relocated fields and the branch displacement aside, are one SECREL field: a
+                # [reg + disp32] displacement, or an immediate (`add eax, offset tls_var` computes an address)
+                masked = set()
+                for k in range(max(0, i - 3), i + ln):
+                    if a + k in org.relocs:
+                        masked |= set(range(k - i, k - i + 4))
+                if br:
+                    masked |= set(range(br[0], br[0] + br[1]))
+                diff = [k for k in range(ln) if ob[i + k] != rb[i + k] and k not in masked]
                 fw = disp32_field(ob[i:i + ln + 4])
-                if fw is not None and fw[0] + 4 <= ln and a + i + fw[0] not in org.relocs:
-                    f, width = fw
+                windows = ([(fw[0], fw[1], 'disp')] if fw is not None and fw[0] + 4 <= ln else []) + [
+                    (ln - 4, 4, 'imm')]
+                for f, width, how in windows:
+                    if not diff or not all(f <= k < f + 4 for k in diff) or any(k in masked for k in range(f, f + 4)):
+                        continue
                     vo = struct.unpack_from('<I', ob, i + f)[0]
                     vr = struct.unpack_from('<I', rb, i + f)[0]
-                    if vo != vr and vo < size_o and vr < size_r:
+                    if vo != vr and vo < size_o and vr < size_r + 0x10000:
                         uses[vo][vr] += 1
-                        widths[vo] = max(widths[vo], width)
+                        widths[vo] = max(widths[vo], width if how == 'disp' else 0)
                         users[vo][vr].add(unit)
+                        T.tls_funcs.setdefault((vo, vr), set()).add((sym, unit, how))
+                        T.tls_sites.append((a + i, r + i, f, vo, vr, how))
+                        break
             i += ln
     T.tls_widths, T.tls_users = widths, users
     return uses, n
@@ -1350,6 +1400,36 @@ def atexit_registrations(org, o, pairs, atexit_o):
     return out
 
 
+def storage_users(org, T, init_o, o_entries, span=0x60):
+    """Who in the original uses what the initialiser at init_o constructs: every pointer it holds into data names a
+    storage; the functions whose code points into [storage, storage + span), each classed as an initialiser (an
+    entry of the table), a destructor (a code address an initialiser pushes), runtime code, or game code. When no
+    game code uses the object, a relink that never constructs it changes nothing until something starts to."""
+    entries = set(v for p, v in o_entries)
+    eq, pairs, why, size = compare_code(org, org, init_o, init_o, stop='func')
+    stores = [vo for kind, off, vr, vo in pairs if kind == 'abs' and org.section(vo) == '.data']
+    dtors = set(vo for kind, off, vr, vo in pairs if kind == 'abs' and org.in_text(vo))
+    out = {}
+    for st in stores:
+        for s in org.reloc_list:
+            v = org.u32(s)
+            if not st <= v < st + span or not org.in_text(s):
+                continue
+            row = T.listed(s)
+            f = row[0] if row else (T.island(s)[0] if T.island(s) else s)
+            if RUNTIME_SPAN[0] <= s < RUNTIME_SPAN[1]:
+                out[f] = 'runtime'
+            elif f in entries or s == init_o or init_o <= s < init_o + size:
+                out[f] = 'initialiser'
+            elif any(d <= s < d + 16 for d in dtors) or (row and row[2].startswith('??__F')):
+                out[f] = 'destructor'
+            elif T.island(s) and T.island(s)[3].get('cls') == 'unknown' and org.u8(f) in (0xb9, 0x68):
+                out[f] = 'destructor'
+            else:
+                out[f] = 'game code'
+    return out
+
+
 def check_inittab(rel, org, T, res):
     atexit_o = T.orig(T.by_name['_atexit'])
     registered = []
@@ -1403,11 +1483,15 @@ def check_inittab(rel, org, T, res):
                     shape = ' (a runtime initialiser T does not know, paired by its code%s)' % (
                         ', in table order among %d that fit' % how[v][1] if how[v][1] > 1 else '')
                 if v in how and how[v][2] == 'C':
+                    users = storage_users(org, T, v, o_entries)
+                    quiet = users and all(u in ('initialiser', 'destructor', 'runtime') for u in users.values())
                     res.add(p, 'runtime initialiser 0x%08x (nearest in the relink: %s)' % (v, label), 'inittab', 'C',
-                            '%s entry %d of %d: no relink initialiser runs this code over the '
-                            'original\'s storage; the nearest, %s (entry %d of %d), runs the same instructions, but its %s'
-                            % (tname, i + 1, len(o_entries), label, k + 1, len(r_entries), how[v][3]), 'stop',
-                            relink_addr=rp)
+                            '%s entry %d of %d: no relink initialiser runs this code over the original\'s storage; the '
+                            'nearest, %s (entry %d of %d), runs the same instructions, but its %s; in the original that '
+                            'storage and the object built on it are used by %s' % (
+                                tname, i + 1, len(o_entries), label, k + 1, len(r_entries), how[v][3],
+                                ', '.join('%s (%s)' % (hx(a), u) for a, u in sorted(users.items())[:8]) or 'nothing'),
+                            'note' if quiet else 'stop', relink_addr=rp)
                     continue
                 if i in in_order:
                     res.add(p, label, 'inittab', 'OK', '%s entry %d of %d, in the original\'s order%s' % (
@@ -1417,7 +1501,7 @@ def check_inittab(rel, org, T, res):
                     res.add(p, label, 'inittab', 'A', '%s entry %d of %d in the original, %d of %d in the relink: it '
                             'runs at another point of start-up%s' % (tname, i + 1, len(o_entries), k + 1, len(r_entries),
                                                                      shape),
-                            'debt' if T.runtime_object(rv) else 'stop', relink_addr=rp)
+                            'note' if T.runtime_object(rv) else 'stop', relink_addr=rp)
                 eq, pairs, w2, s2 = compare_code(rel, org, rv, v, stop='func')
                 if eq:
                     registered += [(d_r, d_o, v, rv) for d_r, d_o in atexit_registrations(org, v, pairs, atexit_o)]
@@ -1438,7 +1522,7 @@ def check_inittab(rel, org, T, res):
         if moved:
             detail += '; %d of the original\'s run at another point' % moved
         res.add(oa, '%s (the table)' % tname, 'inittab', 'OK' if n_same and not extra and not moved else 'A', detail,
-                'debt' if moved and not extra else 'note', orig_size=oz - oa + 4, relink_addr=ra, relink_size=rz - ra + 4)
+                'note', orig_size=oz - oa + 4, relink_addr=ra, relink_size=rz - ra + 4)
         res.extra.setdefault('initialiser tables', {})[tname] = {
             'original': [hx(oa), hx(oz), len(o_entries)], 'relink': [hx(ra), hx(rz), len(r_entries)],
             'relink only': [runtime_label(T, v) for p, v in extra], 'moved': moved}
@@ -1675,8 +1759,8 @@ def check_eh(rel, org, T, res):
                 owner, unit = ow[0], ow[1]
             pr = T.here(p)
             if pr is None:
-                why_not = why_not or ('F', 'the parent %s is not placed in the relink' % ow[0] if ow else
-                                      'its parent is runtime code at 0x%08x that no relink runtime function matches '
+                why_not = why_not or ('F', 'pruned: the parent %s is not placed in the relink' % ow[0] if ow else
+                                      'pruned: its parent is runtime code at 0x%08x that no relink runtime function matches '
                                       'by its code (the relink does not link that member)' % p)
                 continue
             owner = owner or runtime_label(T, pr)
@@ -1703,15 +1787,78 @@ def check_eh(rel, org, T, res):
         paired_r.add(fi_r)
         stats['paired'] += 1
         compare_funcinfo(rel, org, T, res, fi_o, st_o, fi_r, st_r, owner, unit, stats)
+        # a catch clause of another type: what can its function see thrown?
+        fo = funcinfo(org, fi_o)
+        row = next((T.listed(p) for p in parents if T.listed(p)), None)
+        for t in fo['tries']:
+            it = res.items.get(t['harr'])
+            if it and it['class'] == 'C' and it['severity'] == 'stop' and row:
+                if not hasattr(T, 'o_throw_sites'):
+                    T.o_throw_sites = throw_sites(org, T.orig(T.by_name['__CxxThrowException@8']))
+                seen = reachable_throws(org, T, row[0], row[1], T.o_throw_sites)
+                it['detail'] += '; its function reaches, by direct calls 4 deep, throws of %s' % (
+                    ', '.join('%s (in %s)' % (k, ', '.join(sorted(v)[:2])) for k, v in sorted(seen.items())) or 'none')
+                stats.setdefault('catch C reachable', {})[owner] = {k: sorted(v) for k, v in seen.items()}
     unpaired = [fi for fi in rs if fi not in paired_r]
     by_obj = collections.Counter()
+    twins = collections.Counter()
+    twin_examples = []
+    listed_names = {r[2]: r[0] for r in T.recipe_rows}
+    o_fi_of_parent = {}
+    for fi_o, v in os_.items():
+        for p in orefs.get(v[0][0], ()):
+            row = T.listed(p)
+            if row:
+                o_fi_of_parent[row[0]] = fi_o
     for fi in unpaired:
         st = rs[fi][0][0]
         parents = [p for p in rel.code_refs().get(st, ()) if not st <= p < rs[fi][0][1] + 9]
-        o = T.obj(parents[0]) if parents else None
         by_obj['runtime' if parents and T.runtime_object(parents[0]) else
                ('no original address (decomp-only or unlisted code)' if parents and T.orig(parents[0]) is None else
                 'other')] += 1
+        if not parents or T.runtime_object(parents[0]):
+            continue
+        w = T.syms.at(parents[0])
+        name = w['symbol'] if w else ''
+        m = re.search(r'FUN_([0-9a-f]{8})', name)
+        twin = listed_names.get(name)
+        if twin is None and m:
+            twin = int(m.group(1), 16)
+        kind = 'decomp-only code'
+        if twin is not None and twin in o_fi_of_parent:
+            fr, fo = funcinfo(rel, fi), funcinfo(org, o_fi_of_parent[twin])
+            same = (fr['max_state'], fr['ntry'], [t['ncatch'] for t in fr['tries']]) == (
+                fo['max_state'], fo['ntry'], [t['ncatch'] for t in fo['tries']])
+            kind = 'a second compile of a function the original has (%s EH shape)' % ('the same' if same else 'another')
+            if len(twin_examples) < 8:
+                twin_examples.append('%s in %s for 0x%08x' % (name, T.obj(parents[0]), twin))
+            fo_addr = o_fi_of_parent[twin]
+            old = res.items.get(fo_addr)
+            res.add(fo_addr, old['name'] if old else 'FuncInfo of 0x%08x' % twin, 'table', 'B',
+                    'the relink also places a second compile of this function, %s (%s), with its own FuncInfo at %s '
+                    '(%s EH shape): a duplicate record, layout debt for milestone 3; the copy T places: %s' % (
+                        name, T.obj(parents[0]), hx(fi), 'the same' if same else 'another',
+                        old['detail'] if old else 'not placed'), 'note', old['unit'] if old else None, orig_size=36,
+                    relink_addr=int(old['relink_addr'], 16) if old and old['relink_addr'] else None)
+        twins[kind] += 1
+    # where the original's try blocks and catch clauses are, against the relink's
+    acc = collections.Counter()
+    for fi_o in os_:
+        f = funcinfo(org, fi_o)
+        it = res.items.get(fi_o)
+        key = 'paired' if it and it['class'] != 'F' else 'not placed'
+        acc[('original', key, 'try blocks')] += f['ntry']
+        acc[('original', key, 'catch clauses')] += sum(len(t['handlers']) for t in f['tries'])
+    for fi in rs:
+        f = funcinfo(rel, fi)
+        key = 'paired' if fi in paired_r else 'no original counterpart'
+        acc[('relink', key, 'try blocks')] += f['ntry']
+        acc[('relink', key, 'catch clauses')] += sum(len(t['handlers']) for t in f['tries'])
+    shared = collections.Counter()
+    for fi_o in os_:
+        it = res.items.get(fi_o)
+        if it and it['class'] != 'F' and it.get('relink_addr'):
+            shared[it['relink_addr']] += 1
     res.extra['eh'] = {'original FuncInfos': len(os_), 'relink FuncInfos': len(rs), 'paired': stats['paired'],
                        'original\'s copies (globals.obj)': stats['copies'],
                        'not placed (F)': stats.get('not placed', 0), 'missing (D)': stats.get('missing', 0),
@@ -1719,7 +1866,14 @@ def check_eh(rel, org, T, res):
                        'funclet classes': dict(collections.Counter(v[0] for v in stats['funclets'].values())),
                        'catch types': {'%s/%s' % k: v for k, v in stats['catch types'].items()},
                        'catch blocks': dict(stats['catch blocks']),
-                       'relink FuncInfos with no original counterpart': dict(by_obj)}
+                       'relink FuncInfos with no original counterpart': dict(by_obj),
+                       'relink FuncInfos with no original counterpart, by parent': dict(twins),
+                       'second compiles, examples': twin_examples,
+                       'try blocks and catch clauses': {' / '.join(k): v for k, v in sorted(acc.items())},
+                       'catch clauses of another type, what their functions can see thrown':
+                           stats.get('catch C reachable', {}),
+                       'relink FuncInfos serving two or more original ones': sum(1 for v in shared.values() if v > 1),
+                       'original FuncInfos sharing a relink one': sum(v for v in shared.values() if v > 1)}
 
 
 def seh4_sites(side, handler4, prolog4):
@@ -1763,8 +1917,8 @@ def check_seh4(rel, org, T, res):
         ow = T.owner(s_o)
         owner = ow[0] if ow else (runtime_label(T, s_r) if s_r else hx(s_o))
         if s_r is None:
-            res.add(t_o, 'SEH4 scope table of %s' % owner, 'table', 'F', 'its function is not placed' if ow else
-                    'its function is runtime code that no relink runtime function matches by its code (the relink does '
+            res.add(t_o, 'SEH4 scope table of %s' % owner, 'table', 'F', 'pruned: its function is not placed' if ow else
+                    'pruned: its function is runtime code that no relink runtime function matches by its code (the relink does '
                     'not link that member)', 'note')
             n['F'] += 1
             continue
@@ -1856,6 +2010,61 @@ def check_function_ref(rel, org, T, res, vo, vr, label, unit):
     return cls, sev
 
 
+def reachable_throws(org, T, a, size, sites, depth=4):
+    """{thrown type name: [throwing function]} for the throw sites the code at original a (size bytes) reaches
+    through direct calls, depth calls deep: what a catch clause there can see, as far as static calls tell (calls
+    through pointers and vftables are not followed)."""
+    seen, out = set(), collections.defaultdict(set)
+    frontier = [(a, size)]
+    for d in range(depth + 1):
+        nxt = []
+        for f, n in frontier:
+            if f in seen:
+                continue
+            seen.add(f)
+            code = org.bytes(f, n)
+            i = 0
+            while i < n:
+                try:
+                    ln, br = x86_len.decode_one(code, i)
+                except x86_len.DecodeError:
+                    break
+                if code[i] == 0xe8 and br:
+                    t = f + i + ln + struct.unpack_from('<i', code, i + 1)[0]
+                    ti = sites.get(f + i)
+                    if f + i in sites and ti:
+                        name = org.cstr(ti['cts'][0]['ptype'] + 8) if ti['cts'] else '?'
+                        out[name].add(T.recipe_name(f) or T.listed(f + i) and T.listed(f + i)[2] or hx(f))
+                    elif org.in_text(t):
+                        row = T.listed(t)
+                        if row and row[0] == t:
+                            nxt.append((t, row[1]))
+                        elif RUNTIME_SPAN[0] <= t < RUNTIME_SPAN[1]:
+                            nxt.append((t, function_extent(org, t)))
+                i += ln
+        frontier = nxt
+    return out
+
+
+def function_extent(side, a, limit=0x800):
+    """The bytes of the function at a by linear sweep: up to the first return or jump no branch seen passes."""
+    i = reach = 0
+    while i < limit:
+        try:
+            n, br, c = insn_at(side, a + i)
+        except (x86_len.DecodeError, ValueError):
+            break
+        if br:
+            t = i + n + struct.unpack_from('<i' if br[1] == 4 else '<b', c, br[0])[0]
+            if i < t < limit:
+                reach = max(reach, t)
+        i += n
+        op = c[0]
+        if (op in (0xc3, 0xc2, 0xe9, 0xeb) or (op == 0xff and (c[1] >> 3) & 7 in (4, 5))) and reach < i:
+            break
+    return i
+
+
 def check_throws(rel, org, T, res):
     cxx_r = T.by_name['__CxxThrowException@8']
     o_sites, r_sites = throw_sites(org, T.orig(cxx_r)), throw_sites(rel, cxx_r)
@@ -1870,7 +2079,7 @@ def check_throws(rel, org, T, res):
             n['rethrow'] += 1
             continue
         if c_r is None:
-            res.add(ti_o['va'], 'ThrowInfo thrown by %s' % owner, 'table', 'F', 'the throwing function is not placed',
+            res.add(ti_o['va'], 'ThrowInfo thrown by %s' % owner, 'table', 'F', 'pruned: the throwing function is not placed',
                     'note', unit)
             n['F'] += 1
             continue
