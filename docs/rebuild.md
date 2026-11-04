@@ -15,7 +15,7 @@ source says nobody measured.
 | | |
 |---|---|
 | Works | The rebuild links with no unresolved symbol [unverified: `docs/link.md`]. It boots to the main menu, starts a new game in Goodsprings, walks among the town's actors, saves, quits with exit code 0, and loads that save after a relaunch, all without a debugger [unverified: `docs/plan.md`; `docs/link.md`, launches 42-73]. The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. |
-| Does not work yet | Not byte-identical to your executable (milestone 3), so nothing is at its original address. One crash while walking in five runs without a debugger (launch 62) [unverified: `docs/link.md`]. Every save of the rebuild carries extra change records (section 7) [unverified: `runtime.md`]. Part of the program still comes from your own executable at link time (the debt, section 1). |
+| Does not work yet | Not byte-identical to your executable (milestone 3), so nothing is at its original address. One crash while walking in five runs without a debugger (launch 62) [unverified: `docs/link.md`]. Every save of the snapshot's relink carried extra change records; link rule 1, merged since, is recorded as removing them (section 7) [unverified: `runtime.md`; the merge `1c4ec05`]. Seven casts test the wrong class (section 7). Part of the program still comes from your own executable at link time (the debt, section 1). |
 | For whom | Someone with Fallout: New Vegas 1.4.0.525 on Windows who wants the plain game rebuilt from source, to study the engine or to build changes on. Not for playing. Nothing here changes the game yet: spellcasting (Track B) comes later, as patches on top of this. |
 
 ## 1. What you get, and what you do not get
@@ -61,7 +61,10 @@ RTTI records (2,187 locators, 2,018 hierarchies, 2,018 base class arrays, 2,392 
 descriptors, 1,444 aliases at a short vftable and 51,142 initialiser slots [unverified:
 `docs/image_diff/linkrecords.md`, "Where the snapshot differs"]. On that snapshot `code.obj` places 1,384 islands,
 87,977 bytes of code, and `globals.obj` 3,454 islands, 1.85 MB [unverified: `docs/image_diff/bytes.md`, stages 1 and
-2]; the two files are 1,829,516 and 7,470,381 bytes, symbol tables included.
+2]; the two files are 1,829,516 and 7,470,381 bytes, symbol tables included. Link rules 1 and 2, merged since, move
+some of these counts again: rule 1 puts the original's 708-byte thread-local template in `globals.obj`, and rule 2 makes
+`globals.obj`'s copies the single owners of 2,925 vftables (most of them copies already), each beginning at its
+locator slot [unverified: their commit messages, `8ee593e` and `0c87301`].
 
 ## 2. Prerequisites
 
@@ -330,8 +333,9 @@ are in that report's "Files and how to repeat it": runs of each program, then `r
 structure with `fos_diff.py`. Each check writes `tools/out/image_diff_<method>.json`, addresses and names only.
 [unverified: every command, time and requirement in these tables is from that check's report.]
 
-A compile step that lays the eight checks side by side is in progress; its report, with the list of link rules, will
-live in [`docs/image_diff/compiled.md`](image_diff/compiled.md).
+A compile step lays the eight checks side by side; its report, with the list of link rules, is
+[`docs/image_diff/compiled.md`](image_diff/compiled.md) [unverified for its content: not re-checked for this
+revision].
 
 **The counts today** (each report on the snapshot of 2026-11-04, as it states them; the units differ between
 methods, so compare a row only with itself). The "after rules" column is for the same check run again once the link
@@ -394,11 +398,15 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   record, neither proven: `hkpBvTreeStreamAgent`'s destructor stores a 4-slot vftable where the original stores a
   14-slot one (`linkrecords.md`, "a hypothesis for the manager"; the runtime check measured that store 73 times in one
   Goodsprings play, 51 of them while walking, without a fault, `runtime.md`), and the split per-thread variables
-  (`pe.md`, "Launch 62, a hypothesis") [unverified: those reports].
-- **Extra change records in every save.** The relink records flag changes of placed references that the original
-  does not: 390 on a load-and-save of a save, 2,071 in a new Goodsprings save. The original still loads those saves.
-  The cause is traced: the per-thread "changes not allowed" word is written and read through different copies in the
-  relink [unverified: `docs/image_diff/runtime.md`, "Where the changed forms part"; launch 71].
+  (`pe.md`, "Launch 62, a hypothesis") [unverified: those reports]. Link rules merged since address both: rule 1 gives
+  every per-thread variable one storage, and with rule 2 the destructor installs the 14-slot copy [unverified: the
+  merges `1c4ec05` and `32e874d`]. Whether the crash is gone has not been measured.
+- **Extra change records in every save** (the snapshot's relink). The relink recorded flag changes of placed references
+  that the original does not: 390 on a load-and-save of a save, 2,071 in a new Goodsprings save. The original still
+  loads those saves. The cause is traced: the per-thread "changes not allowed" word was written and read through
+  different copies [unverified: `docs/image_diff/runtime.md`, "Where the changed forms part"; launch 71]. Link rule 1,
+  merged since, puts every per-thread variable in the original's 708-byte template, and its merge records the 390 extra
+  change forms as gone [unverified: the merge `1c4ec05`; the Goodsprings count after it is not stated].
 - **Casts to the wrong class in the relink.** Seven `dynamic_cast` sites in verified code test another class than the
   original's, because the decomp's symbols maps bind a class's descriptor name to another class's descriptor; read in
   the snapshot's linked bytes, each pushes the other class's descriptor. So, by the code: `BipedAnim::QueueBipedObjectLoads`
@@ -406,8 +414,9 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   load idle forms (an idle collection, a package event, a saved idle, an animated object's idle, the idle parent path)
   find none. `TESTopicInfo::InitItem` tests `ActorValueInfo` at both of its two sites, so a dialogue line's perk would
   resolve to NULL [all not measured in play]. The decomp-side fixes are drafted in `docs/upstream/02`, `05` and `06`.
-- **The open stops of the static checks** (section 5's counts; the rules for them will be in `compiled.md`) are being
-  worked by a link-rules session now, and the "after rules" column of section 5 is theirs to fill.
+- **The open stops of the static checks** (section 5's counts; the rules for them are in `compiled.md`) are being
+  worked by a link-rules session now, rules 1 and 2 merged so far, and the "after rules" column of section 5 is theirs
+  to fill.
 - **The debt** of section 1: code and data from your own executable.
 - **Tested on one machine only:** Windows 11, one GPU and driver (an NVIDIA GeForce RTX 3080 [unverified:
   `docs/link.md`, launch 12]), the Steam copy with ten plugins installed [unverified: `runtime.md`]. Other setups are

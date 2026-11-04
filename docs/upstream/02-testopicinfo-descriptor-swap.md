@@ -9,8 +9,11 @@
 `TESTopicInfo::InitItem` (`src/fallout_shared/testopicinfo.cpp`) resolves its perk-or-skill field with two
 `dynamic_cast`s, in the other order than the original's. To keep the bytes, the unit's symbols map binds each class's
 type-descriptor name to the other class's descriptor. The unit matches, but the map and the source are both
-inconsistent with the original's order. The byte-preserving fix swaps both. We found no change in behaviour: with each
-name bound to its own class, the function stores the same pointer in either order.
+inconsistent with the original's order. Whether that changes behaviour depends on how the objects are linked. Linked
+by name, the two tests swap places and the function stores the same pointer in either order. In a link that binds one
+cast site by the original's address and the other by name, as this project's does, the function tests
+`ActorValueInfo` twice and never `BGSPerk`, so a perk-linked topic info gets NULL. The byte-preserving fix swaps both
+the casts and the map entries, and removes the inconsistency either way.
 
 ## Where
 
@@ -54,7 +57,12 @@ other class and a map entry swapped to match cancel out, and the function matche
 
 ## The behavioural effect
 
-None found. The stored value does not depend on the order:
+It depends on how a program binds the two cast sites. `InitItem` is on the original's strict reachability walk, from
+the entry point and the initialiser tables, so it runs in the game [unverified: `reach.md`, whose stops are the places
+that walk reaches; `compiled.md`, a.].
+
+**Linked by name** (each descriptor name resolved to its own class's descriptor): order-insensitive. The stored value
+does not depend on the order:
 
 - The two classes are unrelated. In the original's RTTI (read in the image), `BGSPerk` and `ActorValueInfo` each have
   the bases `TESForm` (at offset 0), `TESFullName`, `TESDescription` and `TESIcon`, and neither has the other as a base.
@@ -65,13 +73,27 @@ None found. The stored value does not depend on the order:
 - The result goes into `m_pPerkSkillStat`, a `TESForm*` (`testopicinfo_topicinfo_TESTopicInfo.h:21`), and `TESForm` is
   the first base of both, so the pointer stored is the same in either order.
 
-What is wrong is what the source and the map say. A reader of the source is told the function tests `ActorValueInfo`
-first. Any tool that trusts the map's name-to-address pairs is told that ActorValueInfo's descriptor is at BGSPerk's
-address and the reverse; they are the only two bindings of these names that disagree with the image.
+In that case what is wrong is only what the source and the map say. A reader of the source is told the function tests
+`ActorValueInfo` first. Any tool that trusts the map's name-to-address pairs is told that ActorValueInfo's descriptor
+is at BGSPerk's address and the reverse; they are the only two bindings of these names that disagree with the image.
 
-This project's static checks rated the first site a stop by their rule ("verified code reaches another class's
-descriptor"): the rule, not an effect anyone observed in the decomp's code [unverified for the ratings: `reach.md`,
-`reloc.md` rule 2, `symbols.md` stop 11, `ghidra.md` rule `descriptor-by-address`].
+**Linked with some descriptor sites bound by the original's address and others by name**: a misfire. This project's
+relink binds the two sites differently. At `+0x374`, where the original tests `BGSPerk`, the reference stays on its
+name, `??_R0?AVActorValueInfo@@@8`, which units bind at two addresses, and reaches ActorValueInfo's descriptor. At
+`+0x3b1` the link rebinds the reference by the original's pointer, `0x0119a554`: ActorValueInfo's descriptor again.
+Read in the linked bytes of its snapshot, both sites push the same descriptor (relink `0x01104158`, name string
+`.?AVActorValueInfo@@`). So that program never tests `BGSPerk`, and a topic info linked to a perk gets
+`m_pPerkSkillStat` = NULL [derived from the linked bytes; not seen in play]. A link that bound both sites by the
+original's address would reproduce the original's order exactly.
+
+The project's static checks rated the first site a stop ("verified code reaches another class's descriptor")
+[unverified for the ratings: `reach.md`, `reloc.md` rule 2, `symbols.md` stop 11, `ghidra.md` rule
+`descriptor-by-address`]. For the decomp linked by name that is their rule, not an effect; for this project's relink it
+is the misfire above.
+
+**With the fix below**, each name is bound to its own class's descriptor at its own address, so binding a site by name
+and binding it by address give the same descriptor at both sites, and the inconsistency is gone either way [not
+measured: no relink was made with the fix].
 
 ## Suggested fix (byte-preserving)
 
@@ -124,9 +146,10 @@ original has `0x011861dc`. **Compiled and matched byte for byte with this change
   from their complete-object locators (`0x01110210` for BGSPerk, `0x01113c74` for ActorValueInfo).
 - Compiled for this draft: the fix above, in a throwaway clone at `87eb937`, with the exact compilers, against the
   plain image (the verdict above).
-- For the owner, not for the issue: this project's own relink is where a difference does show. In the snapshot it
-  links both sites to ActorValueInfo's descriptor (relink `0x01104158`, read in the linked bytes), so a topic info
-  tagged with a perk would get `m_pPerkSkillStat` = NULL there. That is this project's link binding one site by name
-  and the other by address, a matter for the link rules, not for the decomp. With the fix above, both ways of binding
-  name the same descriptor at each site [not measured: no relink was made with the fix].
-- From the project's reports, not re-checked: the stop ratings named above.
+- Checked in this project's snapshot relink: both sites push relink `0x01104158`, a descriptor whose name string is
+  `.?AVActorValueInfo@@` (the map names it `?typeinfo_BGSPerk@@3HB` of `actorvalue.obj`), and the source type at both
+  is TESForm's copy. The compile step's check of both images' bytes at every cast site found the same [unverified:
+  `docs/image_diff/compiled.md`, "The wrong-class casts: one mechanism"].
+- For the owner, not for the issue: which site the link binds by name and which by address is `tools/link.py`'s
+  doing, a matter for the link rules; the decomp's part is the inconsistent map and source.
+- From the project's reports, not re-checked: the stop ratings and `InitItem`'s reachability named above.

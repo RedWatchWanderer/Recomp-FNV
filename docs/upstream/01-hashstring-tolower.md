@@ -36,7 +36,7 @@ whose complete-object locator names the class `BSTCaseInsensitiveStringMap<char*
 vftable is installed by `BSMoviePlayer`'s constructor and destructor (`0x00ec20c0`, `0x00ec15e0`, by the recipe's
 names) and two helpers (`0x00ec1d30`, `0x00ec1ee0`). So `HashString` is the bucket function of a case-insensitive
 string map that `BSMoviePlayer` keeps. The hashes are not persisted and not compared with file data
-[unverified: the reading of this project's compile step, not traced for this draft].
+[unverified: `docs/image_diff/compiled.md`, "HashString's `_tolower`: R7, and its reach"; not traced for this draft].
 
 ## Why byte matching cannot see it
 
