@@ -54,6 +54,14 @@ def code_name(a):
     return '_fnv_code_%08x' % a
 
 
+PLACEHOLDER_PREFIX = '?fnvph_'
+
+
+def placeholder_name(a):
+    """The symbol of the placeholder at original address a (milestone 3, stage 3b1: INT3 where stage 3b2's code goes)."""
+    return '%s%08x@@' % (PLACEHOLDER_PREFIX, a)
+
+
 class CodeIslands:
     """resolve_code(v) -> (name, addend) when the link provides code at v another way, else None.
     resolve_data(v) -> (name, addend) for a data address (link.py makes one exist), or None (left as a raw dword)."""
@@ -188,7 +196,8 @@ class CodeIslands:
 
     def emit(self, path, init_table=None, thunks=(), placeholders=()):
         """placeholders: [(start, end, what)] of code stage 3b2 provides (link.py's placeholder_spans), each written as
-        INT3 of its size keyed at its original address: none of the image's bytes, no symbol, never reached."""
+        INT3 of its size keyed at its original address, with one public symbol ?fnvph_<address>@@ at its start that
+        the map, tools/layout_diff.py and the checks name it by: none of the image's bytes, never reached."""
         prog = self.prog
         w = CoffWriter()
         w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
@@ -196,7 +205,8 @@ class CodeIslands:
         self.placeholders = list(placeholders)
         for s, e, what in self.placeholders:
             align = (self.align_of(s) if self.align_of else None) or ISLAND_ALIGN
-            w.section('.text$%08x' % s, CODE_FLAGS | align_flag(align), bytearray(b'\xcc' * (e - s)), e - s)
+            number, _ = w.section('.text$%08x' % s, CODE_FLAGS | align_flag(align), bytearray(b'\xcc' * (e - s)), e - s)
+            w.symbol(placeholder_name(s), 0, number, 0x20, 2)
             stats['placeholders'] += 1
             stats['placeholder bytes'] += e - s
         isl = self.islands()

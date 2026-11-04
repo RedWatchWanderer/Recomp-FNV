@@ -57,7 +57,7 @@ tools/out/link.json and tools/out/code_islands.json (addresses and names only, g
 objects and everything generated from the image hold the game's bytes: never commit or share them.
 
 usage: python tools/link.py [--step baseline|duplicates|bindings|code|final] [--image <plain exe>]
-           [--objs C:/fnv-toolchain/obj] [--out-dir C:/fnv-toolchain/link] [--pdb] [--no-link] [--placeholders]
+           [--objs C:/fnv-toolchain/obj] [--out-dir C:/fnv-toolchain/link] [--pdb] [--no-link] [--no-placeholders]
 """
 import argparse
 import bisect
@@ -2267,6 +2267,8 @@ class Linker:
                                     stats['bound here'] += 1
                                     continue
                                 stats['a copy of a listed function or of a folded piece: bound to its owner'] += 1
+                                self.__dict__.setdefault('owner_rebinds', []).append((obj, sec.index, off, p, a, typ,
+                                                                                      None))
                         elif at == a and not self.unify(name, a):
                             if how == 'image' and self.short_of_item(name, a):
                                 obj.redirect[(sec.index, n)] = (obj.ext('_fnv_data_%08x' % a), 0)
@@ -2717,6 +2719,8 @@ class Linker:
             obj.redirect[(sec.index, n)] = (obj.ext(name), -field if t.name == tsec.name else 0)
             stats['compiler-generated, verified, a copy of the owner there: bound to the owner'] += 1
             self.rebound[(t.name, name)] += 1
+            # (recorded for the check at the site: the original's field at p reaches at, the owner's address)
+            self.__dict__.setdefault('owner_rebinds', []).append((obj, sec.index, off, p, at, typ, name))
             return
         c = self.canon(a, code_only=tsec.is_code, dry=True)
         if c is None:
@@ -3405,6 +3409,21 @@ class Linker:
                 out[-1][3] = False      # a provided piece ends the run
         return [(s, e, '+'.join(sorted(w))) for s, e, w, open_ in out]
 
+    def owner_rebind_rows(self):
+        """The references the owner rules rebound (bind_static's folded pieces, the copies rule of plan_bindings),
+        each with its original site and target and whether its piece stayed in the image, for the check at the site
+        (tools/layout_diff.py: the relink's field reaches the owner's address). Addresses and names only."""
+        rows = []
+        for obj, secn, off, p, at, typ, name in getattr(self, 'owner_rebinds', ()):
+            sec = obj.coff.sections[secn]
+            kept = secn not in obj.remove and off not in {sec.relocs[n][0] for n in obj.drop_rel.get(secn, ())}
+            if kept and secn in obj.splits:
+                kept = any(lo <= off < hi and key is not None for lo, hi, key, al in obj.splits[secn])
+            # (a reference from a piece whose own place is not verified has no original site: bound by its target)
+            rows.append(dict(site=hx(p) if p is not None else None, target=hx(at), type='rel32' if typ == REL32 else
+                             'dir32', code=sec.is_code, kept=kept, object=obj.rel, section=sec.name))
+        return rows
+
     def split_plan(self, obj, sec, stats):
         """The pieces of a kept associative code section (the EH funclets and handler stub of one parent, cut at its
         symbols as dead_pieces cuts it) when it cannot be keyed whole: [(start, end, its verified original address,
@@ -3756,10 +3775,11 @@ def write_res(img, path):
 MAP_LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
 
 
-def check_exe(exe, mapfile, original, removed, tls_names=None):
+def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=()):
     """What can be checked without running it: the headers and imports against the original's, the entry point,
-    the TLS template against the original's (its bytes, and every name in it at the original's offset), and that no
-    section the kept set removed is in the image (none of its symbols in the map, from its object)."""
+    the TLS template against the original's (its bytes, and every name in it at the original's offset), that no
+    section the kept set removed is in the image (none of its symbols in the map, from its object), and that nothing
+    reaches a placeholder (placeholder_references)."""
     from pe_info import Image, imports, tls
     out = collections.OrderedDict()
     new, old = Image(exe), Image(original)
@@ -3807,6 +3827,7 @@ def check_exe(exe, mapfile, original, removed, tls_names=None):
             off = sorted(n for n, a in placed.items() if symbols[n][0] - lo != a - olo)
             out['tls'].update(names_checked=len(placed), names_at_another_offset=len(off), examples=off[:5])
     out['rva0'] = rva0_references(new, symbols)
+    out['placeholders'] = placeholder_references(new, symbols, placeholders)
     for d in ('LOAD_CONFIG', 'RESOURCE', 'BASERELOC', 'TLS', 'DEBUG'):
         out['directory_' + d.lower()] = bool(new.dir(d)[0])
     # A section the kept set removed (IMAGE_SCN_LNK_REMOVE, relocations deleted) must not be in the image: under
@@ -3822,6 +3843,59 @@ def check_exe(exe, mapfile, original, removed, tls_names=None):
     out['removed_code_in_image'] = len(leaked.get('code', []))
     out['removed_sections_checked'] = dict(sections=len(removed), with_symbols=sum(1 for r in removed if r[2]))
     return out
+
+
+def placeholder_references(img, symbols, placeholders):
+    """Stage 3b1's placeholders (INT3 where stage 3b2's code goes, code.obj's ?fnvph_<address>@@) are never reached: no
+    base relocation's target and no rel32 call or jump target lies inside one. The rel32 fields come from decoding the
+    image's .text from each symbol the map places there to the next (tools/x86_len.py; a base relocation at an
+    instruction boundary is a jump table, where decoding stops, and so does an opcode it does not know)."""
+    from gen_code import placeholder_name
+    from x86_len import decode_one
+    if not placeholders:
+        return dict(placeholders=0, of=0, ok=True)
+    spans = sorted((symbols[placeholder_name(s)][0], symbols[placeholder_name(s)][0] + e - s)
+                   for s, e, what in placeholders if placeholder_name(s) in symbols)
+    starts = [x[0] for x in spans]
+
+    def inside(v):
+        i = bisect.bisect_right(starts, v) - 1
+        return i >= 0 and spans[i][0] <= v < spans[i][1]
+    base = img.base
+    rva, size = img.dir('BASERELOC')
+    end, sites = rva + size, []
+    while rva < end:
+        page, block = struct.unpack_from('<II', img.data, img.off(rva))
+        if block < 8:
+            break
+        sites += [base + page + (e & 0xfff) for e in struct.unpack_from('<%dH' % ((block - 8) // 2), img.data,
+                                                                          img.off(rva) + 8) if e >> 12 == 3]
+        rva += block
+    relocs = ['0x%08x' % s for s in sites if inside(struct.unpack_from('<I', img.data, img.off(s - base))[0])]
+    text = next(s for s in img.sections if s['name'] == '.text')
+    lo, n_text = base + text['rva'], min(text['vsize'], text['rawsize'])
+    raw = img.data[text['rawptr']:text['rawptr'] + n_text]
+    site_set = set(sites)
+    code = sorted({a for a, o in symbols.values() if lo <= a < lo + n_text and not inside(a)})
+    rel, decoded = [], 0
+    for a, b in zip(code, code[1:] + [lo + n_text]):
+        i = a - lo
+        while i < b - lo:
+            if lo + i in site_set:
+                break
+            try:
+                k, br = decode_one(raw, i)
+            except DecodeError:
+                break
+            if br and br[1] == 4:
+                f = i + br[0]
+                if inside(lo + i + k + int.from_bytes(raw[f:f + 4], 'little', signed=True)):
+                    rel.append('0x%08x' % (lo + i))
+            i += k
+            decoded += k
+    return dict(placeholders=len(spans), of=len(placeholders), base_relocations_into=len(relocs), rel32_into=len(rel),
+                bytes_decoded=decoded, examples=(relocs + rel)[:8],
+                ok=len(spans) == len(placeholders) and not relocs and not rel)
 
 
 def rva0_references(img, symbols):
@@ -3949,10 +4023,10 @@ def main():
     ap.add_argument('--no-original-rtti', action='store_true',
                     help="keep the decomp's RTTI hierarchies (to measure them with tools/rtti_classes.py)")
     ap.add_argument('--no-link', action='store_true', help='plan and write the inputs, do not run link.exe')
-    ap.add_argument('--placeholders', action='store_true',
-                    help='milestone 3, stage 3b1: INT3 placeholders keyed at the original addresses of the code stage 3b2 '
-                         'provides (the runtime, import thunks, NVAPI\'s stubs, DirectInput\'s data), so that every '
-                         'keyed piece sits at its original address plus K')
+    ap.add_argument('--no-placeholders', dest='placeholders', action='store_false',
+                    help='milestone 3, stage 3b1: leave out the INT3 placeholders keyed at the original addresses of the '
+                         'code stage 3b2 provides (the runtime, import thunks, NVAPI\'s stubs, DirectInput\'s data), which '
+                         'keep every keyed piece at its original address plus K (to measure their effect)')
     args = ap.parse_args()
     out_dir = os.path.abspath(args.out_dir)
     if os.path.normcase(out_dir).startswith(os.path.normcase(ROOT)):
@@ -4133,7 +4207,8 @@ def main():
                                 'tools/layout_diff.py. Addresses and names only; gitignored.',
                            keys=[dict(address=hx(a), align=al, object=rel, section=n, name=nm, bytes=size, kind=k)
                                  for a, al, rel, n, nm, size, k in L.key_rows],
-                           unkeyed=L.unkeyed_rows, splits=L.split_rows, duplicate_keys=L.key_dups), f, indent=0)
+                           unkeyed=L.unkeyed_rows, splits=L.split_rows, duplicate_keys=L.key_dups,
+                           owner_rebinds=L.owner_rebind_rows()), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
@@ -4203,11 +4278,15 @@ def main():
         if code == 0 and os.path.exists(exe):
             result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image,
                                          [L.removed_info[n] for n in sorted(getattr(L, 'removed_nodes', ()))],
-                                         L.tls_names)
+                                         L.tls_names, getattr(L.islands, 'placeholders', ()))
             if not result['checks']['rva0']['ok']:      # a gate: the image must not be run
                 gate_failed = True
                 L.log('link.py: GATE FAILED: references to RVA 0 outside the runtime\'s own (a name bound to a removed '
                       'definition?): %s' % json.dumps(result['checks']['rva0']))
+            if not result['checks']['placeholders']['ok']:     # a gate too: INT3 where stage 3b2's code goes
+                gate_failed = True
+                L.log('link.py: GATE FAILED: something reaches a placeholder: %s'
+                      % json.dumps(result['checks']['placeholders']))
             listed = [(obj.name_of(si), size, os.path.basename(obj.rel).lower())
                       for a, (obj, si, size) in L.code_owner.items()]
             with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:

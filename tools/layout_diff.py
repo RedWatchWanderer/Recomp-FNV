@@ -691,6 +691,7 @@ class Layout:
                                                     if len(between) > 3 else [])))
             runs.append(dict(start=a, end=a + n, delta=d, first=i, last=i))
         shifted = self.shifted_code(runs, pieces)
+        rebinds = self.owner_rebinds()
         # plain .text by what the map names there (the prefix K stands for)
         prefix = collections.Counter()
         if plain:
@@ -719,7 +720,7 @@ class Layout:
                     longest_runs=[dict(start=hx(r['start']), end=hx(r['end']), keys=r['last'] - r['first'] + 1,
                                        delta=r['delta'], delta_minus_k=r['delta'] - k) for r in longest],
                     run_spans=[[hx(r['start']), hx(r['end']), r['last'] - r['first'] + 1, r['delta'] - k] for r in runs],
-                    shifted_code=shifted, plain_text_by_source=dict(by_source.most_common()),
+                    shifted_code=shifted, owner_rebinds=rebinds, plain_text_by_source=dict(by_source.most_common()),
                     plain_text_members=dict(prefix.most_common()))
 
     def shifted_code(self, runs, pieces):
@@ -734,7 +735,8 @@ class Layout:
         Counts and addresses only."""
         from x86_len import decode_one, DecodeError
         out = collections.Counter()
-        first_diffs = []
+        first_diffs, pointer_diffs = [], []
+        sites_listed = collections.defaultdict(list)     # (original site, original target, relink target, its name)
         starts = [p[0] for p in pieces]
         o_img, n_img = self.orig, self.new
         ro, rn = sorted(self.relocs_orig), sorted(self.relocs_new)
@@ -793,21 +795,42 @@ class Layout:
                     if br and br[1] == 4:
                         f = i + br[0]
                         t = s + i + n + int.from_bytes(x[f:f + 4], 'little', signed=True)
+                        tn = s + d + i + n + int.from_bytes(y[f:f + 4], 'little', signed=True)
                         if not s <= t < e or in_held(t):
                             mask[f:f + 4] = b'\1\1\1\1'
-                            out['rel32 fields to outside the run' if not s <= t < e else
-                                'rel32 fields into a placeholder (stage 3b2)'] += 1
+                            if not s <= t < e:
+                                out['rel32 fields to outside the run'] += 1
+                            else:   # the original's target is stage 3b2's code: where the relink's goes instead
+                                out['rel32 fields into a placeholder (stage 3b2)'] += 1
+                                out['... of them bound in the relink to %s' % (
+                                    'plain .text (the runtime at the front, link.exe\'s import thunks)'
+                                    if any(lo_ <= tn < hi_ for lo_, hi_ in plain) else
+                                    "code.obj's runtime-name thunks" if any(lo_ <= tn < hi_ for lo_, hi_ in thunks)
+                                    else 'a placeholder (never)' if in_held(tn - d) else 'other code')] += 1
                         elif x[f:f + 4] != y[f:f + 4]:
-                            tn = s + d + i + n + int.from_bytes(y[f:f + 4], 'little', signed=True)
+                            where = None
                             if any(lo_ <= tn < hi_ for lo_, hi_ in thunks):
-                                mask[f:f + 4] = b'\1\1\1\1'
-                                out["rel32 fields through code.obj's runtime-name thunks (stage 3b2)"] += 1
+                                where = "rel32 fields through code.obj's runtime-name thunks (stage 3b2)"
                             elif any(lo_ <= tn < hi_ for lo_, hi_ in plain):
                                 # (a call the original makes to a listed import-thunk function, 0x00ee6dce say,
                                 # that the relink makes to link.exe's own import thunk, in plain .text)
+                                where = 'rel32 fields into plain .text where the original stays in the run (stage 3b2)'
+                            if where:
                                 mask[f:f + 4] = b'\1\1\1\1'
-                                out['rel32 fields into plain .text where the original stays in the run (stage 3b2)'] += 1
+                                out[where] += 1
+                                sites_listed[where].append([hx(s + i), hx(t), hx(tn), self.name_at(tn)])
                     i += n
+            # the code pointers among the relocated dwords: where the original's points into this run's code (not a
+            # placeholder), the relink's must point at the same place shifted by d
+            for v in sorted(sites_o & sites_n):
+                ov = int.from_bytes(x[v - s:v - s + 4], 'little')
+                nv = int.from_bytes(y[v - s:v - s + 4], 'little')
+                if s <= ov < e and not in_held(ov):
+                    out['code pointers in the run (relocated dwords into its code)'] += 1
+                    if nv - d != ov:
+                        out['code pointers in the run that point elsewhere'] += 1
+                        if len(pointer_diffs) < 20:
+                            pointer_diffs.append([hx(v), hx(ov), hx(nv), self.name_at(nv)])
             equal = sum(1 for a, b in zip(x, y) if a == b)
             out['bytes equal raw'] += equal
             differ = [i for i in range(e - s) if x[i] != y[i] and not mask[i]]
@@ -816,7 +839,50 @@ class Layout:
             if differ and len(first_diffs) < 20:
                 first_diffs.append(dict(run=[hx(s), hx(e)], delta=d, first_difference=hx(s + differ[0]),
                                         bytes=len(differ)))
-        return dict(out, examples=first_diffs)
+        return dict(out, examples=first_diffs, code_pointers_elsewhere=pointer_diffs, listed=dict(sites_listed))
+
+    def owner_rebinds(self):
+        """The references link.py's owner rules rebound (link_keys.json's owner_rebinds: a parent's handler push, an
+        EH table's funclet pointer, a call to a copy), checked at the site: in kept code, the relink's field (a dword, or
+        a rel32's target) reaches the relink's address of the original's target, by the keys; in data, counted by
+        whether the piece stayed. Counts and addresses only."""
+        rows = (self.load(getattr(self.args, 'keys', None)) or {}).get('owner_rebinds', [])
+        out = collections.Counter()
+        bad = []
+        img = self.new
+        for r in rows:
+            if not r['kept']:
+                out['in a piece that left the image (a copy)'] += 1
+                continue
+            if not r['code']:
+                out['in kept data (stage 3c1 places it)'] += 1
+                continue
+            if r['site'] is None:
+                out['in kept code at a site whose place is not verified (bound by its target)'] += 1
+                continue
+            site, target = int(r['site'], 16), int(r['target'], 16)
+            ns, nt = self.relink_of(site), self.relink_of(target)
+            if ns is None or nt is None:
+                out['in kept code, the site or the target not keyed'] += 1
+                bad.append([r['site'], r['target'], 'not keyed'])
+                continue
+            v, = struct.unpack_from('<I', img.data, img.off(ns - img.base))
+            got = (ns + 4 + (v - (1 << 32) if v >= 1 << 31 else v)) & 0xffffffff if r['type'] == 'rel32' else v
+            if got == nt:
+                out['in kept code, verified at the site'] += 1
+            else:
+                out['in kept code, reaching elsewhere'] += 1
+                if len(bad) < 20:
+                    bad.append([r['site'], r['target'], hx(got), self.name_at(got)])
+        return dict(out, rebound=len(rows), examples=bad)
+
+    def name_at(self, va):
+        """The relink map's name at or just before va (for listing a call site's target)."""
+        i = bisect.bisect_right(self.at_sorted, va) - 1
+        if i < 0:
+            return None
+        names = self.at[self.at_sorted[i]]
+        return '%s%s' % (names[0][0][:80], '' if self.at_sorted[i] == va else '+0x%x' % (va - self.at_sorted[i]))
 
     EH_PREFIXES = ('__unwindfunclet$', '__catch$', '__ehhandler$')
     EH_PARENT = re.compile(r'\.text\$x of (0x[0-9a-f]{8})')
@@ -1252,6 +1318,15 @@ def summary(r):
                                        sc.get('runs equal outside the masked fields', 0) + sc.get('runs equal raw', 0),
                                        sc.get('runs differing outside the masked fields', 0),
                                        sc.get('bytes not decoded', 0)))
+        lines.append('  rel32 into a placeholder, bound in the relink to: %s' % {
+            k.split(' to ', 1)[1]: v for k, v in sc.items() if k.startswith('... of them bound in the relink to')})
+        lines.append('  code pointers among the relocated dwords: %d into the run\'s code, %d of them pointing elsewhere'
+                     % (sc.get('code pointers in the run (relocated dwords into its code)', 0),
+                        sc.get('code pointers in the run that point elsewhere', 0)))
+        ob = kz.get('owner_rebinds') or {}
+        lines.append('  owner rules\' rebound references: %d; %s' % (ob.get('rebound', 0),
+                                                                    {k: v for k, v in ob.items()
+                                                                     if k not in ('rebound', 'examples')}))
         lines.append('  plain .text by source: %s' % kz['plain_text_by_source'])
     rt = r['runtime']
     lines.append('runtime: members %d original, %d relink (only original %d, only relink %d); sections %d, %d at the '
@@ -1304,6 +1379,8 @@ def main():
     ap.add_argument('--places', default=os.path.join(ROOT, 'tools', 'out', 'link_places.json'),
                     help="link.py's record of the kept sections' symbols at a known original address (stage 3a on); "
                          "none: the units' maps only, as for a relink of before 3a")
+    ap.add_argument('--keys', default=os.path.join(ROOT, 'tools', 'out', 'link_keys.json'),
+                    help="link.py's record of the keys, the split sections and the owner rules' rebound sites (stage 3b1)")
     ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
     ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'layout_diff.json'))
     ap.add_argument('--label', default=None)
