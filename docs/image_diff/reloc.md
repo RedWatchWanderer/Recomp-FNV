@@ -5,12 +5,15 @@
 
 ```
 python tools/image_diff/reloc.py --out-of-scope <main checkout>/tools/out/out_of_scope.json
-  -> tools/out/image_diff_reloc.json        the spec's items (148,580), gitignored
-  -> tools/out/image_diff_reloc_stats.json  every count below, the acceptance tests, the initialiser tables
+  -> tools/out/image_diff_reloc.json        the spec's items (148,580; with `rule` and `offsets`), gitignored
+  -> tools/out/image_diff_reloc_stats.json  every count below, the acceptance tests, the rule tables
 ```
 
 It reads only the snapshot (`C:/fnv-toolchain/image_diff/snapshot/`), the original image, `fnv_decomp/build/units.json`
-and the A1.3 inventory, takes 40 seconds, and writes addresses, sizes, counts and names only.
+and the A1.3 inventory, takes 40 seconds, and writes addresses, sizes, counts and names only. Requirements: Python 3.8
+(run with 3.8.2) and its standard library, no third-party package; it imports this repository's `tools/pe_info.py` (the
+PE parser) and `tools/x86_len.py` (instruction lengths and rel32 fields). Nothing was installed for it. The
+mechanisms below were read from the units' own objects (`C:/fnv-toolchain/obj`, unedited) with `tools/coff_lib.py`.
 
 ## The method, and why
 
@@ -31,7 +34,7 @@ Two kinds of address fields are in no `.reloc` table, and the method finds them 
   (a switch's jump table, which MSVC puts after the code), and decoding stops there.
 - **TLS offsets** (`mov eax,[edx+offset]` after `mov edx,[ecx+eax*4]`, eax the TLS index): the offset is relative to
   the `.tls` section. In code that loads `__tls_index`, a 4-byte window that differs and holds an offset into both TLS
-  templates is read as such a field.
+  templates is read as such a field, and the instruction says whether it reads or writes.
 
 **The translation T** (original address → relink address) comes from the names that carry an original address,
 because the map is the only statement of where the linker put things: the recipe's listed functions (`$fnv<address>`
@@ -52,12 +55,15 @@ translate is compared by content before it counts:
   the operand size of the instruction that reads it (`fld dword [x]`: 4; an indexed operand `[esi+table]` reads a
   table, so no element size), else the literal's name (`__real@`, a string through its terminator, a decorated
   scalar's type), else the gap to the next name, relocation target or relocated field. Two writable storages are never
-  a literal: they are two variables, whatever they hold now.
+  a literal: they are two variables, whatever they hold now (a string the decomp keeps writable, with the original's
+  bytes, is noted as a copy). An absolute read of other bytes is *another value*.
 - a *copy*: read-only data at another storage, compared through T over the original item's extent;
-- *code at another place*: code no name places (an adjustor thunk `sub ecx,0x3c; jmp f`, an unwind funclet), equal
-  through T over the original piece, where two empty functions (`ret`, or an empty frame and `ret`) count as equal
-  (`/OPT:ICF` folds empty functions differently in the two images);
-- a `cmp reg, offset x`: the code compares the address itself, so only the same storage matches.
+- *code at another place*: code no name places (an adjustor thunk `sub ecx,0x3c; jmp f`, an unwind funclet) or another
+  function with the same code (`/OPT:ICF` folds equal functions, and the two images fold differently), equal through T
+  over the original piece; two empty functions (`ret`, or an empty frame and `ret`) count as equal;
+- a `cmp reg, offset x`: the code compares the address itself, so only the same storage matches, or one past the end
+  of the same item (a loop's bound: `cmp esi, offset s_masks+0x10`). A `mov edi, offset x` before `rep movsd` writes
+  through it, so there x is an item's start and the end-of-item reading does not apply.
 
 **What the original's data holds**, read from the relocations alone: vftables (the dwords code installs with `mov
 dword ptr [mem], offset x`, plus the `??_7` names, ended by the next such store, so that two Havok classes compiled
@@ -69,8 +75,8 @@ tables. These are items with known sizes, and their bounds stop T from stretchin
 not name (a 20-byte locator copy followed by padding must not stand for the next locator).
 
 **Placement by references.** An item no name places is placed where the relink's own references to it point (the
-fields already compared vote for a start), in passes, since an unwind map is reached only from its function info and
-the function info only from the EH handler stub: 4,662 items, mostly EH tables, were placed this way.
+fields already compared vote for a start, data staying data and code code), in passes, since an unwind map is reached
+only from its function info and the function info only from the EH handler stub: 4,662 items, mostly EH tables.
 
 ## Stage 1, the gate: every listed function, field by field
 
@@ -78,9 +84,9 @@ the function info only from the EH handler stub: 4,662 items, mostly EH tables, 
 |---|---:|
 | listed addresses | 68,657 |
 | placed in the relink (by their own symbol 61,062, under another name for the address 4,743) | 65,805 |
-| not placed (link.md: 2,881 not reached) | 2,852 |
-| **identical through T** | **64,965** |
-| with a difference | 840 |
+| not placed (link.md: 2,881 not reached; see the corrections) | 2,852 |
+| **identical through T** | **64,968** |
+| with a difference | 837 |
 | with a jump table after the code / undecodable from an offset on | 769 / 1 |
 
 | fields | count |
@@ -88,13 +94,14 @@ the function info only from the EH handler stub: 4,662 items, mostly EH tables, 
 | rel32 translated / inside the function | 288,362 / 49,913 |
 | address translated | 179,355 |
 | literal equal (both read-only / relink copy writable / original writable) | 4,311 / 18 / 7 |
+| one past the end of the item before (`cmp` against a loop's bound) | 3 |
 | TLS offsets | 1,994 |
 | **bytes that differ outside address fields** | **0** |
 | **an address in one image, a number in the other** | **0** (the link's 88 added relocations and 10 restored numbers all check) |
-| not matching: another type descriptor 8, another writable storage 5, another value 3, compared by address 3, copies 8 | 27 |
+| not matching: another type descriptor 8, another writable storage 5, another value 3, copies 8 | 24 |
 
 The calibration the spec asks for: **0 differences outside address fields** over all placed listed functions, and
-every address field that does not match is a finding, each checked from the bytes (below). The same comparison over
+every address field that does not match is a finding, each checked from the bytes. The same comparison over
 `code.obj`'s 1,993 islands and the 2,205 EH pieces a name places (handler stubs, funclets): **all identical through T**.
 The runtime library sections are not compared: T has no names for the runtime's own data, so they would measure T,
 not the relink.
@@ -103,7 +110,7 @@ not the relink.
 
 150,165 original data fields in 30,222 items. Placed: 19,377 by a `globals.obj` island, 685 by a name, 4,662 by
 references; not placed 5,498 (EH tables of code no name places, RTTI records of classes the relink does not place).
-Fields: 113,424 translated, 2,496 literal equal, 4,791 code at another place equal through T. Every other address the
+Fields: 113,424 translated, 2,494 literal equal, 4,791 code at another place equal through T. Every other address the
 original's relocations point at in data (statics, strings, constants): 44,962 targets, each reached at one storage.
 **Identity**: of 100,148 original targets the translated fields reach, 406 are reached at two or more relink storages
 (358 code: a function placed twice; 41 read-only data; 7 writable).
@@ -115,118 +122,188 @@ library member), pre-terminators 2 of 3. **TLS callbacks**: none in either image
 
 ## Acceptance (the spec's tests, as this method measures them)
 
-1. *The four fixed stops*:
+1. *The four fixed stops* (3 of 4 OK as the spec states them):
    - `s_TaskletManager` 0x011f8270: **OK at 2,168 = 0x878 bytes**; its 2 code references reach one storage (0x0118a690)
      in an island that covers all of it. (`.bss` has no address fields: the size is the globals map's, not the
      relocations'.)
-   - hkpBvTreeStreamAgent's vftable 0x010ce838: **14 slots in both** (the `globals.obj` copy at 0x0105d468). Two new
-     things about it: its slot -1 is 0 in the relink where the original has a locator (one of the 205 below), and the
-     destructor `FUN_00d2eae0` (+0x5) still stores the unit's own static 4-slot copy (slot 4 another function, slot 5
-     zero, then `_fnv_unreachable`): the reference the launch-57 fix did not reach.
+   - hkpBvTreeStreamAgent's vftable 0x010ce838: **run 14 in both** (the `globals.obj` copy at 0x0105d468), but the item
+     is **D**: its slot -1 is 0 in the relink where the original has a locator (rule 5), and the destructor
+     `FUN_00d2eae0` (+0x5) still stores the unit's static 4-slot copy (rule 4; that function item is C).
    - the type descriptor 0x01183fd0: **one storage** (0x011099c0) for all 29 fields that reach it, all translated.
    - the vftable slots the original's code points at: the original's relocations name **14** such addresses (33
-     `call [slot]` instructions), all inside their vftables in the relink. link.md's 244 counts something else (not
-     addresses the original's relocations point at; 9 interior slots carry a unit's name).
+     `call [slot]` instructions), all inside their vftables in the relink (see the corrections for the 244).
 2. *The known debts*:
    - **146** vftables of the classes the link places have no locator at slot -1 (the work list's `no-rtti`: 146), D
      with severity debt; 268 vftables in all (the others are classes the link does not count as placed).
    - `_fnv_unreachable`: **110** relink fields hold it, all past the end of the original's item (a decomp vftable longer
-     than the original's), **none where the original has code** (link.md: 146 slots and 2 entries, some in pieces the
-     link prunes).
+     than the original's), **none where the original has code**.
    - imports: **9** the relink lacks, not 8: kernel32 `CreateFileW`, `GlobalMemoryStatus`; user32 `CallNextHookEx`,
      `EnumChildWindows`, `GetClassNameA`, `GetWindowTextA`, `SetWindowsHookExA`, `UnhookWindowsHookEx`; wsock32 #12.
      None added.
 3. *Calibration*: stage 1 above, 0 differences outside address fields.
-4. *Everything new*: below.
+4. *Everything new*: below, by the link rule that would fix it.
 
-## Findings, by class
+## Findings, by the link rule that would fix them
 
-Counts over the 148,580 items: OK 138,435; **A 1, B 1, C 1,308, D 485**, F 8,350 (not placed: 2,852 listed functions,
-5,498 data items). By severity: stop 1,095, debt 279, the rest notes. A suggested link rule per class, with one worked
-example each.
+Classes over the 148,580 items: OK 138,439; **A 1, B 1, C 1,304, D 485**, F 8,350 (not placed: 2,852 listed
+functions, 5,498 data items). Severity: stop 1,088, debt 279, the rest notes. Each JSON item with a finding carries
+`rule` (the rule of its most serious problem) and `offsets` (where in the item). Items per rule:
 
-### C, identity: 1,308 items (887 stop, 421 notes)
+| rule | stop | debt | note | whole-image count of what the rule changes |
+|---|---:|---:|---:|---|
+| 1 TLS layout | 818 | | | 1,994 TLS fields: 32 original offsets reached through 221 relink offsets |
+| 2 descriptor identity | 42 | | | 5 unit bindings of a descriptor name at another class's descriptor; 33 relink fields reach another class's |
+| 3 island binding | 5 | | | 3 fields bound as island + offset past the island's end |
+| 4 vftable identity | 3 | | | 18 references reach a storage shorter than the original's vftable (9 vftables) |
+| 5 vftable copies start at slot -1 | 208 | | | 208 vftables whose relink slot -1 is not the original's locator |
+| 6 statics keep the original's read-only bytes | 1 | | | 1 (PathBounds) |
+| debts (no RTTI, imports, initialisers) | | 279 | | |
+| identity of copies | 6 | | 400 | 406 targets reached at two or more storages |
+| other | 5 | | 24 | |
 
-- **TLS: one thread-local variable, many storages** (818 functions, stop). The 1,994 TLS fields reach 32 original
-  offsets through 221 relink offsets: each unit's code reads and writes its own copy of the decomp's TLS structure
-  (link.json: "TLS bound by name" 1,980). 21 offsets have 2 to 104 copies; 13 are written through one copy and read
-  through another (+0x268: 2 copies written, 102 only read, 331 functions); +0x2b4 starts at 0x3b in the original and
-  at 0 in 44 of its 51 copies; +0x29c starts at 3, +0x274 and +0x280 at 0xffffffff, 0 in the copies. And
-  `FUN_005aa350` (tesscript.cpp) reads and writes TLS offset 0x1b488, past the end of the relink's 0x1a040-byte
-  template: memory after each thread's TLS block.
-  *Worked example*: `FUN_00404f30` stores its argument at TLS +0x2b4 and `GetTlsField` (both effectitem.cpp) reads TLS
-  +0x2b4; in the relink the setter writes +0x2cd4 and the getter reads +0x2cd8.
-  *Rule*: give `.tls` the original's layout as `.bss` has it: one island with the original's 708-byte template (its
-  initial values), and every TLS field of verified code bound by the original's offset (the image's offset at that
-  spot) to island + offset. link.py already does this for 22 fields ("rebound (image, TLS)").
-- **Another class's type descriptor** (stop). In code: `InitItem@BGSIdleCollection`, `InitItem@TESObjectANIO`,
-  `TESIdleForm::BuildIdleParentPath`, `InitItem@PackageEventActionData` and `HighProcess::LoadGame` cast to
-  TESObjectANIO where the original casts to TESIdleForm; `BipedAnim::QueueBipedObjectLoads` and
-  `LowProcess::ResolvePackageTarget` to TESFaction for TESNPC; `TESTopicInfo::InitItem` to ActorValueInfo for BGSPerk.
-  In EH handler arrays (0x0116f668..0x01170760): **29 catch clauses** catch a decomp-private type
-  (`.?AVexception@std@fnv_00b05210@@`, `.?AUIdvException@@`, `.?AUExcQ@@` …) where the original catches
-  `std::exception`, so an exception thrown elsewhere passes them by. In RTTI records: 5 locators or base class
-  descriptors name another class's descriptor (`hkpSimpleClosestContactCollector` for `hkpConvexListAgent`, a
-  `NiTMapBase` for `NiTStringPointerMap`).
-  *Rule*: a reference whose original target is a type descriptor binds by that address (the image's pointer at the
-  spot) to the descriptor there, whatever name the unit uses (`redirect_descriptors` works from the unit's descriptor
-  names; these references name the descriptor of another class, or a variable such as `typeinfo_BGSPerk`); an EH table
-  whose catch types differ from the original's is replaced by the original's, as EH tables that compile differently
-  already are.
-- **Another variable** (stop). `??1FUN_00b824b0` (watershader.cpp) copies 480 bytes with `rep movsd` into
-  `DAT_011ff588`: the relink binds the destination as `_fnv_data_011ff580` + 8, which lands 16 bytes below the island
-  that holds 0x011ff588 (two islands contiguous in the original are not in the relink). `??1FUN_00bbc9c0`
-  (lighting30shader.cpp) uses the storage of 0x01201170 for 0x01201100; `FUN_00853de0` (bgssaveloadstructs.cpp) an
-  island offset 0xe0 bytes from the descriptor at 0x011a11fc; `FUN_00b861d0` (+0x1b0) and `FUN_00bbce70` (+0x149)
-  reach another writable storage too, and 3 EH or data tables point at one.
-  Writable addresses reached at two storages: `std::codecvt<char,char,int>::id` (libcpmt's and a `globals.obj` copy:
-  two facet ids), `__tls_index` (libcmt's and an object's never-written copy, read as 0, the right index by luck),
-  `magicQuad`, two strings in `.data`, a `const` static.
-  *Rule*: a pointer into an address that `globals.obj`'s islands cover binds to the island holding that address, never
-  to a name plus an offset across islands.
-- **Wrong constant** (stop): `FUN_0069be00` (PathBounds) loads 0.0 from an object's `.data` where the original loads
-  -FLT_MAX (`fld dword`, 3 fields); `FUN_00cd7850` indexes a byte table at `DAT_010cb442`+6 (zeros, past a 6-byte item)
-  where the original's table has bytes; `FUN_00c9e400`, `FUN_00d54610` and `FUN_00dd3210` compare a pointer with the
-  address of another storage (`cmp esi, offset x`). *Rule*: the literal rule for indexed operands and comparisons: a
-  reference kept as a literal must be read by a plain absolute operand; a table base or a compared address binds to
-  the original's.
-- **Notes** (421): code placed twice and both copies reached (358 targets), read-only constants defined by several
-  units (41), the zlib configuration table kept as the object's own copy (equal through T), and fields T cannot judge
-  (an unwind funclet or throw info whose relink target no name or reference places: 26 data fields).
+None of these functions is known to run in the 73 launches; W1 cannot tell which are live (W8's reach data crosses
+them), so every severity below is by evidence of what the code would read or call, not by observed use.
 
-### D, empty or trapped: 485 items (207 stop, 278 debt)
+### Rule 1: one storage per original TLS offset (818 functions, stop)
 
-- **205 vftables whose relink copy has 0 at slot -1** where the original has a complete-object locator (stop:
-  `typeid` or `dynamic_cast` on such an object reads a null locator). They are the vftables the decomp declares as
-  plain data (`?DAT_01011d68@@3HA`, `kVtbl_ExtraDataList`, `_g_vtblAgent`): `globals.obj` copies them from slot 0, and
-  the 4 bytes before belong to whatever precedes. 4 more hold another item's code pointer at slot -1 (C).
-  *Worked example*: 0x01011d68, the vftable of an alchemyitem.cpp class: in the original slot -1 points at the locator
-  0x01101f38; the relink's copy at 0x00fd8488 has 0 there, and the locator itself is in no relink item.
-  *Rule*: a vftable copied for the link starts at its slot -1 when the original has a locator there, and the locator
-  (with its hierarchy) comes with it, as option A gives every placed class.
-- **146 + 122 classes compiled without RTTI** (debt): no locator in either image. Flagged because the spec lists them;
-  the relink matches the original there.
-- **9 imports** and **1 initialiser** (`wclog`) the relink does not have (debt; the imports' callers are not reached).
-- 1 RTTI base class array with zeros where the original has 3 descriptor pointers (`NiTMapBase`, at 0x0113d500), 1
-  data item with 0 for an address (stop).
+*The rule*: give `.tls` the original's layout and initial bytes (one island holding the original's 708-byte template),
+and bind every TLS field (SECREL) of verified code by the original's offset at that spot to island + offset, as the
+layout rule does for `.bss` and the external-COMDAT rule for statics. link.py does this today for 22 fields ("rebound
+(image, TLS)"); the other 1,980 are "TLS bound by name".
 
-### A, extent: 1 item
+*Whole image*: 1,994 TLS fields in 831 functions reach 32 original offsets through 221 relink offsets; 21 offsets have
+2 to 104 copies (818 functions read or write a split offset, or the offset past the template). The full mapping
+(original offset → relink offsets, with fields, reads, writes and functions per copy) is in the stats file under
+`rules`.
 
-`FUN_00cb7920` (bstreenode_o2_variant.cpp) +0x47, +0x66, +0x72 stores three Havok vftables (0x01030bf4 a 56-slot run,
-0x01030b0c, 0x01066c5c) as three consecutive dwords of one static array: each agrees with the original for slot 0
-only. (`FUN_00d2eae0`'s 4-of-14 copy is the same kind; that item is C, its worse class.) *Rule*: the launch-57 rule
-for vftables the decomp declares as plain data, extended to statics and to every reference whose original target is
-a vftable start: it binds to the original's copy.
+| original offset | copies | written through one copy, read through another (writers) | readers that never see it |
+|---|---:|---|---:|
+| +0x008 | 4 | `ResetTlsBufferIfListMatches`, `FUN_0040fa40`, `ResetTlsBufferIfStale` | 2 functions |
+| +0x010 | 4 | `FUN_0040f7d0`, `ResetTlsBufferIfListMatches`, `FUN_0040fa40` | 2 |
+| +0x25c | 2 | `SetTlsFlag` (FUN_00441290) | 1 |
+| +0x25d | 2 | `FUN_005516a0` | 1 |
+| +0x260 | 3 | `FUN_00441780`, `FUN_004417c0` | 1 |
+| +0x264 | 3 | `FUN_00441780`, `FUN_0047b200`, `FUN_004417c0` | 1 |
+| +0x268 | 104 | `FUN_0059c010`, `FUN_0059c170`, `FUN_0059c230` …, `ScriptCompileAndRun` (FUN_005ac400) | 237 functions, 102 copies |
+| +0x26c | 2 | `SetTlsInt` | 1 |
+| +0x288 | 4 | `GetNthRefByIndex` (FUN_005ac4f0), `FUN_005ae270`, `FUN_005ae2e0` | 1 |
+| +0x294 | 6 | `FUN_004623f0`, `SetFlag4` (FUN_00843c10), `FUN_00849c00` | 3 |
+| +0x29c | 2 | `FUN_0043c3f0` | 1 |
+| +0x2bc | 4 | `FUN_00873200`, `DispatchBatchRenderer`, `AccumulateRenderPasses`, `FUN_00b660d0` | 2 |
+| +0x2c0 | 3 | `FUN_004f0020`, `FUN_00c81890`, `SetTlsValueAndReset` | 3 |
 
-### B, content: 1 item
+*Initial values* (the template the loader copies for every thread): 7 offsets have copies that start with another
+value than the original's: **+0x2b4** (0x3b in the original; 44 of its 51 copies start at 0; 444 functions use it with
+the save/set/restore pattern), +0x29c (3; both copies 0), +0x274 and +0x280 (0xffffffff; 1 and 2 copies 0), +0x25d,
++0x298, and +0x288, whose copy for `FUN_005aa350` (tesscript.cpp) is at offset 0x1b488, **past the end of the
+relink's 0x1a040-byte template**: that function reads and writes memory after every thread's TLS block.
 
-The C++ initialiser table: `iosptrs` and `locale0` run at slots 13 and 17 of 17,741 where the original has 6 and
-17,718 (link.md, Hazards: known). No rule needed unless an initialiser's order matters.
+*Worked example*: `FUN_00404f30` stores its argument at TLS +0x2b4 and `GetTlsField` (both effectitem.cpp) reads TLS
++0x2b4; in the relink the setter writes +0x2cd4 and the getter reads +0x2cd8.
 
-### F, reach: 8,350 items (notes)
+### Rule 2: a descriptor name stands only for a descriptor carrying it (42 items, stop)
 
-2,852 listed functions the relink does not place, and 5,498 data items no name or reference places: EH tables of code
-no name places, RTTI records and descriptors of classes the relink does not place. W8's domain.
+*The rule*: bind a reference whose original target is a type descriptor to the descriptor at that address (the
+image's pointer at the spot), whatever name the unit uses; refuse a unit binding that places a descriptor name where
+the original's descriptor carries another class.
+
+*Whole image* (every unit's binding of a `??_R0…@8` name, compared with the `.?A…` string of the original's descriptor
+at the bound address): 381 bindings; 265 carry the original's name, 111 differ only by `struct` for `class` (harmless
+since `redirect_descriptors`), **5 name another class**:
+
+| name | bound at (the original's descriptor there) | by | the same name elsewhere |
+|---|---|---|---|
+| `??_R0?AVTESObjectANIO@@@8` | 0x01186a18 (`.?AVTESIdleForm@@`) | highprocess.cpp, bgsidlecollection.cpp, packageeventaction.cpp | 1 unit at 0x01186244 |
+| `??_R0?AVTESFaction@@@8` | 0x01183a1c (`.?AVTESNPC@@`) | lowprocess.cpp, bipedanim.cpp | 4 units at 0x01184704 |
+| `??_R0?AVActorValueInfo@@@8` | 0x011861dc (`.?AVBGSPerk@@`) | testopicinfo.cpp | 1 unit at 0x0119a554 |
+| `??_R0?AVBGSPerk@@@8` | 0x0119a554 (`.?AVActorValueInfo@@`) | testopicinfo.cpp (the two names swapped) | 4 units at 0x011861dc |
+| `??_R0?AVTESFaction@TESDataHandlerTypes@@@8` | 0x01184704 (`.?AVTESFaction@@`) | tesdatahandler.cpp (a namespace the decomp invented) | none |
+
+*Mechanism*: the matcher checks the address only, so `dynamic_cast<TESObjectANIO*>` compiled where the original casts
+to TESIdleForm matches byte for byte. Each of the first four names is bound to two addresses by different units;
+`redirect_descriptors` leaves a name bound at several addresses alone (link.md: "there are none"), so link.exe
+resolves it to the one definition, the right class for the other units and the wrong one here. 33 relink fields reach
+another class's descriptor: **8 casts** (`InitItem@BGSIdleCollection`, `InitItem@TESObjectANIO`,
+`TESIdleForm::BuildIdleParentPath`, `InitItem@PackageEventActionData`, `HighProcess::LoadGame` cast to TESObjectANIO
+for TESIdleForm; `BipedAnim::QueueBipedObjectLoads`, `LowProcess::ResolvePackageTarget` to TESFaction for TESNPC;
+`TESTopicInfo::InitItem` to ActorValueInfo for BGSPerk), **29 EH catch clauses** (handler arrays 0x0116f668..
+0x01170760, functions 0x00b044a0..0x00b0cb10) that catch the decomp's private types (`.?AVexception@std@fnv_00b05210@@`,
+`.?AUIdvException@@`, `.?AUExcQ@@`, `ExceptionB07` …) where the original catches `std::exception`, so an exception
+thrown elsewhere passes them by (with the 2 try-block maps that point at two of those handler arrays), and **3 RTTI
+records of 2 classes** (`hkpSimpleClosestContactCollector` for `hkpConvexListAgent`, a `NiTMapBase` for
+`NiTStringPointerMap`; 3 more records of those hierarchies differ as a consequence, listed under other).
+
+### Rule 3: a reference binds to the island that holds its address (5 items, stop)
+
+*The rule*: a reference binds to the `globals.obj` island that contains its original address (at a boundary, the
+island that starts there), never to an island below it plus an offset past that island's end.
+
+*Whole image*: 3 distinct fields are bound as island + an offset at or past the island's size, in 5 functions
+(`??1FUN_00b824b0`, `FUN_00b861d0`, `??1FUN_00bbc9c0`, `FUN_00bbce70`, `FUN_00cd7850`):
+
+| function | the unit's relocation (object) | the original's target | bound as | the relink reads |
+|---|---|---|---|---|
+| `??1FUN_00b824b0` (watershader.cpp) +0x169, `mov edi` before `rep movsd` of 480 bytes | `g_akPixelConstantsB824B0 + 0x10` (map 0x011ff578) | 0x011ff588, the start of island 0x011ff588+7028 | island 0x011ff548+60, offset 64 | 16 bytes below `DAT_011ff588` |
+| `??1FUN_00bbc9c0` (lighting30shader.cpp) +0x17f | `shaderConstants + 0x10` (map 0x012010f0) | 0x01201100, in no island | island 0x011ff588+7028, offset 7032 | the storage of 0x01201170 |
+| `FUN_00cd7850` (hkpcollidetriangleutil) +0x1b6, `movsx ecx, byte [esi+table]` | `DAT_010cb440 + 8` (map 0x010cb440) | 0x010cb448, a byte table in no island | island 0x010cb438+16, offset 16 | zeros |
+
+*Mechanism*: COFF resolves symbol + addend linearly. The name is placed in an island whose extent ends before name +
+addend, so the field lands past the island's end, in whatever the relink placed after it. The other two cases the
+manager named are not this rule: PathBounds's -FLT_MAX read as 0.0 is rule 6, and the three `cmp` against an address
+(`FUN_00c9e400` `cmp esi, offset s_masks+0x10`, `FUN_00d54610`, `FUN_00dd3210`) are loop bounds one past the end of the
+same item in both images: consistent, not findings.
+
+### Rule 4: every reference to a vftable address reaches the copy with the original's extent (3 items, stop)
+
+*The rule*: when a copy with the original's extent exists for a vftable address, every reference to any storage
+standing for that address binds to that copy (identity by address, as `redirect_descriptors` does for descriptors).
+
+*Whole image*: 18 references reach a storage shorter than the original's vftable, at 9 vftables:
+
+| vftable | original slots | reached storage (slots) | references | mechanism |
+|---|---:|---|---:|---|
+| 0x010ce838 (hkpBvTreeStreamAgent) | 14 | 0x00fba400 (4, then another function, 0, traps) | 1 | the static `_g_vtblAgent` in hkpbvtreestreamagent.obj, stored by the destructor `FUN_00d2eae0` (its `_g_vtblBase` at +0x49, a static too, equals the original's 1-slot base vftable) |
+| 0x01030bf4, 0x01030b0c, 0x01066c5c (bstreenode) | 56 each | 0x00f9fd70/74/78 (3, 2, 1) | 3 | three adjacent statics `_g_vtblShape`, `_g_vtblSphereRep`, `_g_vtblMultiSphere` of bstreenode_o2_variant.obj, one slot each, stored by `FUN_00cb7920` |
+| 0x010d7bb8 (SpawnedBase) | 10 | 0x00fb3c10 (3) | 1 | `??_7SpawnedBase@@6B@` is defined by two units for two classes; one owner per name gave niintersector.obj's to hkpmoppshapemediator's `InitFromSource` |
+| 0x0102f13c | 6 | two 1-slot storages | 10 | a unit names the address `$SG5957`: the decomp writes this vftable as a literal |
+| 0x0102e46c, 0x0104e3e8, 0x010701c4 | 1, 2, 18 | 0, 1, 0 slots | 3 | shorter storages, mechanism not examined |
+
+The launch-57 rule (vftables the decomp declares as plain data) works on names; a static is resolved inside its own
+object ("bound here"), so the statics' references kept the units' short arrays.
+
+### Rule 5: a vftable copy starts at its locator slot (208 vftables, stop)
+
+The vftables the decomp declares as plain data (`?DAT_01011d68@@3HA`, `kVtbl_ExtraDataList`, `_g_vtblAgent` …) are
+copied into `globals.obj` from slot 0, so the 4 bytes before belong to whatever precedes: 0 in 205, another item's
+pointer in 3, where the original has a complete-object locator. `typeid` or `dynamic_cast` on such an object reads a
+null or foreign locator. *Rule*: a vftable copied for the link starts at slot -1 when the original has a locator
+there, and the locator (with its hierarchy) comes with it, as option A gives every placed class. *Example*: 0x01011d68
+(alchemyitem.cpp): slot -1 points at the locator 0x01101f38 in the original; the relink's copy at 0x00fd8488 has 0
+there, and the locator is in no relink item.
+
+### Rule 6: a static keeps the original's read-only bytes (1 item, stop)
+
+`FUN_0069be00` (PathBounds) reads `_NEG_INFINITY_69B`, a static of blk_00680000_od.obj (map 0x01015f5c) in its own
+`.data`, 0.0, where the original reads the constant -FLT_MAX (`fld dword`, 3 fields). The rule "at an address of the
+original's read-only data a definition is kept only when its bytes are the original's" (link.md, 21) covers external
+definitions; a static with other bytes stays. *Rule*: apply it to statics too.
+
+### Debts (279 items)
+
+The 268 classes compiled without RTTI (146 of them placed classes), the 9 imports, and 2 initialiser-table entries
+(`wclog` not run; `iosptrs` and `locale0` at another position): known, recorded, no rule needed.
+
+### Identity of copies and other findings
+
+- **Notes** (400): 358 functions placed twice with both copies reached (the same code), 41 read-only constants
+  defined by several units, a writable string table pointing at the units' own strings with the original's bytes.
+- **Stop** (6): writable addresses reached at two storages: `std::codecvt<char,char,int>::id` (libcpmt's and a
+  `globals.obj` copy: two locale facet ids), `__tls_index` (libcmt's and an object's never-written copy, read as 0,
+  the right index by luck), `magicQuad`, two strings in `.data`, a `const` static.
+- **Other stops** (5): `FUN_00853de0` (bgssaveloadstructs.cpp) uses `DAT_011a11fc - 0xfa0` with the unit's map binding
+  the name to 0x011a219c; the relink lands 0xe0 below the descriptor at 0x011a11fc (bind by the image's pointer, rule 3's
+  general form); 3 RTTI records of the hierarchies rule 2 lists; one data item with 0 where the original has an
+  address (0x011ac04a).
 
 ## What this method cannot see
 
@@ -238,5 +315,18 @@ no name places, RTTI records and descriptors of classes the relink does not plac
   funclets, throw infos); they are listed as notes.
 - **Runtime library code** is not compared (T has no names for the runtime's data); code `code.obj` copies from the
   image is (1,993 items, all identical through T).
+- **Liveness**: whether a function runs. W8's reach data says which of the stops above are on a path.
 - **The 146 no-RTTI classes** are flagged from the original's relocations (no locator pointer at slot -1), not as a
   difference: both images lack it.
+
+## Corrections to the other docs
+
+| where | says | measured here |
+|---|---|---|
+| link.md, Checks: "Reached" | 65,774 of 68,655 listed functions in the image (2,881 not) | 65,805 of 68,657 listed addresses placed (by their own symbol or another unit's name for the address), 2,852 not; link.md counts reached functions, this counts placements in the map |
+| link.md, Checks: "Imports" and Hazards | 272 against 280; kernel32 adds `GetFullPathNameW` | 271 against 280: 9 missing (`CreateFileW`, `GlobalMemoryStatus`, 6 user32, wsock32 #12), none added |
+| spec, acceptance 2 | 8 missing imports | 9 |
+| link.md, Hazards: "Traps" | 146 vftable slots and 2 table entries point at `_fnv_unreachable` | 110 relink fields hold it in the image, all past the end of the original's item (the rest are in pieces the link prunes) |
+| spec, acceptance 1; link.md, launch 63 | 244 vftable slots the original's code points at | 14 addresses by the original's `.reloc` (33 `call [slot]` instructions); 9 addresses inside vftable runs carry a unit's name |
+| link.md, Hazards: "TLS" | every object's TLS block is a copy, "the binding sends every access to one of them. Harmless" | 1,994 TLS fields reach 32 original offsets through 221 copies; 13 offsets written through one copy and read through another; 7 offsets with other initial values; one field past the template (rule 1) |
+| link.md, RTTI hierarchies, the descriptor rule | "A name placed at several addresses, or where the original has no descriptor, would be left alone: there are none" | 4 descriptor names are bound at two addresses, one of them another class's descriptor (`TESObjectANIO`, `TESFaction`, `ActorValueInfo`, `BGSPerk`), and their references reach the wrong class (rule 2) |
