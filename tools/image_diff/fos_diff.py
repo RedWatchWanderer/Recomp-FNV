@@ -33,9 +33,11 @@ import os
 import struct
 import sys
 
-# A change form's type is the save's own index (what the writer's FNV_GetFormType returns), not the form's type ID:
-# in a Goodsprings save type 1 holds 2,036 records and 720 KB (placed references), type 2 818 records and 303 KB
-# (actors). The indices are reported as numbers.
+# A change form's type is the save's own index (what the writer's FNV_GetFormType returns), not the form's type ID.
+# Matched against FalloutNV.esm (a record's 3-byte reference is a 1-based index into the first form ID array; bit 23
+# marks a created form), type 0 holds placed objects (REFR), 1 placed NPCs (ACHR, the player's among them), 2 placed
+# creatures (ACRE), 7 cells, 8 dialogue responses (INFO), 10 NPCs (the player's base). The indices are reported as
+# numbers.
 
 
 class Bad(Exception):

@@ -65,6 +65,7 @@ OWNER_SAVES = probe.OWNER_SAVES_COPY
 
 INIT_START_MENU, FRAME, INIT_LOADING_MENU, LOADING_MENU_DTOR, SAVE, CENTER_ON_CELL = (
     '0x007cb7d0', '0x0086e650', '0x007890e0', '0x007887a0', '0x008503b0', '0x0093db60')
+NOTIFY_FORM_CHANGED = '0x0084a690'      # BGSSaveLoadGame::NotifyFormIDChanged(TESForm*, FormChangeMask, bool)
 # p2 is a chain: the loading menu built (InitLoadingMenu), then its destructor, then the next frame. The destructor
 # alone is no marker: the same function runs when `coc` tears down the main menu, 2 s before the load ends (measured)
 LOADED = ('arm', LOADING_MENU_DTOR, ('arm', FRAME, ('dump', 'p2')))
@@ -232,6 +233,45 @@ def ranges_of(img, names=('.rdata', '.data', '.tls', 'CONST')):
             if s['name'] in names]
 
 
+class LDT_ENTRY(ctypes.Structure):
+    _fields_ = [('LimitLow', wt.WORD), ('BaseLow', wt.WORD), ('BaseMid', ctypes.c_ubyte), ('Flags1', ctypes.c_ubyte),
+                ('Flags2', ctypes.c_ubyte), ('BaseHi', ctypes.c_ubyte)]
+
+
+k32.Wow64GetThreadSelectorEntry.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(LDT_ENTRY)]
+WOW64_CONTEXT_SEGMENTS = 0x00010004
+
+# The thread-local save-load flag word (bit 0: changes disallowed on this thread). The original's six users all read
+# and write TLS offset 0x294; in the relink each unit has its own copy of the decomp's TLS block, so the setter
+# (SetThreadAllowChanges, 0x004623f0) writes +0xc07c and the getter (GetThreadAllowChanges, 0x00462480, which
+# ShouldSaveForm asks) reads +0x12074. __tls_index is at 0x0126fd98 in the original and 0x0115346c in the relink.
+TLS_INDEX = {'original': 0x0126fd98, 'relink': 0x0115346c}
+TLS_FLAG_WORDS = {'original': [('tls+0x294', 0x294)],
+                  'relink': [('setter tls+0xc07c', 0xc07c), ('getter tls+0x12074', 0x12074)]}
+
+
+def tls_block(hproc, pid, ctx, relink):
+    """The TLS block of the thread stopped at ctx (found by its stack pointer), through its 32-bit TEB."""
+    for tid in probe.threads_of(pid):
+        c = probe.get_context(tid, probe.WOW64_CONTEXT_CONTROL_INTEGER | WOW64_CONTEXT_SEGMENTS)
+        if not c or c.Esp != ctx.Esp or c.Eip != ctx.Eip:
+            continue
+        h = k32.OpenThread(0x0008 | 0x0040, False, tid)
+        if not h:
+            return None
+        try:
+            e = LDT_ENTRY()
+            if not k32.Wow64GetThreadSelectorEntry(h, c.SegFs, ctypes.byref(e)):
+                return None
+            teb = e.BaseLow | e.BaseMid << 16 | e.BaseHi << 24
+        finally:
+            k32.CloseHandle(h)
+        array = probe.dword(hproc, teb + 0x2c)
+        index = probe.dword(hproc, TLS_INDEX['relink' if relink else 'original'])
+        return probe.dword(hproc, array + 4 * index) if array and index is not None else None
+    return None
+
+
 # ---- a run: the probe, with our points ---------------------------------------------------------------------------
 
 class Run:
@@ -241,7 +281,8 @@ class Run:
 
     def __init__(self, folder, image, actions):
         self.folder, self.image, self.spec_actions = folder, image, actions
-        self.at, self.dumps, self.log = {}, [], []
+        self.at, self.dumps, self.log, self.form_log = {}, [], [], []
+        self.form_ids = collections.Counter()           # every NotifyFormIDChanged's form ID: the read is checked
 
     def install(self):
         self._run, self._snapshot = probe.run, probe.snapshot
@@ -267,6 +308,9 @@ class Run:
         return self._run(*a)
 
     def snapshot(self, hproc, ctx, syms, text, dumps, chain=8):
+        point = self.at.get(ctx.Eip - 1)
+        if point and point['action'][0] == 'formcall':   # a filtered trace: most calls are other forms
+            return self.formcall(hproc, ctx, syms, text, dumps, point)
         out = self._snapshot(hproc, ctx, syms, text, dumps, chain)
         for a in (ctx.Eip - 1, ctx.Eip):               # after an INT3 the thread's Eip is one past it
             point = self.at.get(a)
@@ -277,6 +321,36 @@ class Run:
                 except Exception as e:                  # a failed dump must not take the probe's run down
                     self.note('at %s: %s: %s' % (point['spec'], type(e).__name__, e))
                 break
+        return out
+
+    def formcall(self, hproc, ctx, syms, text, dumps, point):
+        """BGSSaveLoadGame::NotifyFormIDChanged(form, flags, force) entered: for the one form followed, the call
+        chain and the calling thread's save-load flag word read where each side's code keeps it (TLS_FLAG_WORDS);
+        other calls return a bare record at once."""
+        self.formcalls = getattr(self, 'formcalls', 0) + 1
+        form = probe.dword(hproc, ctx.Esp + 4) or 0
+        fid = probe.dword(hproc, form + 0xc) if form else None
+        bare = dict(eip=None, registers={}, stack=[], pointed={}, caller=None, at_ecx=[], deref={})
+        self.form_ids[fid] += 1
+        if fid != point['action'][1]:
+            return bare
+        out = self._snapshot(hproc, ctx, syms, text, dumps, 12)
+        flags = probe.dword(hproc, ctx.Esp + 8)
+        force = (probe.read(hproc, ctx.Esp + 12, 1) or b'\0')[0]
+        words = {}
+        block = tls_block(hproc, self.pi.dwProcessId, ctx, self.syms.relink)
+        for name, off in TLS_FLAG_WORDS['relink' if self.syms.relink else 'original']:
+            words[name] = probe.dword(hproc, block + off) if block else None
+        self.note('NotifyFormIDChanged(form %08x, flags 0x%x, force %d) [call %d]: thread flag word %s; from %s' % (
+            fid, flags or 0, force, self.formcalls,
+            ', '.join('%s 0x%x' % (k, v) if v is not None else '%s ?' % k for k, v in words.items()),
+            ' < '.join((c['symbol'] or c['address'])[:60] for c in out.get('chain', [])[:6])))
+        self.form_log.append(dict(t=round(time.time() - self.t0, 2), form='0x%08x' % fid, flags=flags, force=force,
+                                  words=words, chain=[c['symbol'] or c['address'] for c in out.get('chain', [])[:12]]))
+        # ShouldSaveForm's answer: al where NotifyFormIDChanged resumes after the call (+0x18, movzx edx, al); the
+        # same code in both images, so the address is this image's entry + 0x18
+        self.arm(hproc, '0x%08x' % (ctx.Eip - 1 + 0x18), ('answer', fid, len(self.form_log) - 1),
+                 'ShouldSaveForm\'s answer for %08x' % fid, here=True)
         return out
 
     def perform(self, hproc, ctx, a, point, record):
@@ -302,6 +376,15 @@ class Run:
             ret = probe.dword(hproc, ctx.Esp)
             self.arm(hproc, '0x%08x' % ret, point['action'][2], 'return of %s(%r)' % (point['spec'], name), here=True,
                      needs_save=point['action'][1], entry=a)
+        elif kind == 'answer':                          # back in NotifyFormIDChanged: whose call, and the answer
+            form = probe.dword(hproc, ctx.Ebp + 8) or 0
+            fid = probe.dword(hproc, form + 0xc) if form else None
+            entry = self.form_log[point['action'][2]]
+            entry.update(should_save=ctx.Eax & 0xff, answer_form='0x%08x' % fid if fid is not None else None)
+            self.note('ShouldSaveForm(%s) answered %d (the frame\'s form: %s)' % (
+                entry['form'], ctx.Eax & 0xff, entry['answer_form']))
+            point['fired'] = False                      # one-shot in the probe; the table entry may be armed again
+            del self.at[a]
 
     def arm(self, hproc, spec, action, why, here=False, **extra):
         """A one-hit trace point at spec (an original address; here=True: an address of this image)."""
@@ -395,8 +478,12 @@ def cmd_run(a):
         argv += ['--place-save', src]                   # the probe copies it into the run's own folder
     for x in a.probe_arg:                               # extra probe options for this run (--trace 0x009fea2a)
         argv += x.split(' ', 1)
+    actions = dict(mode['actions'])
+    if a.follow_form:                                   # every NotifyFormIDChanged, filtered to this form
+        actions[NOTIFY_FORM_CHANGED] = ('formcall', int(a.follow_form, 16))
+        argv += ['--trace', NOTIFY_FORM_CHANGED, '--hits', '5000000']
     probe.GLOBALS_MAP = GLOBALS_MAP                     # the snapshot's globals map (no tools/out in a worktree)
-    r = Run(folder, a.image, mode['actions'])
+    r = Run(folder, a.image, actions)
     r.install()
     old = sys.argv
     sys.argv = argv
@@ -411,7 +498,10 @@ def cmd_run(a):
     files = report.get('your_files') or {}
     bad = [n for n, v in files.items() if not v.get('equal')]
     summary = dict(label=a.label, image=a.image, mode=a.mode, exe=exe, owner_save=a.owner_save, dumps=r.dumps,
-                   log=r.log, outcome=report.get('outcome', {}).get('kind'), your_files_equal=not bad and bool(files),
+                   log=r.log, form_calls=getattr(r, 'formcalls', 0), form_log=r.form_log,
+                   form_ids_seen=len(r.form_ids), form_ids_top=['0x%08x %d' % (k or 0, n) for k, n in
+                                                                r.form_ids.most_common(8)],
+                   outcome=report.get('outcome', {}).get('kind'), your_files_equal=not bad and bool(files),
                    saves_folder=report.get('saves_folder'), saves=report.get('saves'), play_failed=next(
                        (s.get('failed') for s in report.get('play') or [] if s.get('failed')), None))
     with open(os.path.join(folder, 'run.json'), 'w', encoding='utf-8') as f:
@@ -1540,6 +1630,9 @@ def main():
     r.add_argument('--owner-save', help='for --mode owner: the file name of one of your saves in %s' % OWNER_SAVES)
     r.add_argument('--probe-arg', action='append', default=[], metavar='"OPTION VALUE"',
                    help='an extra option for the probe, e.g. "--trace 0x009fea2a" (repeatable)')
+    r.add_argument('--follow-form', metavar='FORMID',
+                   help='record every NotifyFormIDChanged call for this form (hex), with its chain, the thread\'s '
+                        'save-load flag word as each program\'s code reads and writes it, and ShouldSaveForm\'s answer')
     m = sub.add_parser('mask', help='the noise mask of two runs of one program at one point')
     m.add_argument('--point', default='p1')
     m.add_argument('--image', choices=('original', 'relink'), default='original')
