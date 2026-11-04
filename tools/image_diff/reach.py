@@ -46,6 +46,7 @@ SNAPSHOT = r'C:/fnv-toolchain/image_diff/snapshot'
 IMAGE = r'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'
 UNITS = os.path.join(ROOT, 'fnv_decomp', 'build', 'units.json')
 OUT = os.path.join(ROOT, 'tools', 'out', 'image_diff_reach.json')
+GHIDRA_EXPORT = r'C:/fnv-toolchain/ghidra_relink/export/original'    # W3's analysis of the original (VS compiler)
 DATA_SECTIONS = ('.rdata', '.data', '.tls', 'CONST')
 DINPUT = (0x00ee6e60, 0x00ee81e0)       # dinput8.lib's c_dfDI* data formats, in the original's .text (findings 11)
 BRANCH_KINDS = {1: 'call rel32', 2: 'jmp rel32', 3: 'jmp rel8', 4: 'jcc rel32', 5: 'jcc rel8', 6: 'loop rel8'}
@@ -188,11 +189,37 @@ class Items:
 # ---------------------------------------------------------------------------------------------------------------
 # The original
 
+def load_ghidra_export(folder):
+    """W3's export of the original analysed with the compiler set to Visual Studio (functions.tsv, coverage.tsv,
+    refs.tsv under C:/fnv-toolchain/ghidra_relink/export/original), in the shape of A1.3's ghidra_functions.json."""
+    functions = []
+    with open(os.path.join(folder, 'functions.tsv'), encoding='utf-8') as f:
+        for line in f:
+            p = line.rstrip('\n').split('\t')
+            if len(p) < 6:
+                continue
+            ranges = [r.split('-') for r in p[5].split(';') if '-' in r]
+            lo = min(int(a, 16) for a, b in ranges) if ranges else int(p[0], 16)
+            hi = max(int(b, 16) for a, b in ranges) if ranges else int(p[0], 16) + 1
+            functions.append(dict(entry='0x' + p[0], size=int(p[1]), min='0x%08x' % lo, max='0x%08x' % (hi - 1),
+                                  ranges=int(p[2]), name=p[4], namespace=None))
+    coverage = []
+    kinds = {'c': 'code', 'd': 'data', 'u': 'undefined'}
+    with open(os.path.join(folder, 'coverage.tsv'), encoding='utf-8') as f:
+        for line in f:
+            p = line.rstrip('\n').split('\t')
+            if len(p) >= 3:
+                coverage.append(['0x' + p[0], '0x' + p[1], kinds.get(p[2], p[2])])
+    return dict(functions=functions, coverage=coverage, folder=folder)
+
+
 class Original:
-    def __init__(self, image, cache, snapshot, fine=True):
+    def __init__(self, image, cache, snapshot, fine=True, ghidra_export=None, ghidra_refs=False):
         self.cache = cache
         self.snapshot = snapshot
         self.fine = fine                # data items also end at every relocation target (the spec's extent)
+        self.ghidra_export = ghidra_export
+        self.ghidra_refs = ghidra_refs  # add Ghidra's memory references (refs.tsv) as edges
         t0 = time.time()
         self.pe = PE(image, original=True)
         log('original: %d base relocations' % len(self.pe.relocs))
@@ -201,8 +228,13 @@ class Original:
             self.units = json.load(f)['units']
         with open(tools_out('out_of_scope.json'), encoding='utf-8') as f:
             self.inventory = json.load(f)
-        with open(tools_out('ghidra_functions.json'), encoding='utf-8') as f:
-            self.ghidra = json.load(f)
+        if self.ghidra_export:
+            self.ghidra = load_ghidra_export(self.ghidra_export)
+            self.ghidra_source_tag = 'vs%d' % len(self.ghidra['functions'])
+        else:
+            with open(tools_out('ghidra_functions.json'), encoding='utf-8') as f:
+                self.ghidra = json.load(f)
+            self.ghidra_source_tag = 'a13'
         summ = self.inventory['summary']
         self.entry = int(summ['win_main_crt_startup'], 16)
         self.init_tables = {k: (int(v[0], 16), int(v[1], 16)) for k, v in summ['init_tables'].items()}
@@ -257,7 +289,8 @@ class Original:
     # -- decoding --------------------------------------------------------------------------------------------------
     def decode(self):
         """Every relative branch of .text: (site, target, kind). Cached: it takes minutes of pure Python."""
-        path = os.path.join(self.cache, 'reach_branches_%d_%d.bin' % (os.path.getsize(self.pe.path), len(self.code_items)))
+        path = os.path.join(self.cache, 'reach_branches_%d_%d_%s.bin' % (
+            os.path.getsize(self.pe.path), len(self.code_items), self.ghidra_source_tag))
         if os.path.exists(path):
             with open(path, 'rb') as f:
                 n = struct.unpack('<I', f.read(4))[0]
@@ -631,6 +664,27 @@ class Original:
             if t < 0:
                 self.outside += 1
             add(s, t, site, how)
+        # Ghidra's own memory references (W3's export): what its analysis knows that the relocations and branches
+        # do not (computed jumps and calls, references through data flow); counted, and added as edges on request
+        self.ghidra_ref_stats = collections.Counter()
+        refs = os.path.join(self.ghidra_export, 'refs.tsv') if self.ghidra_export else None
+        if refs and os.path.exists(refs):
+            names = {'c': 'call', 'C': 'computed call', 'j': 'jump', 'J': 'computed jump', 'r': 'read', 'w': 'write',
+                     'x': 'read+write', 'd': 'address taken'}
+            with open(refs, encoding='utf-8') as f:
+                for line in f:
+                    p = line.split('\t')
+                    if len(p) < 3:
+                        continue
+                    frm, to = int(p[0], 16), int(p[1], 16)
+                    s, t = at(frm), at(to)
+                    if s < 0 or t < 0 or s == t:
+                        continue
+                    known = out[s] is not None and t in out[s]
+                    kind = names.get(p[2], p[2])
+                    self.ghidra_ref_stats[('known' if known else 'new', kind)] += 1
+                    if not known and self.ghidra_refs:
+                        add(s, t, frm, 'Ghidra: ' + kind)
         self.out = out
         self.edge_raw = raw
         self.edge_counts = uniq
@@ -1336,6 +1390,11 @@ class Compare:
         return extent
 
     def same_data(self, T, t2, n):
+        # equal bytes stand for the same item only where nothing writes them: in a writable section two zero-filled
+        # variables are equal and still two storages
+        s = self.o.pe.section(T)
+        if s is None or s[3] != '.rdata':
+            return False
         n = max(1, min(n, 64))
         ob, rb = self.o.pe.bytes_at(T, n), self.r.pe.bytes_at(t2, n)
         if len(ob) != n or len(rb) != n:
@@ -1498,6 +1557,19 @@ class Report:
         self.rows = []
         self.frontiers = collections.Counter()
         t0 = time.time()
+        # the built objects' nonzero addends (tools/image_diff/reach_records.py): which differing data references
+        # keep the original's symbol + addend
+        self.addend_recs, self.addend_counts = {}, {}
+        try:
+            import reach_records
+            res = reach_records.addends(o, r)
+            self.addend_counts = res['counts']
+            self.addend_recs = {int(x['site'], 16): x for x in res['other']}
+        except Exception as e:                          # the objects are the user's build; without them, skip
+            log('addend records not read: %s' % e)
+        self.addend_by_function = collections.defaultdict(list)
+        for x in self.addend_recs.values():
+            self.addend_by_function[int(x['function'], 16)].append(x)
         self.inittab_rows()             # first: it finds the runtime's initialisers by their bytes
         self.code_rows()
         self.table_rows()
@@ -1610,13 +1682,33 @@ class Report:
             return row[4]
         return None
 
-    def add(self, i, cls, detail, severity, relink_addr=None, relink_size=None, orig=None, kind=None, name=None):
+    def add(self, i, cls, detail, severity, relink_addr=None, relink_size=None, orig=None, kind=None, name=None,
+            extra=None):
         row = self.it.rows[i]
         a = orig if orig is not None else (int(row[3], 16) if row[2] == 'vftable' else row[0])
         self.rows.append(dict(orig=hx(a), name=name or self.name_of(i), kind=kind or SPEC_KIND.get(row[2], 'data'),
                               unit=self.unit_of(i), orig_size=row[1] - (a if row[2] == 'vftable' else row[0]),
                               relink_addr=hx(relink_addr) if relink_addr is not None else None,
-                              relink_size=relink_size, **{'class': cls}, detail=detail, severity=severity))
+                              relink_size=relink_size, **{'class': cls}, detail=detail, severity=severity,
+                              **(extra or {})))
+
+    def root_live(self, i):
+        """The gate's keys for an F item: `root`, the kind of reference by which the original's walk reaches it
+        (entry or inittab: it is that root's own target; vftable or table: a slot; direct: a call, a jump or an
+        address in code), and `live`, true when the strict walk from the entry point and the initialiser tables
+        reaches it, false when only a vftable or table root does."""
+        o, it = self.o, self.it
+        live = bool(o.strict[i])
+        chain = o.path(i)
+        if len(chain) <= 1:
+            kind = o.root_list[o.reach[i][0]][0] if o.reach[i] else ''
+            root = ('entry' if kind == 'entry' else 'inittab' if kind.startswith('initialiser') else
+                    'vftable' if kind == 'vftable slot' else 'table' if kind == 'table slot' else 'direct')
+        else:
+            src = it.rows[chain[-2][0]][2]
+            root = ('vftable' if src == 'vftable' else 'inittab' if src == 'inittab' else
+                    'direct' if src in CODE_KINDS else 'table')
+        return dict(root=root, live=live)
 
     def where(self, i):
         """'strict' when the original's walk from its entry point and initialiser tables reaches item i."""
@@ -1692,15 +1784,35 @@ class Report:
                 par, head, cls = self.frontier(i)
                 self.f_row(i, w, par, head, cls)
                 continue
-            # present: the worst of its references
-            worst, ex, n = 'OK', None, 0
+            # present: the worst of its references, and every place of it where the built object's symbol + addend
+            # reaches an original address the relink has no storage for (reach_records.py; the edge comparison reads
+            # one place per pair of items)
+            worst, ex, n, ex_T = 'OK', None, 0, None
+            for rec in self.addend_by_function.get(row[0], ()):
+                if 'no storage' in rec.get('why', ''):
+                    j = it.at(int(rec['original_field'], 16))
+                    if j >= 0 and RANK['A'] > RANK.get(worst, 0) and here is not None:
+                        site = int(rec['site'], 16)
+                        worst, ex_T = 'A', int(rec['original_field'], 16)
+                        ex = (site, j, ('A', "the relink has no storage at the original's %s: %s %+d is kept and "
+                              "lands past the end of that symbol's globals.obj storage" % (
+                                  rec['original_field'], rec['symbol'], rec['addend']),
+                              r.pe.u32(here + site - row[0])))
+                    n += 1
             for j, (site, how) in (o.out[i] or {}).items():
                 e = c.edge_class.get((i, j))
                 if e is None or e[0] == 'OK':
                     continue
+                rec = self.addend_recs.get(site)
+                if rec and e[0] == 'C' and 'biased base' in rec.get('why', ''):
+                    continue                    # symbol + addend kept: an indexed base outside the symbol, in both
+                if rec and e[0] == 'C' and 'no storage' in rec.get('why', ''):
+                    e = ('A', "the relink has no storage at the original's %s: %s %+d is kept and lands in the next "
+                         "storage" % (rec['original_field'], rec['symbol'], rec['addend']), e[2])
+                    c.edge_class[(i, j)] = e
                 n += 1
                 if RANK.get(e[0], 1) > RANK.get(worst, 0):
-                    worst, ex = e[0], (site, j, e)
+                    worst, ex, ex_T = e[0], (site, j, e), None
             if worst == 'OK':
                 self.add(i, 'OK', 'the same references (%s)' % c.how.get(i, 'object copy'), 'note', here,
                          row[1] - row[0])
@@ -1714,8 +1826,9 @@ class Report:
                     if at:
                         binds = '; units bind %s to %s' % (nm, ', '.join(hx(x) for x in at[:4]))
                         break
+            T = ex_T if ex_T is not None else (c.orig_target(*o.out[i][j]) if j in (o.out[i] or {}) else it.rows[j][0])
             self.add(i, cls, '%d reference(s) differ; e.g. at %s the original reaches %s (%s), the relink %s %s: %s%s' % (
-                n, hx(site), hx(c.orig_target(*o.out[i][j]) or it.rows[j][0]), (self.name_of(j) or '')[:60],
+                n, hx(site), hx(T or it.rows[j][0]), (self.name_of(j) or '')[:60],
                 hx(t2 or 0), (r.name_at(t2) or '')[:60] if t2 else '', why, binds), sev, here, row[1] - row[0])
 
     def severity(self, cls, why, w):
@@ -1735,16 +1848,16 @@ class Report:
         if thunk:
             self.frontiers['import thunk listed as a function'] += 1
             self.add(i, 'F', 'an import thunk; the relink calls its import library thunk for the same import '
-                     '(reached by %s)' % root, 'note')
+                     '(reached by %s)' % root, 'note', extra=self.root_live(i))
             return
         if w == 'slot':
             self.frontiers['reached only as a %s nothing reachable stores' % root.split(' 0x')[0]] += 1
             self.add(i, 'F', 'reached only by %s; the original has no strict path to it, the relink lacks it' % root,
-                     'note')
+                     'note', extra=self.root_live(i))
             return
         if par is None:
             self.frontiers['root absent'] += 1
-            self.add(i, 'F', 'reached by %s; %s' % (root, cls), 'note')
+            self.add(i, 'F', 'reached by %s; %s' % (root, cls), 'note', extra=self.root_live(i))
             return
         h, site, how = head
         prow = it.rows[par]
@@ -1757,7 +1870,7 @@ class Report:
         self.frontiers[key] += 1
         self.add(i, 'F', 'reached by %s; the walk leaves the relink at %s %s (%s) -> %s by %s: %s %s' % (
             root, prow[2], hx(prow[0] if prow[2] != 'vftable' else int(prow[3], 16)), (self.name_of(par) or '')[:50],
-            hx(it.rows[h][0]), how, kl, why), sev)
+            hx(it.rows[h][0]), how, kl, why), sev, extra=self.root_live(i))
 
     def table_rows(self):
         """Vftables and tables (data holding code pointers) the original reaches: their relink copies."""
@@ -1791,7 +1904,7 @@ class Report:
                     continue                    # a table only data reaches, with no relink copy found: not judged
                 self.add(i, 'F', 'no relink copy found%s' % (
                     '; stored by %d mapped item(s), e.g. %s' % (len(stored), hx(it.rows[stored[0]][0])) if stored else ''),
-                    'stop' if (stored and w == 'strict') else 'note', kind=kind)
+                    'stop' if (stored and w == 'strict') else 'note', kind=kind, extra=self.root_live(i))
                 continue
             worst, detail, sev, raddr = 'OK', None, 'note', copies[0] + (v - row[0])
             for cc in copies:
@@ -1855,8 +1968,10 @@ class Report:
                 if key in rel:
                     self.add(i, 'OK', 'imported by the relink', 'note', kind='iat', name=name, orig=a)
                 elif w == 'dead':
-                    self.add(i, 'OK', 'not imported by the relink; only code the original cannot reach uses it',
-                             'note', kind='iat', name=name, orig=a)
+                    callers = sorted({hx(it.rows[s][0]) + ' ' + (self.name_of(s) or '')[:40]
+                                      for s, site, how in (o.inn[i] or [])})
+                    self.add(i, 'OK', 'dead in both: not imported by the relink; the original uses it only from code '
+                             'it cannot reach: %s' % ', '.join(callers[:4]), 'note', kind='iat', name=name, orig=a)
                 else:
                     self.add(i, 'D', 'not imported by the relink; reached in the original (%s)' % self.root_text(i),
                              'stop' if w == 'strict' else 'note', kind='iat', name=name, orig=a)
@@ -1951,13 +2066,22 @@ def main():
                     help='where the decoded branches are cached (scratch; gitignored under tools/out)')
     ap.add_argument('--coarse', action='store_true', help='data items end at names only, not at every relocation '
                     'target (an over-approximation of what data reaches; for comparison)')
+    ap.add_argument('--ghidra-export', default=GHIDRA_EXPORT if os.path.isdir(GHIDRA_EXPORT) else None,
+                    help="W3's export of the original analysed as Visual Studio code (default when present; "
+                    "'none' for A1.3's ghidra_functions.json)")
+    ap.add_argument('--ghidra-refs', action='store_true', help="also add Ghidra's memory references (refs.tsv) "
+                    'that the relocations and the decoded branches do not give as edges')
     ap.add_argument('--out', default=OUT)
     args = ap.parse_args()
-    o = Original(args.image, args.cache, args.snapshot, fine=not args.coarse)
+    export = None if args.ghidra_export in (None, 'none') else args.ghidra_export
+    o = Original(args.image, args.cache, args.snapshot, fine=not args.coarse, ghidra_export=export,
+                 ghidra_refs=args.ghidra_refs)
     o.walk()
-    graph = dict(decode=o.decode_stats, references=dict(o.edge_raw), item_edges=dict(o.edge_counts),
-                 roots=dict(o.root_counts), not_roots=dict(o.not_roots), funcinfos=o.funcinfos,
-                 scope_tables=len(o.scope_tables), pointers_to_no_item=o.outside, **o.stats())
+    graph = dict(ghidra=export or 'A1.3 tools/out/ghidra_functions.json', decode=o.decode_stats,
+                 references=dict(o.edge_raw), item_edges=dict(o.edge_counts), roots=dict(o.root_counts),
+                 not_roots=dict(o.not_roots), funcinfos=o.funcinfos, scope_tables=len(o.scope_tables),
+                 pointers_to_no_item=o.outside,
+                 ghidra_references={' '.join(k): v for k, v in sorted(o.ghidra_ref_stats.items())}, **o.stats())
     r = Relink(args.snapshot, o)
     gate = stage1(o, r)
     print(json.dumps(dict(graph=graph, gate=gate), indent=1))

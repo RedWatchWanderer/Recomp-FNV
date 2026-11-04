@@ -6,12 +6,42 @@ SHA-256 b25039b4..., your plain image 826949ea....) Tool: `tools/image_diff/reac
 
 ```
 python tools/image_diff/reach.py --stage 1      # the original's graph and the gate numbers (about 20 s)
-python tools/image_diff/reach.py                # + the comparison and the JSON (about 40 s)
+python tools/image_diff/reach.py                # + the comparison and the JSON (about 50 s)
+python tools/image_diff/reach_records.py        # the records of two mechanisms over the whole image (about 15 s)
 ```
 
-It reads the snapshot (`C:/fnv-toolchain/image_diff/snapshot/`), your plain image, `fnv_decomp/build/units.json` and,
-from the main checkout's `tools/out/`, the A1.3 inventory (`out_of_scope.json`) and the Ghidra export
-(`ghidra_functions.json`). The decoded branches are cached (`--cache`, default `tools/out/`).
+Python 3.8, standard library only; nothing installed. It reads the snapshot (`C:/fnv-toolchain/image_diff/snapshot/`),
+your plain image, `fnv_decomp/build/units.json`, the A1.3 inventory (`out_of_scope.json`, main checkout's
+`tools/out/`), the built objects (`C:/fnv-toolchain/obj`, and the link's edited copies for the records) and a Ghidra
+analysis of the original: W3's export (`C:/fnv-toolchain/ghidra_relink/export/original`, default when present; `--ghidra-
+export none` takes A1.3's `ghidra_functions.json`). The decoded branches are cached (`--cache`, default `tools/out/`).
+
+## The data source (the gate's question)
+
+Stage 1 used A1.3's analysis (`tools/out/ghidra_functions.json`, project `fnv`), which W3 found ran with the compiler
+unknown: no RTTI, 2 exception funclets where a Visual Studio analysis finds 12,491. This method takes from Ghidra
+only its code coverage (where to decode linearly) and its function list (for code no other source knows: none); its
+vftables come from the locators in your image, its EH pieces from the A1.3 inventory's own FuncInfo walk, its edges
+from the relocations and its own decode, whose recursive descent covered what Ghidra had left. Rebuilt on W3's export
+(the same image, the compiler set to Visual Studio), and once more with Ghidra's own 966,703 references added as
+edges where the relocations and branches do not already give them:
+
+| | A1.3's analysis | W3's analysis | W3's + Ghidra's references as edges |
+|---|---:|---:|---:|
+| Ghidra's code decoded linearly | 11,615,023 bytes | 11,781,492 bytes | the same |
+| recursive descent: paths / instructions | 15,717 / 77,993 | 2,566 / 29,689 | the same |
+| bytes decoded in all; listed bytes left undecoded | 11,871,382; 76,536 | 11,869,383; 78,534 | the same |
+| items; item-to-item edges | 164,956; 474,671 | 164,956; 474,671 | 164,956; 475,644 |
+| roots (entry, initialiser tables, vftable slots, table slots) | 1, 17,738, 62,719, 8,368 | the same | the same |
+| listed functions reached / strictly | 65,858 / 65,057 | the same | the same |
+| the 2,860: dead in the original / reached | 2,799 / 61 | the same | the same |
+| F; stops | 122; 32 | the same | 123; 33 (+1 table, through a computed reference) |
+
+Ghidra's references the graph did not have: 1,333 (499 addresses taken, 206 computed calls, 9 computed jumps, 619
+reads and writes); as edges they reach nothing new among the listed functions. The change is small, so both
+columns stay; W3's export is the default from now on, and the references stay a cross-check (`--ghidra-refs`): their
+"site" is an instruction rather than a field, so the comparison cannot read them in the relink (as edges they make 457
+artefacts of class B).
 
 ## Method
 
@@ -89,18 +119,19 @@ does not reproduce; the finding is that reference (the *frontier*), not the miss
 ## Stage 2: the comparison
 
 Of 405,501 references of mapped items read in the relink, 405,223 reach the same original item at the same offset.
-Of 71,191 vftable and table slots compared, 70,951 are the same. 85,684 rows:
+Of 71,191 vftable and table slots compared, 70,951 are the same. The built objects' relocations then settle the data
+references with an addend (`tools/image_diff/reach_records.py`, below). 85,684 rows:
 
 | class | rows | stop | what |
 |---|---:|---:|---|
-| A | 8 | 8 | verified code stores a vftable copy shorter than the original's |
+| A | 29 | 29 | verified code stores a vftable copy shorter than the original's (3 functions, 5 vftables); verified code reaches past the end of a globals.obj storage (21 functions) |
 | B | 0 | | |
-| C | 245 | 4 | a reference reaches a different storage than the original's target |
+| C | 242 | 1 | a reference reaches a different storage than the original's target |
 | D | 147 | 1 | a slot the original fills is 0 or `_fnv_unreachable` (1); 146 vftables without an RTTI locator (debt) |
 | F | 122 | 1 | reached in the original, absent in the relink |
-| OK | 85,162 | | 70,472 functions with the same references, 6,783 EH pieces of present functions, 3,606 items dead in both, 3,599 vftables and tables with every slot the same, 271 imports, the 4 initialiser tables |
+| OK | 85,144 | | functions with the same references, EH pieces of present functions, items dead in both, vftables and tables with every slot the same, 271 imports, the 4 initialiser tables |
 
-### The stops (14 places, all new)
+### The stops (32 places, all new)
 
 **A/D: vftable copies shorter than the original's, stored by verified code** (launch 57's kind, in places its rule
 does not reach):
@@ -122,24 +153,55 @@ text as a code pointer. Launches have not hit it, presumably because no loaded m
 `FUN_0062c5a0` (slot 1 of `TrapEntry`, 92 bytes) is the one F stop behind these: absent because the copy ends first.
 The three functions that store the copies are the 3 A function rows.
 
-**C: verified code reaching another storage than the original's target**:
+**A: verified code reaches past the end of a globals.obj storage** (21 functions, 41 places). The built object
+holds `symbol + addend`; the addend is kept, but the bytes the original has at that address belong to no item a unit
+names, so globals.obj's island ends before them, and in the relink `symbol + addend` lands in the alignment padding
+after the island and the island that follows:
+
+| the original's address past the island | the symbol + addend in the objects | places / functions |
+|---|---|---:|
+| 0x011fa0cc | the storage at 0x011fa0c0 (`_DAT_011FA0C0`, `?g_waterTintRecords@@3PAUWaterTintRecord@@A`, `?DAT_011fa0c0@@3URgbaColor@@A` and 6 more names) + 12 | 20 / 11 (`UpdateWaterTint`, `UpdateLightPass`, `UpdateShaderLights`, `BSParticleShader::SetShaderParams`, `RefractionImageSpaceEffect::Setup`, ...) |
+| 0x01201b3c | `?DAT_01201b30@@3ULighting30Packet4@@A`, `?extraConstants@@3PAULighting30Packet4@@A` + 12 | 9 / 7 (`ApplyLighting30Packet`, `Lighting30Shader::InvalidateShaderConstants`, `ApplyLightSource`, ...) |
+| 0x011ff4d4, 0x011ff4d8, 0x011ff584 | `?g_akVertexConstantsB824B0@@3PAUShaderConstantB824B0@@A` / `?g_aQuadA@@3PAUVector4f@@A` + 12 and + 16, `?g_akPixelConstantsB824B0@...` / `?g_aQuadB@...` + 12 | 6 / 2 (`??1FUN_00b824b0`, `Owner::FUN_00b861d0`) |
+| 0x012010fc, 0x01201100 | `?shaderConstants@@3PAULighting30Packet4@@A` / `?DAT_012010f0@fnv_00bbce70@@3PAULighting30Packet4@@A` (0x012010f0) + 12 and + 16 | 4 / 2 (`??1FUN_00bbc9c0`, `Lighting30Shader_s::FUN_00bbce70`: `mov edi, 0x01201100; rep movsd`) |
+| 0x011ac04a | `_DAT_011ac040` + 10 | 2 / 1 (`FUN_00a9bb60`) |
+
+All five are shader and lighting constant blocks the decomp declares smaller than the code uses (a 12-byte
+`RgbaColor` read at + 12, an 8-byte `Lighting30Packet4*` written at + 16): reads give a neighbour's values, writes
+change a neighbour.
+
+The record a fix needs, for `??1FUN_00bbc9c0`: lighting30shader.obj, its COMDAT `.text` section of that function,
+offset 0x17f, a DIR32 relocation to `?shaderConstants@@3PAULighting30Packet4@@A` with the addend +16 in the field
+(the original's field 0x01201100 = 0x012010f0 + 16); the link's edited copy holds the same symbol and addend. In the
+relink the symbol is globals.obj's island `.bss$G011ff588` (original 0x011ff588..0x012010fc, at relink 0x01191968),
+the next island starts with the original's 0x01201170 at relink 0x011934e0, so the copy writes the storage of
+`?DAT_01201170@ConstantMaps@@3PADA`. (My first reading, "a lost addend", was wrong: over the whole image, every one
+of the 5,358 nonzero addends of listed functions' DIR32 relocations is kept.)
+
+**C: verified code reaching another storage than the original's target** (1):
 
 | function | site | the original | the relink |
 |---|---|---|---|
 | `TESTopicInfo::InitItem` 0x0061d290 | 0x0061d604 `push` | BGSPerk's type descriptor 0x011861dc (`.?AVBGSPerk@@`) | `?typeinfo_BGSPerk@@3HB` (actorvalue.obj), whose bytes are ActorValueInfo's descriptor (the original's 0x0119a554) |
-| `??1FUN_00bbc9c0` | 0x00bbcb3f `mov edi, imm; rep movsd` | 0x01201100 | 0x011934e0, the storage of the original's 0x01201170 (`?DAT_01201170@ConstantMaps@@3PADA`): 0x70 bytes further |
-| `Lighting30Shader_s::FUN_00bbce70` | 0x00bbcfb9 | 0x01201100 | the same 0x01201170 storage |
-| `FUN_00853de0` | 0x00853df3 `mov ecx, [eax*4+imm]` | base 0x011a11fc | base 0x01125a4c = the original's 0x011a111c: 0xe0 lower |
 
-The first is a type check against the wrong class, through names the units bind to two addresses: testopicinfo.cpp
-binds `??_R0?AVActorValueInfo@@@8` to 0x011861dc and `??_R0?AVBGSPerk@@@8` to 0x0119a554 (the reverse of the
-original's class names there), other units bind each of the two names to both addresses, and actorvalue.obj defines
-the descriptor under both `?typeinfo_BGSPerk@@3HB` and `??_R0?AVActorValueInfo@@@8` at relink 0x01104158.
-`redirect_descriptors` (launch 47) leaves a name bound to several addresses alone by design, so the reference
-resolves by name. The next two are a lost addend: every unit binds `?DAT_01201170@ConstantMaps@@3PADA` to 0x01201170
-only, the original's field is 0x01201100 (that address - 0x70), so the matched object carries the addend -0x70 in
-the field, and the relink's value has none. `FUN_00853de0` (bgssaveloadstructs.cpp, whose map names neither
-address) reads from a base 0xe0 below the original's; it wants a look in the object (its index may be biased).
+A type check against the wrong class, through names the units bind the other way round. testopicinfo.cpp's symbols
+map holds `??_R0?AVActorValueInfo@@@8: 0x011861dc` and `??_R0?AVBGSPerk@@@8: 0x0119a554`; the original's descriptor
+of BGSPerk is 0x011861dc and of ActorValueInfo 0x0119a554, so the two entries want swapping. Other units bind each
+of the two names to both addresses, and actorvalue.obj defines the descriptor under both `?typeinfo_BGSPerk@@3HB`
+and `??_R0?AVActorValueInfo@@@8` at relink 0x01104158; `redirect_descriptors` (launch 47) leaves a name bound to
+several addresses alone by design, so the reference resolves by name. Over the whole image, of the units' 1,460
+bindings of a `??_R0` name: 1,197 name the class the original's descriptor at that address has, 253 differ by
+`struct` against `class` only (111 name and address pairs, 103 units), and 10 name another class (5 names, 9 units),
+4 of those 5 names being bound to several addresses: testopicinfo.cpp's two; `??_R0?AVTESObjectANIO@@@8` bound to
+TESIdleForm's descriptor 0x01186a18 by 5 units (highprocess, bgsidlecollection, packageeventaction, tesidleform,
+tesobjectanio); `??_R0?AVTESFaction@@@8` bound to TESNPC's 0x01183a1c by 2 (lowprocess, bipedanim); and
+`??_R0?AVTESFaction@TESDataHandlerTypes@@@8` at TESFaction's 0x01184704 (tesdatahandler: the same class in a namespace
+of the decomp's). Only InitItem's reaches the wrong class in the relink's reached code; the list with every binding is
+`tools/out/image_diff_reach_records.json`.
+
+`FUN_00853de0` (`mov ecx, [eax*4+0x011a11fc]`, first reported here as a stop) is not one: the object holds
+`?DAT_011a11fc@@3PAHA - 4000` with the symbol at 0x011a219c, a base biased by the index, kept in the relink; only the
+base lies outside the symbol's storage, in both programs (7 such places in the whole image).
 
 ### The notes, by kind
 
@@ -187,28 +249,33 @@ address) reads from a base 0xe0 below the original's; it wants a look in the obj
   (and verified data) whose original target lies in a vftable run, bind to the complete copy of the original's
   vftable at that offset, whatever symbol the object names there: an object's own vftable COMDAT, a decomp array, a
   globals.obj name declared as one pointer. Today the short-vftable rules key on the names units give a vftable and
-  on objects' placements; these six reach it under other names. Worked example: `hkpBvTreeStreamAgent`'s destructor
+  on objects' placements; these six reach it under other names. `TrapEntry`'s is the vftable-under-another-name
+  check applied to globals.obj's own stubs, not only to object placements: its 4-byte `?DAT_0104e3e8@@3PAXA` is
+  stored by reachable code (0x0062d840), hence a stop. Worked example: `hkpBvTreeStreamAgent`'s destructor
   0x00d2eae0, `mov dword [esi], 0x010ce838` in the original, `mov dword [esi], 0x00fba400` in the relink, where
   0x00fba400 holds 5 slots and no locator.
 - **C, "a type descriptor of verified code by the original's pointer"**: for a relocation of verified code whose
   original target is a type descriptor, the original's pointer at that site decides, also when the name it carries
   is bound to several addresses (the case `redirect_descriptors` leaves alone). Worked example:
   `TESTopicInfo::InitItem` at 0x0061d604 (`push 0x011861dc`, BGSPerk; the relink pushes ActorValueInfo's).
-- **C, "keep the original's addend"**: a relocation whose relink value is a named address where the original's
-  field is that address plus a constant (-0x70, -0xe0): check `bindings` against the field's full original value.
-  Worked example: `??1FUN_00bbc9c0` at 0x00bbcb3f (`mov edi, 0x01201100`; the relink's is the storage of
-  0x01201170).
+- **A, "storage for every address verified code reaches"**: globals.obj's island builder (A1.4 `gen_globals.py` and
+  link.py's layout rules) cuts islands at named items; it should also cover every original address a relocation of
+  verified code reaches through `symbol + addend` (41 places, 5 gaps: extend the island over the gap, up to the next
+  island when the gap is the original's own bytes). Worked example: `??1FUN_00bbc9c0` at 0x00bbcb3f,
+  `mov edi, 0x01201100` (`shaderConstants + 16`); the relink's island ends at the original's 0x012010fc.
 - **C (notes), "a listed function's callers call the listed copy"**: bind by address to the listed function even
   when the reference names another compile of it or a runtime function a unit bound to that address. Worked
   example: 0x0042fa60's call of placement `operator new` at 0x0042faae.
 - **F**: nothing on its own; each F follows its frontier (the rules above, the runtime twins as debt).
 
-## Defaults taken at the stage 1 gate (the three questions to the manager had no answer yet)
+## Decisions at the stage 1 gate (the manager's answers, which matched the defaults taken while they were queued)
 
-- C++ EH metadata and SEH scope tables are not "table slot" roots (12,621 slots); they are walked through their
-  function.
+- C++ EH metadata and SEH scope tables are not "table slot" roots (12,621 slots). They are edges of their own
+  function's: the function pushes its `__ehhandler` stub, the stub loads the FuncInfo (4,347 of them), whose unwind
+  map and catch handlers point at the funclets; a scope table is pushed by its function (90 tables). So a catch body
+  or unwind funclet is reached exactly when its function is.
 - The JSON has one row per item this method classes, OK included: 85,684 rows, about 23 MB (gitignored).
-- The 9 imports the relink lacks are OK (dead in both), not D.
+- The 9 imports the relink lacks are OK (dead in both), with the original's callers named.
 
 ## What this method does not see
 
@@ -216,3 +283,27 @@ Data identity beyond pointers (a variable's bytes and size: the other checks); r
 without an original place (57,000 by name, docs/link.md "Hazards"); data an object provides with other bytes, which
 is read only where it is a vftable or a table of code pointers; indirect calls through registers beyond what the
 stored pointers say; and the runtime's own layout, compared only where it meets game code.
+
+## Keys on the F items
+
+Every F row carries two keys besides the spec's (the gate's request): `live` is true when the strict walk (the entry
+point, the initialiser tables) reaches the item, false when only a vftable or table root does; `root` is the kind of
+reference by which the original's walk reaches it: `entry` or `inittab` (the item is that root's own target),
+`vftable` or `table` (a slot of one), `direct` (a call, a jump or an address in code). Of the 122: direct and live
+69, table and live 18, vftable and live 3; direct and not live 13, vftable and not live 13, table and not live 6.
+
+## Corrections: where the snapshot differs from docs/link.md and the spec
+
+| place | says | the snapshot | source |
+|---|---|---|---|
+| link.md, Checks ("Reached") | 65,774 of the 68,655 listed functions are in the image | 65,795 of 68,655 | link.json `final`, `listed_functions_in_image`; this check's own count of the map |
+| link.md, Hazards ("Code reached only by name") | 2,881 listed functions are not reached | 2,860: 2,799 the original cannot reach either, 61 reached in the original | as above; stage 1 here |
+| link.md, Checks ("Imports"), Hazards ("Imports") | 272 functions; `GetFullPathNameW` imported in addition | 271; nothing in addition; 9 missing (`CreateFileW`, `GlobalMemoryStatus`, user32's 6 hook and window-text functions, wsock32 #12), all used only by code the original cannot reach | the two images' import tables |
+| spec, acceptance 2 | the 8 missing imports (D) | 9, class OK (dead in both) | as above |
+| link.md, Hazards ("Traps") | 146 vftable slots and 2 table entries point at `_fnv_unreachable` | 110 relocated pointers to `_fnv_unreachable` (105 past the original's item, 1 where the original has code: hkpBvTreeStreamAgent's destructor copy, 4 unplaced) | the relink's relocations |
+| link.md, the rules ("a vftable run is one item"), Where it stands | 244 vftable slots no longer cut a copy | unresolved: this check finds 33 relocated pointers of the original's code to a vftable slot past the first (a slot whose address is inside a vftable run, not the run's start), all reaching the same slot of a copy; link.json `final` counts 7 "addresses inside an original vftable" | stage 2 here |
+| link.md, the rules and The debt | 1,081 A1.4 aliases at a short vftable given the original's bytes | 1,444 | link.json `final` |
+| link.md, The debt and RTTI hierarchies (Outcome) | 2,182 locators, 2,015 hierarchies, 2,015 base class arrays, 2,389 base descriptors; 71 type descriptors with no owner | 2,187, 2,018, 2,018, 2,392; 74 | link.json `final`, `placed classes given the original's RTTI hierarchy` |
+| link.md, What link.py does (4) and Measured | the prune emptied 104,192 COMDATs (200,653 relocations), gave back 97,532 sections; 6,660 stay emptied | 121,838 COMDATs (228,538 relocations), 114,585 restored, 7,253 left emptied | link.json `final`, `prune` and `restored` |
+| spec, acceptance 1 | hkpBvTreeStreamAgent's vftable reports OK at 14 slots | not met: the constructor's copy has 14 slots, the destructor's has 5 | stage 2 here |
+| this check's first report (commits 048253a, 08ce76a, 46a2273) | 14 stops; `??1FUN_00bbc9c0`, `FUN_00bbce70` and `FUN_00853de0` "a lost addend" | 32 stops; every addend is kept (5,358 of 5,358); the two lighting functions are A, missing storage (with 19 more functions over 5 gaps), `FUN_00853de0` is a biased base and OK | the built objects' relocations (`reach_records.py`) |
