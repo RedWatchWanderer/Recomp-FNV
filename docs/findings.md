@@ -449,7 +449,7 @@ From `tools/launch_probe.py` runs of the relink and of your plain image side by 
 
 ### Playing (milestone 2, part 2)
 
-From launches 42-72 (`docs/link.md`, "Launches"): the relink, with no debugger attached, starts a new game in
+From launches 42-73 (`docs/link.md`, "Launches"): the relink, with no debugger attached, starts a new game in
 Goodsprings, plays, saves, quits, and loads that save through the Load menu after a relaunch.
 
 - **A debugger changes little here.** Both images ask `IsDebuggerPresent` from the same three places, all on fatal
@@ -472,14 +472,17 @@ Goodsprings, plays, saves, quits, and loads that save through the Load menu afte
   gone. `qqq` quits.
 - **The stops of a game were the boot's kind**: decomp items shorter than, or different from, the original's, which
   only a link shows.
-  - A descriptor spelled `struct` where the original has `class`: `dynamic_cast` against the original's hierarchy
-    failed, and `coc` found no world.
-  - The static of an inline function, an external COMDAT variable that no layout rule took: 0x44 bytes for an
-    object of 0x878, so its neighbours overwrote the job semaphore, and a cell load waited forever for tasks no job
-    thread woke for.
-  - A vftable the decomp declares as a 4-slot array: a call through slot 4 went to address 0.
-  - A vftable copy cut at a slot the original's own code points at: the decomp's reference to the same slot,
-    written as vftable + offset, landed in the next item.
+  - *RTTI identity is the address.* A descriptor spelled `struct` where the original has `class` is another
+    descriptor, so `dynamic_cast` against the original's hierarchy failed and `coc` found no world. Every
+    reference now reaches the one descriptor at its original address (191 owners, 1,779 copies).
+  - *The static of an inline function is one storage shared by every unit that inlines it*, an external COMDAT
+    variable, and it needs the original's layout like any global. No layout rule took it: 0x44 bytes for an object
+    of 0x878, so its neighbours overwrote the job semaphore, and a cell load waited forever for tasks no job thread
+    woke for.
+  - *A vftable the decomp declares as an array is a vftable*: 4 slots of 14, and a call through slot 4 went to
+    address 0.
+  - *A slot the original's code points at does not start a new item*: a vftable copy cut there lost its last slots,
+    and the decomp's reference to the same slot, written as vftable + offset, landed in the next item.
 
   Each became one rule for every place (14,651 descriptor references, 37 variables, 5 vftables, 244 slots). A
   static check of every item against the original's extent would find the rest without launches (proposed as

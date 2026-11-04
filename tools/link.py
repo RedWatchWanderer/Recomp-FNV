@@ -86,6 +86,7 @@ RTTI_RECORDS = ('??_R1', '??_R2', '??_R3', '??_R4')     # base class descriptor,
 ORPHAN = '__fnv_unused'         # what an undefined external no relocation uses any more is renamed to
 WEAK_EXTERNAL, SEARCH_ALIAS = 105, 3
 SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
+SCN_MEM_WRITE = 0x80000000                      # IMAGE_SCN_MEM_WRITE: a writable section
 WINMAIN = '_WinMain@16'
 LINK_OPTIONS = ['/NOLOGO', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS', '/BASE:0x400000', '/FIXED:NO', '/DYNAMICBASE:NO',
                 '/NXCOMPAT:NO', '/LARGEADDRESSAWARE:NO', '/ENTRY:WinMainCRTStartup', '/SAFESEH:NO', '/INCREMENTAL:NO',
@@ -823,15 +824,36 @@ class Linker:
             for n in names:
                 if n.startswith('??_R0'):
                     at[n].add(a)
-        target = {}
+        target, left, at_address = {}, [], {}
         for n, addrs in at.items():
             a = next(iter(addrs))
             if len(addrs) > 1 or self.prog.u32(a) != self.type_info_vftable or self.prog.read(a + 8, 3) != b'.?A':
-                stats['descriptor names left alone (placed at several addresses, or no descriptor there)'] += 1
+                left.append(n)
                 continue
             c = self.canon(a)
+            at_address[a] = c
             if c is not None and c != (n, 0):
                 target[n] = c
+        # The invariant: for each original descriptor address one storage is the target of every reference, it
+        # carries the original's class name, and it is writable (type_info::name() writes the spare field). An
+        # owner whose name is the original's stays the owner; else the target is the original's copy in globals.obj.
+        defs = self.definitions()
+        for a, c in at_address.items():
+            if c is None:
+                stats['descriptor addresses with no target'] += 1
+            elif c[0].startswith('??_R0'):
+                stats['descriptor addresses: the owner, with the original\'s class name'] += 1
+                obj, si = (defs.get(c[0]) or [(None, None)])[0]
+                sec = obj.coff.sections[obj.sym(si).section] if obj else None
+                if self.descriptor_name_differs(c[0], a):
+                    stats['descriptor addresses: an owner of another class name (should be none)'] += 1
+                if sec is None or not sec.flags & SCN_MEM_WRITE:
+                    stats['descriptor addresses: an owner outside a writable section (should be none)'] += 1
+            else:
+                stats['descriptor addresses: the original\'s copy'] += 1
+        stats['descriptor names left alone (placed at several addresses, or no descriptor there)'] = len(left)
+        if left:
+            self.log('descriptor names left alone: %s' % ', '.join(sorted(left)[:12]))
         for obj in self.objs:
             for secn, sec in enumerate(obj.coff.sections):
                 if secn == 0 or sec is None or not sec.relocs:
@@ -1123,7 +1145,10 @@ class Linker:
             what = 'guard flags' if name.startswith('??_B') else \
                 'function-local statics' if re.search(r'@\?[0-9A-P]+@?\?\?', name) else \
                 'template static members' if '?$' in name else 'others'
-            stats['external COMDAT variables given the original layout: %s' % what] += 1
+            kind = self.sv.region(a)        # in the original: bss (zeros in globals.obj) or data (your image's bytes)
+            stats['external COMDAT variables given the original layout: %s (%s)' % (what, kind)] += 1
+            if kind == 'data':
+                self.log('external COMDAT variable with your image\'s bytes: %s' % moved[name])
         for obj in self.objs:
             for secn, rsec in enumerate(obj.coff.sections):
                 if rsec is None or secn == 0 or not rsec.relocs:

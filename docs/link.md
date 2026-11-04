@@ -120,20 +120,36 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      then by name, so against the original's copy that option A uses it matched neither, and `coc` to an exterior
      cell found no world. This makes the `struct` against `class` residual harmless at run time; the source fix
      stays a readability change. A name placed at several addresses, or where the original has no descriptor,
-     is left alone;
+     would be left alone: there are none. The invariant, checked and logged by the link: for each of the 1,970
+     original descriptor addresses the references reach, exactly one storage is the target of all of them, it
+     carries the original's class name, and it is writable (type_info writes its spare field). 191 are an owner
+     that already has the original's name (an object's `.data$r` descriptor, kept); 1,779 are the original's copy
+     in globals.obj's `.data`;
    - **an external variable in a COMDAT section gets the original's layout too** (launch 54): the static of an
-     inline function (18), its guard flag (17), a template's static member (2). Every object's references go to a
-     name globals.obj provides at the original address; the COMDAT definitions stay, unreferenced (undefining one
-     gives LNK1143). `GetTaskletManager`'s `s_TaskletManager` was 0x44 bytes where the original's has 0x878, its
+     inline function (18), its guard flag (17), a template's static member (2). The static of an inline function is
+     one storage shared by every unit that inlines it, so it needs the original's layout as any global does. Every
+     object's references go to a name globals.obj provides at the original address; the COMDAT definitions stay,
+     unreferenced (undefining one gives LNK1143). 36 are in the original's `.bss` (zeros, none of your bytes), 1 in
+     its `.data`: `hkVector4Util`'s 16-byte constant `magicQuad`, from your image. `GetTaskletManager`'s `s_TaskletManager` was 0x44 bytes where the original's has 0x878, its
      neighbours wrote a new handle over its job semaphore, and the job threads slept through the navmesh tasks a
      cell load waits for (type descriptors, writable COMDATs too, keep their own rules);
    - **a vftable the decomp declares as plain data is a vftable** (launch 57): a placement of another name (not a
-     literal) where the original has a longer run of code pointers is treated as a short vftable (5, among them
-     `hkpBvTreeStreamAgent`'s `static void* g_vtblAgent[4]` for a vftable of 14 slots, whose slot 4 a collision
-     dispatch called as address 0);
-   - **a vftable run is one item** (launch 63): an address the original's code points at inside a run (it calls
-     some slots directly, `call [0x010c4660]`) no longer ends a copy (244). Cut there, the slots after it were
-     dropped, and the decomp's reference to the same slot, written as vftable + 0x94, landed in the next island.
+     literal) where the original has a longer run of code pointers is treated as a short vftable. The run is
+     measured as for every vftable (`vftable_extent`): it ends at the first slot that is not a relocated pointer
+     into code or at the next placed name, whichever comes first, so the extension never runs into a neighbour
+     another unit places. The 5 cases, declared size against the original's run:
+
+     | address | name | declared | original's run |
+     |---|---|---:|---:|
+     | 0x0101ca98 | `?DAT_0101ca98@@3HA` | 4 | 28 |
+     | 0x01075794 | `_DAT_01075794` | 4 | 16 |
+     | 0x010cb864 | `?DAT_010cb864@@3HA` | 4 | 12 |
+     | 0x010ce838 | `_g_vtblAgent` (`hkpBvTreeStreamAgent`, whose slot 4 a collision dispatch called as 0) | 16 | 56 |
+     | 0x010e33dc | `?DAT_010e33dc@@3IA` | 4 | 12 |
+   - **a vftable run is one item** (launch 63): a slot the original's code points at does not start a new item.
+     An address inside a run that the original's code points at (it calls some slots directly, `call
+     [0x010c4660]`) no longer ends a copy (244). Cut there, the slots after it were dropped, and the decomp's
+     reference to the same slot, written as vftable + 0x94, landed in the next island.
 
    Runtime code is named through the A1.3 inventory (`tools/out/out_of_scope.json`): a game call bound by address
    to 0x00ec68e4 takes the name the inventory gives that address. Several runtime functions compile to the same
@@ -201,7 +217,7 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
 | writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | 6,881 names | |
 | A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,081 names | |
-| external COMDAT variables given the original's layout (milestone 2 part 2: statics of inline functions, guard flags, template static members) and the vftables the decomp declares as plain data, as the original's | `globals.obj` | 37 + 5 names | |
+| external COMDAT variables given the original's layout (milestone 2 part 2: statics of inline functions, guard flags, template static members): 36 in `.bss` (zeros) and 1 in `.data` (`magicQuad`, your bytes); and the 5 vftables the decomp declares as plain data, as the original's | `globals.obj` | 37 + 5 names | 16 (`magicQuad`) + 124 (the 5 vftables' runs, all relocated slots) |
 | the original's RTTI of every placed class (option A): 2,182 locators, 2,015 hierarchies, 2,015 base class arrays and 2,389 base descriptors; 1,850 type descriptors (1,779 owners of another class name renamed to the original's, 71 that had no owner); 361 A1.4 aliases moved to the copies; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` (2,154 declarations) | `globals.obj` | 8,601 records, 1,850 descriptors, 361 names | about 180 KB |
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
@@ -275,7 +291,7 @@ save), where the probe also runs the game with no debugger and drives it (below 
 | 40 | same, in a window (`bFull Screen=0` for the run, your file put back) | **the main menu**: at 70 s the window shows the title screen with Continue, New, Load, Settings, Credits, Downloadable Content and Quit, on your installed data | | milestone 2 |
 | 41 | same, in a window | the evidence, by code and picture: `InitStartMenu` (0x007cb7d0, reads `start_menu.xml`) called at 4.26 s from `FUN_007053f0`, returns true at 4.31 s; the main loop's per-frame function (0x0086e650) first at 4.37 s; the start menu's per-frame `Update` (its vftable slot 11, 0x007cf9a0) first at 4.58 s, called by the interface's per-frame update (`UpdateInterface`) on every frame after (4.61, 4.63, 4.64 s ...); the window at 72 s shows the menu, its background cross-fading between two images. No exception in 80 s | | |
 | 42 | same, **no debugger** (`--no-debugger --windowed`), saves redirected | **the main menu without a debugger**: Obsidian's logo at 30 s, "PLEASE STAND BY" at 45 s, the title screen at 60 s; alive at 75 s, its window of class and title `Fallout: New Vegas`, 3840x2139, in front. Nothing differs from the probed runs | | milestone 2 part 2, step 0 |
-| 43 | same, no debugger, `--play tools/play/input_check.txt`, one save placed in the run's folder | **input reaches the game**: the console opens on `~` (scan code 0x29) and shows the typed text; three Downs and Enter open Load from the untouched menu. The Load menu lists the placed save and nothing else, so the redirect governs the game's saves | | |
+| 43 | same, no debugger, `--play tools/play/input_check.txt`, one save placed in the run's folder | **input reaches the game**: the console opens on `~` (scan code 0x29) and shows the typed text; three Downs and Enter open Load from the untouched menu. The Load menu lists the placed save and nothing else, so the redirect governs the game's saves. (The save placed was `Autosave - 4.fos`, 10.7 MB, a copy of one of your saves taken from the verified copy in `owner_saves`; listed, never loaded; it stays in that run's folder under `C:\fnv-toolchain\link\saves`, and your Saves folder was not touched) | | |
 | 44 | same, no debugger, `tools/play/coc_probe.txt`, and the original the same way | `coc Goodsprings` from the main menu: the console takes the command and closes, and the relink stays at the menu; the original loads Goodsprings (and shows the Tribal Pack's "items added" box) | | see 45-47 |
 | 45-46 | same, under the debugger, both images | both run the same path: the console's handler (0x005bd5e0), `CenterOnCell` (0x0093db60), no interior of that name (0x00461ae0 returns 0), then the worldspace lookup (0x00461cf0): a world in the original, 0 in the relink; the record-type constants it compares (`GRUP`, `WRLD`, `CELL`) are equal | | |
 | 47 | same, both images, traces inside 0x00461cf0 | the relink reads the same records (the same `WRLD` form IDs, the same `EDID` comparisons), but `dynamic_cast<TESWorldSpace*>(LookupFormByID(id))` (+0x2d2) returns NULL for every world, the original the world | the function names `??_R0?AUTESWorldSpace@@@8`, its unit's `struct` spelling of the original's descriptor 0x01183fd0; option A gives the hierarchies the original's copy (`.?AVTESWorldSpace@@`), so the cast's target matches neither by address nor by name | references name the descriptor at their address (`redirect_descriptors`) |
@@ -286,12 +302,12 @@ save), where the probe also runs the game with no debugger and drives it (below 
 | 55-57 | + those variables | no hang: 2 s after `coc` a call to address 0 from `hkpCachingShapePhantomEx::DispatchCollisionAgents` (0x00d4c920), slot 4 of a collision agent's vftable | the vftable at 0x010ce838 is `static void* g_vtblAgent[4]` in its unit: 4 slots of the original's 14, and the copy ended there | vftables under other names (5) |
 | 58 | + those vftables | **in Goodsprings without a debugger**: the exterior, with the Tribal Pack's box, as in the original | | |
 | 59-61 | same, `goodsprings_save.txt` | the boxes (4 packs, 4 DLCs, later Gun Runners' Arsenal's) are modal: Down highlights the OK, Enter takes it (launch 60); the game puts off a save until they are gone | | play script |
-| 62 | same, no debugger | an access violation about 21 s into the walk (exit code 0xC0000005) | | open: not seen again in launches 65-72 |
+| 62 | same, no debugger | an access violation about 21 s into the walk (exit code 0xC0000005) | | open: not seen again in launches 65-73 |
 | 63-64 | same, under the debugger (64 with `--no-debug-heap`) | the walk passes and **the save is written** (1.59 MB, in the run's folder); after `qqq` the exit executes data (0x0112cb24) called from the destructor `FUN_00cabf50` | its `call [0x010c4660]` (slot 37 of a vftable of 49) is bound as vftable + 0x94; the copy ended at 0x010c4660, a slot the original's own code points at, and the next island followed | a vftable run is one item: 244 slots no longer cut a copy |
 | 65 | as 62, no debugger | the walk passes and the save is written without a debugger; the same exit stop (0x4000001F) | | |
-| 66 | + whole vftable runs | **no debugger, from end to end**: new game, the boxes, 60 s of walking, `save fnvrelink01` (1,599,227 bytes), `qqq`, exit code 0 | | |
+| 66 | + whole vftable runs | **no debugger, from end to end**: new game, the boxes, 60 s of walking, `save fnvrelink01` (1,599,227 bytes, in the run's folder; your Saves folder's digest unchanged), `qqq`, exit code 0 | | |
 | 67-68 | same, `load_save.txt`, that save placed in the run's folder | **the save loads after a relaunch, through the Load menu**: "#0001 fnvrelink01", its details as the relink wrote them (level 1, Drifter, 3 min 3 s, its screenshot), "Load this game?" Yes (67 waited there), the saved view, 30 s of walking, exit code 0 | | milestone 2 part 2 |
-| 72 | as 66, the debugger attached at 60 s (`--attach 60`) | the whole sequence again (save 1,597,574 bytes); `qqq` reaches the runtime's exit (`___crtExitProcess`); no crash | | |
+| 72-73 | as 66, the debugger attached at 60 s (`--attach 60`) | the whole sequence again, twice (saves of 1,597,574 and 1,598,562 bytes); `qqq` reaches the runtime's exit (`___crtExitProcess`); no crash | | the hunt for 62, bounded at two runs |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
@@ -345,8 +361,18 @@ plain concatenation; `CreateDirectoryA` of the last level only), so for the run 
 with `..\` steps to `C:\fnv-toolchain\link\saves\<time>\` (in `Fallout.ini` and `FalloutPrefs.ini`, read-only bit
 cleared for the run and restored). The game never opens your Saves folder, nothing reaches OneDrive or Steam Cloud,
 autosaves land there too, and `--place-save FILE` puts a save there to load. Launch 43 checked it: the Load menu
-listed exactly the one save placed in the run's folder. A probe killed before it put things back leaves
-`prefs_backup\pending.json`, and the next run refuses to start until `--restore` has done it.
+listed exactly the one save placed in the run's folder. Launches 63-66 checked it for writing: every save appeared in
+the run's folder, and the digest of your Saves folder (72 files) was the one taken before the run. A probe killed
+before it put things back leaves `prefs_backup\pending.json`, and the next run refuses to start until `--restore`
+has done it.
+
+**This is a safety the shareable kit must keep** (milestone 4): a kit user has real saves, Steam Cloud syncing them,
+and often OneDrive under Documents too. So the kit's run script redirects the saves the same way by default, backs
+up and puts back the INIs, and checks the digests after. A test of a rebuilt executable never writes into the
+player's own Saves folder. Of the files the game writes itself, only `RendererInfo.txt` changes on every start
+(both images rewrite it); it is put back like the rest. A digest that differs anywhere else after a run, an
+unexpected change to `Saves\steam_autocloud.vdf`, or a Steam Cloud conflict dialog stops all launches until you
+have looked (the manager's rule, 2026-11-03).
 
 **Without a debugger** (`--no-debugger`) the game starts as a double-click starts it: nothing armed, the run watches
 the process, records its exit code, its windows (class, title, size, foreground) and pictures by window handle.
@@ -388,9 +414,15 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   descriptor reached by address carries the original's class name (below, "RTTI hierarchies"). What was left, code
   that names a descriptor itself and got the decomp's (523 references by `tools/rtti_split.py`, 558 counted over
   the objects as linked), now goes to the descriptor at its address (`redirect_descriptors`, launch 47).
-- **A crash while walking without a debugger** (launch 62): an access violation about 21 s into the walk of
-  `goodsprings_save.txt`, once in the runs without a debugger since launch 58; not seen under the debugger, with or
-  without the debug heap. Open; `--attach` (a debugger attached after start-up) is the way to catch it.
+- **Open: a crash while walking without a debugger** (launch 62). Exit code 0xC0000005 at 137.93 s, about 21 s
+  into the walk of `goodsprings_save.txt`, while strafing (`hold a 3`, then `hold d 3`, during which the window
+  went); on the build before the vftable-run rule; no dialog or other window (crash dialogs are off for runs), no
+  Windows Error Reporting record, no sample (it was not a hang), so no faulting address. One crash in the five
+  debugger-free runs that walked (61, 62, 65, 66, 68); none under the debugger, with or without the debug heap
+  (63, 64), and none in two runs with the debugger attached after start-up (72, 73: normal heap, start-up without
+  a debugger). If it comes back, `--attach 60 --play tools/play/goodsprings_save.txt` records where. The first
+  suspect for a failure seen only without a debugger is a read of memory nothing initialised: in this project, an
+  object the decomp declares smaller than the original's, or a field no matched constructor sets.
 - **Items shorter than, or different from, the original's.** The last stops of milestone 2 were all one kind: a
   decomp item laid out shorter than the original's (a 0x44-byte static for an 0x878-byte object, a 4-slot vftable
   for a 14-slot one, a copy cut at a slot) or under another identity (a `struct`-spelled descriptor). A static check
@@ -460,11 +492,20 @@ cannot find (the units bind their names to several addresses), and the link trea
    throughout), replaced by the original's descriptor; A1.4 aliases at those addresses follow (361, launch 35).
    `tools/rtti_split.py`, before and after, references by name to a descriptor at an address several names share:
 
-   | from | before: original name | before: another name | after: original name | after: another name |
-   |---|---:|---:|---:|---:|
-   | code | 208 | 225 | 2,868 | 523 |
-   | exception tables | 0 | 11 | 0 | 21 |
-   | RTTI records | 500 | 6,407 | 1,603 | 8,358 |
+   | from | before: original name | before: another name | after: original name | after: another name | + descriptor rule: original name | + descriptor rule: another name |
+   |---|---:|---:|---:|---:|---:|---:|
+   | code | 208 | 225 | 2,868 | 523 | 209 | **0** |
+   | exception tables | 0 | 11 | 0 | 21 | 0 | **0** |
+   | RTTI records | 500 | 6,407 | 1,603 | 8,358 | 488 | **0** |
+
+   After the descriptor rule (`redirect_descriptors`, launch 47) every reference goes to the descriptor at its
+   original address: references to a non-owner descriptor fell from 3,520 to 0, and what is left by name (209 in
+   code, 488 in RTTI records) names the owner itself, with the original's name. Measured over the objects as
+   linked: code references to a descriptor of another class name went from 532 (111 descriptors) to 0,
+   exception-table ones from 26 (7) to 0, and the 2,659 code references with the original's name that had matched
+   by name only (159 descriptors) now match by address. `tools/rtti_classes.py` on the relink: of 2,328 placed
+   vftables, 2,173 have the original's hierarchy, as before the rule; 146 have no RTTI in the original, 9 cannot be
+   read. Vftables are unchanged: 131 references to a non-owner vftable (6 classes) are left, an upper bound.
 
    The counter reads every linked object, duplicates the linker discards and the objects' own RTTI records (which
    no vftable reaches any more) included, so it is an upper bound. What can still fail is a reference from code to a

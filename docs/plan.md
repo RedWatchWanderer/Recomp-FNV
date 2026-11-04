@@ -155,7 +155,7 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       exterior cell with actors and physics (Goodsprings) and plays there, writes a save, and loads that save after a
       relaunch through the Load menu; the same sequence on your original image, compared; all on your installed data,
       nothing copied, nothing shipped, your settings and saves exactly as they were.
-      Done 2026-11-03, launches 42-72, all without a debugger:
+      Done 2026-11-03, launches 42-73, all without a debugger:
       - the main menu (42);
       - a new game in Goodsprings by `coc` from the main menu (58);
       - 60 s of walking among the town's actors, `save`, and the game's own quit with exit code 0 (66);
@@ -166,8 +166,9 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       whole vftable runs. The probe now runs the game without a debugger, drives it (`tools/game_input.py`,
       `tools/play/`), samples its threads, attaches late, and sends the game's saves to a folder of the run's own.
       Your Saves folder (OneDrive and Steam Cloud) and INIs were verified unchanged after every run. Open: one crash
-      while walking without a debugger (launch 62, not seen in the six runs since). Details: `docs/link.md` launches
-      42-72; findings §14, "Playing".
+      while walking in five debugger-free runs (launch 62, an access violation with no faulting address recorded);
+      not seen under the debugger nor in two runs with one attached after start-up (72, 73). Details:
+      `docs/link.md` launches 42-73 and its hazards; findings §14, "Playing".
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
