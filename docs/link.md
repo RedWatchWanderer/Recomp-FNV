@@ -463,6 +463,13 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   over the whole image (for every address verified code and data point at, the relink's bytes over the original's
   item extent, relocated fields compared through the map) would find the rest without launches. Done as eight
   independent checks (`docs/image_diff/`), compiled in `docs/image_diff/compiled.md` with the rules they lead to.
+- **The Ghidra analysis behind the A1.3 inventory** (`tools/out/out_of_scope.json`, which the link reads) ran
+  without Ghidra's RTTI, exception-handling and TEB analyzers. The plain image keeps the Steam wrapper's header, so
+  Ghidra took the compiler for unknown, and the analysis had no vftables and 2 exception funclets. Redone with the
+  Microsoft analyzers (2026-11-04), it finds 79,112 functions against 62,976. Yet the inventory changes in only 3 of
+  its 10,634 items: three items A1.3 took for one unlisted function each are runs of 2, 2 and 4 adjustor thunks,
+  which are code islands of the link. The switch is a three-step recipe (one link, one boot, a rerun of the static
+  checks that read the inventory), to run after the link-rules work lands: `docs/ghidra_reanalysis.md`.
 - **Initialiser order**: the game's 17,725 initialisers run in the original's order. The original runs 3 libcpmt
   initialisers among them, at slots 3, 7 and 51,133 (entries 3, 7 and 17,719 of 17,728): the wide-stderr filebuf
   (`wflog`; `wclog`'s and `wcerr`'s are the same code), `iosptrs` and `locale0`. The relink runs 16 runtime

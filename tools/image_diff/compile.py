@@ -598,8 +598,8 @@ PASS_REASON = {
     ('bytes', 'R2'): (DEF, 'keys the SpeedTree catches on the descriptor 0x01185d14 it sees at two storages'),
     ('pe', 'R2'): (DEF, 'keys the SpeedTree catches on the 29 catch clauses (handler arrays)'),
     ('runtime', 'R2'): (U, 'compares a descriptor\'s run-time bytes; which descriptor code passes is not data'),
-    ('reach', 'R2'): (OPEN, 'reports one wrong-class cast (TESTopicInfo::InitItem); it does not say why the other '
-                            'casts read the same to it'),
+    ('reach', 'R2'): (MISS, 'reports one wrong-class cast (TESTopicInfo::InitItem); the bytes show all eight, in '
+                            'functions on its own strict walk (compiled.md, the corrections)'),
     # R3 islands
     ('reloc', 'R3'): (MISS, 'its stated blind spot: T\'s inverse runs to the next map name, so a reference past a '
                             'short island into padding reads as translated'),
@@ -726,7 +726,7 @@ W3_STRETCH = (MISS, 'W3 alone, and wrong: its T gives the 10-byte code.obj islan
                     '0x00fc7926.. with the next island in the relink (.text$fnv00fc8090 at 0x00e8f470); '
                     '`??__Eg_0126fc94` itself is at 0x00f0b1f0. W1, W5 and W7 compare the code equal')
 CAST_FN = (DEF, 'W1 keys a wrong-class cast on the casting function (rule 2: 8 casts); W2/W3/W4/W5 key it on the '
-                'descriptor; W8 reports only TESTopicInfo::InitItem\'s (its report gives no reason for the others)')
+                'descriptor; W8 reports only TESTopicInfo::InitItem\'s, a miss: the bytes show all eight')
 ITEM_WHY = {
     '0x00fc791c': W3_STRETCH, '0x00fc7926': W3_STRETCH, '0x00fde577': W3_STRETCH, '0x00fde581': W3_STRETCH,
     '0x010a3dcc': (MISS, 'W3 alone: its T gives the 4-byte literal `__real@4e6e6b28` the original item\'s extent by '
@@ -884,6 +884,22 @@ class Liveness:
         return '', ''
 
 
+def in_tls(o):
+    return not o.startswith('fos:') and TLS_TEMPLATE[0] <= int(o, 16) < TLS_TEMPLATE[1]
+
+
+def stop_liveness(o, fam, live):
+    """A stop's liveness: W8's walk, except in the .tls template, which the walk cannot see (SECREL). There the TLS
+    rule counts as live at run time: W6 proved the split of +0x294 on a loaded form (the manager's decision,
+    2026-11-04), so 'runtime'."""
+    where = live.at(o)[0]
+    if where:
+        return where
+    if fam == 'R1' and in_tls(o):
+        return 'runtime'
+    return 'n/a'
+
+
 # W6's follow-up runs (docs/image_diff/runtime.md, "Where the changed forms part"), keyed by original address
 RUNTIME_TRACED = {
     '0x00d2eae0': 'hit 73 times in one Goodsprings play (the 4-slot store at +0x3)',
@@ -913,6 +929,51 @@ def listed_functions():
             if a is not None:
                 entries[norm_orig(a) if isinstance(a, str) else hx(a)] += 1
     return entries, units
+
+
+OBJ_DIR = 'C:/fnv-toolchain/obj'        # the built objects (unedited), as tools/build_objs.py writes them
+
+
+def original_section(a):
+    """The original's section of an address (findings.md section 10)."""
+    return ('.rdata' if 0x00fdf000 <= a < 0x01183000 else '.data' if 0x01183000 <= a < 0x011c3200 else
+            '.bss' if 0x011c3200 <= a < 0x01272000 else '?')
+
+
+def crt_registrations(units):
+    """R6's reach: the objects' `.CRT$XCU` registrations of an initialiser no unit lists. The link runs the
+    original's initialiser table and drops the objects' own registrations (docs/link.md, step 3), so the static such
+    an initialiser would have set keeps the bytes its object declares. Where the static sits at an original read-only
+    address, the original initialised it at compile time and its bytes are the original's (kNegMax)."""
+    if TOOLS not in sys.path:
+        sys.path.insert(0, TOOLS)
+    import coff_lib
+    listed = {fn['symbol'] for u in units['units'] for fn in u.get('functions', [])}
+    maps = {os.path.splitext(u['source'])[0]: u.get('symbols', {}) for u in units['units']}
+    total, rows = 0, []
+    for dirpath, dirnames, filenames in os.walk(OBJ_DIR):
+        for fn in sorted(filenames):
+            if not fn.endswith('.obj'):
+                continue
+            path = os.path.join(dirpath, fn)
+            with open(path, 'rb') as f:
+                obj = coff_lib.CoffObject(f.read())
+            rel = os.path.relpath(path, OBJ_DIR).replace('\\', '/')
+            for sec in obj.sections:
+                if sec is None or not sec.name.startswith('.CRT$XCU'):
+                    continue
+                for r in sec.relocs:
+                    total += 1
+                    s = obj.symbols[r[1]]
+                    name = s.name if isinstance(s, coff_lib.Symbol) else str(s)
+                    if name in listed:
+                        continue
+                    var = name[5:-7] if name.startswith('??__E') and name.endswith('@@YAXXZ') else name
+                    m = maps.get(os.path.splitext(rel)[0], {})
+                    addr = m.get(var) or m.get('_' + var)
+                    rows.append(dict(object=rel, initialiser=name, static=var, orig=addr,
+                                     section=original_section(int(addr, 16)) if addr else None))
+    return total, sorted(rows, key=lambda x: (x['object'], x['initialiser']))
 
 
 def interior(methods, extract):
@@ -1093,6 +1154,8 @@ def merge(args):
             rec['live'] = where
             if root:
                 rec['root'] = root
+        elif 'R1' in fam and in_tls(o):
+            rec['live'] = 'runtime'
         if o in RUNTIME_TRACED:
             rec['runtime'] = RUNTIME_TRACED[o]
         if len(cells) >= 2:
@@ -1132,6 +1195,7 @@ def merge(args):
     isets, idetail, w2_code, isites = interior(methods, extract)
     unpl = unplaced(methods, entries)
     r5, nortti = locator_sets(methods)
+    crt = crt_registrations(units_json)
 
     # 3. rules: per rule and method, the items, the stops, and the stops' liveness
     per_rule = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
@@ -1143,7 +1207,7 @@ def merge(args):
                 continue
             per_rule[f][WORKER[m]][c['s']] += 1
             if c['s'] == 'stop':
-                s = stops_by_rule[f].setdefault(o, dict(methods=[], live=live.at(o)[0] or 'n/a',
+                s = stops_by_rule[f].setdefault(o, dict(methods=[], live=stop_liveness(o, f, live),
                                                         runtime=RUNTIME_TRACED.get(o, '')))
                 s['methods'].append(WORKER[m])
                 if m == 'runtime' and c['c'] == 'E':
@@ -1161,6 +1225,7 @@ def merge(args):
                interior={w: sorted(s) for w, s in isets.items()}, interior_detail=idetail,
                unplaced={w: sorted(s) for w, s in unpl.items()},
                locators={w: sorted(s) for w, s in r5.items()}, no_rtti={w: sorted(s) for w, s in nortti.items()},
+               crt_registrations=dict(total=crt[0], unlisted=crt[1]),
                stops={f: s for f, s in sorted(stops_by_rule.items())},
                per_rule={f: {w: dict(c) for w, c in v.items()} for f, v in sorted(per_rule.items())},
                items=items_out)
@@ -1179,15 +1244,28 @@ def merge(args):
     log('wrote %s (%.0f s)' % (COMPILED, time.time() - t0))
 
     blocks = render(methods, rows, names, hist, agree, groups, isets, idetail, w2_code, isites, entries, unpl, r5,
-                    nortti, per_rule, stops_by_rule, live, fams, w6cat, extract)
+                    nortti, per_rule, stops_by_rule, live, fams, w6cat, extract, crt)
     put_blocks(args.doc, blocks)
     log('updated %d tables in %s' % (len(blocks), os.path.relpath(args.doc, ROOT)))
     return 0
 
 
 def render(methods, rows, names, hist, agree, groups, isets, idetail, w2_code, isites, entries, unpl, r5, nortti,
-           per_rule, stops_by_rule, live, fams, w6cat, extract):
+           per_rule, stops_by_rule, live, fams, w6cat, extract, crt):
     b = collections.OrderedDict()
+
+    # R6's reach: the objects' .CRT$XCU registrations no unit lists
+    total, unlisted = crt
+    what = {'.rdata': 'an original constant, initialised at compile time: R6 (its bytes are the original\'s)',
+            '.bss': 'zero in the original\'s file; not R6', '.data': 'initialised data in the original; not classed',
+            None: 'no original address (a decomp-only static); not R6'}
+    rr = [['`%s`' % x['object'], '`%s`' % short(x['initialiser'], 60),
+           '`%s` (%s)' % (x['orig'], x['section']) if x['orig'] else '-', what.get(x['section'], '')]
+          for x in unlisted]
+    b['crt'] = ('%s of the objects\' %s `.CRT$XCU` registrations name an initialiser no unit lists:\n\n'
+                % (fmt(len(unlisted)), fmt(total)) +
+                md_table(['object', 'initialiser', 'the static in the original', 'what it means'], rr,
+                         ['---', '---', '---', '---']))
     W = [w for w, m in METHODS]
 
     # inputs
@@ -1322,25 +1400,27 @@ def render(methods, rows, names, hist, agree, groups, isets, idetail, w2_code, i
         st = stops_by_rule.get(f, {})
         lv = collections.Counter(s['live'] for s in st.values())
         rt = sum(1 for s in st.values() if s['runtime'])
-        row += [fmt(len(st)), fmt(lv.get('strict', 0)), fmt(lv.get('slot', 0)), fmt(lv.get('dead', 0)),
-                fmt(lv.get('n/a', 0)), fmt(rt)]
+        row += [fmt(len(st)), fmt(lv.get('strict', 0)), fmt(lv.get('runtime', 0)), fmt(lv.get('slot', 0)),
+                fmt(lv.get('dead', 0)), fmt(lv.get('n/a', 0)), fmt(rt)]
         rr.append(row)
-    b['rules'] = md_table(['rule'] + W + ['stop addresses', 'live', 'slot only', 'dead', 'no W8 item', 'W6 evidence'],
-                          rr, ['---'] + ['---:'] * (len(W) + 6))
+    b['rules'] = md_table(['rule'] + W + ['stop addresses', 'live (walk)', 'live (run time)', 'slot only', 'dead',
+                                          'no liveness', 'W6 evidence'],
+                          rr, ['---'] + ['---:'] * (len(W) + 7))
 
-    # order of attack
-    order = sorted(RULES, key=lambda f: (-collections.Counter(s['live'] for s in stops_by_rule.get(f, {}).values())
-                                         .get('strict', 0), -len(stops_by_rule.get(f, {}))))
+    # order of attack: by live stops (the walk's, and the TLS stops W6 proved live at run time)
+    def live_n(f):
+        c = collections.Counter(s['live'] for s in stops_by_rule.get(f, {}).values())
+        return c.get('strict', 0) + c.get('runtime', 0)
+    order = sorted(RULES, key=lambda f: (-live_n(f), -len(stops_by_rule.get(f, {}))))
     rr = []
-    for i, f in enumerate(order, 1):
-        st = stops_by_rule.get(f, {})
-        if not st:
-            continue
+    for i, f in enumerate([f for f in order if stops_by_rule.get(f)], 1):
+        st = stops_by_rule[f]
         lv = collections.Counter(s['live'] for s in st.values())
         rt = [o for o, s in st.items() if s['runtime']]
-        rr.append([i, f, fmt(len(st)), fmt(lv.get('strict', 0)), fmt(lv.get('slot', 0) + lv.get('dead', 0)),
-                   fmt(lv.get('n/a', 0)), ', '.join('`%s`' % o for o in rt[:4]) + (' +%d' % (len(rt) - 4) if len(rt) > 4 else '')])
-    b['attack'] = md_table(['#', 'rule', 'stop addresses', 'live (strict walk)', 'slot only or dead', 'no W8 item',
+        rr.append([i, f, fmt(len(st)), fmt(lv.get('strict', 0)), fmt(lv.get('runtime', 0)),
+                   fmt(lv.get('slot', 0) + lv.get('dead', 0)),
+                   ', '.join('`%s`' % o for o in rt[:4]) + (' +%d' % (len(rt) - 4) if len(rt) > 4 else '')])
+    b['attack'] = md_table(['#', 'rule', 'stop addresses', 'live (walk)', 'live (run time, W6)', 'slot only or dead',
                             'W6 evidence at'], rr, ['---:', '---', '---:', '---:', '---:', '---:', '---'])
     return b
 

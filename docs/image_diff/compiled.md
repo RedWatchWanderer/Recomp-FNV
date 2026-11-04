@@ -58,8 +58,10 @@ reports' own data.
 - **Liveness is W8's walk, re-run.** W8 writes `live` and `root` on its 122 F rows only. `compile.py extract`
   imports `reach.py` unchanged, builds the original's graph and walks it, and keeps for every one of its 164,956
   items whether the strict walk (entry point, initialiser tables) reaches it (`strict`), only a vftable or table
-  slot does (`slot`), or nothing does (`dead`). Addresses in the `.tls` template (0x01272000–0x012722c4) get no
-  liveness: code reaches them through SECREL offsets, which are not the references W8's walk follows.
+  slot does (`slot`), or nothing does (`dead`). Addresses in the `.tls` template (0x01272000–0x012722c4) are not
+  seen by the walk: code reaches them through SECREL offsets, which are not the references W8's walk follows. The
+  TLS rule's stops there count as live at run time instead (`runtime`), because W6 proved the split live: its
+  +0x294 copies decided a loaded form's save record (d. below; the manager's decision).
 - **The interior slots are each tool's own.** W1, W5 and W8 count their interior slots in their acceptance code
   and write the count only. `extract` runs each of the three unchanged into a scratch folder, with the tool's own
   counting lines re-executed over the tool's own objects (`compile.py`, `extract_reloc`, `extract_bytes`,
@@ -122,7 +124,7 @@ The disagreements, every group with its reason; at stop and debt severity every 
 | 27 | R2 | W1 C W7 C | W3 W5 | miss | W3 compares each function's EH by states, try blocks, handlers and funclets, not each clause's caught type (it caught one: the .?AUExcQ@@ record); W5 keys the SpeedTree catches on the descriptor 0x01185d14 it sees at two storages | strict 27 | `0x0116f668` EH handler array, `0x0116f728` EH handler array |
 | 16 | R3 | W5 C W8 A | W1 W3 W4 | miss | W1 its stated blind spot: T's inverse runs to the next map name, so a reference past a short island into padding reads as translated; W3 judges a reference by T over the original item's extent; past the island it reaches a piece T also places; W4 judges name + offset by content; zero bytes (.bss) match by accident (its P4 caveat: 6,398 fields not judged) | strict 16 | `0x00a9bb60` ?FUN_00a9bb60@@YAXXZ, `0x00b70820` ?UpdateWaterTint@@YAXIPAUWaterStub@@M@Z |
 | 9 | R1 | W5 C W7 C | W2 W4 | universe | W2 measures declarations; TLS fields are SECREL offsets it does not follow; W4 compares base-relocated fields only; SECREL offsets are outside it |  | `0x0127225c` ?_tls_var_00441290@@3_NA, `0x0127225d` ?g_tlsValue@@3_NA |
-| 7 | R2 | W1 C | W3 W4 W5 W8 | definition | W1 keys a wrong-class cast on the casting function (rule 2: 8 casts); W2/W3/W4/W5 key it on the descriptor; W8 reports only TESTopicInfo::InitItem's (its report gives no reason for the others) | strict 7 | `0x00479b00` ?InitItem@BGSIdleCollection@@QAEXPAVTESForm@@@Z, `0x004abfe0` ?QueueBipedObjectLoads@BipedAnim@@QAEXIW4IO_TAS… |
+| 7 | R2 | W1 C | W3 W4 W5 W8 | definition | W1 keys a wrong-class cast on the casting function (rule 2: 8 casts); W2/W3/W4/W5 key it on the descriptor; W8 reports only TESTopicInfo::InitItem's, a miss: the bytes show all eight | strict 7 | `0x00479b00` ?InitItem@BGSIdleCollection@@QAEXPAVTESForm@@@Z, `0x004abfe0` ?QueueBipedObjectLoads@BipedAnim@@QAEXIW4IO_TAS… |
 | 6 | R5 | W5 C | W1 W3 W4 | definition | records behind a wrong slot -1: W5 follows the relink's fields from it into a decomp object's own records (a byte or a name differs); W1 flags some of them, W3 has no storage for the others, W4 judges option A's copies, which nothing on that path reaches | strict 6 | `0x01132e34` class hierarchy descriptor, `0x01132e44` base class array |
 | 5 | R1 | W4 C W5 C W7 C | W2 | universe | W2 measures declarations; TLS fields are SECREL offsets it does not follow |  | `0x01272008` ?tls_pList@fnv_anon_extradatalist@@3PAVBaseExtr…, `0x0127200c` ?tls_counter@@3HA |
 | 5 | R3 | W6 E | W1 W4 W5 W8 | definition | an NVAPI entry left at its stub: the static methods see the original's load-time bytes; the cause they do see is the unnamed pair at 0x011a6230 (W1, W5: F, no storage) | strict 5 | `0x011a6238` ?DAT_011a6238@@3P6AXXZA, `0x011a6240` _fnv_data_011a6240 |
@@ -168,9 +170,9 @@ The disagreements, every group with its reason; at stop and debt severity every 
 | 1 | R2 | W1 C W8 C | W3 W4 W5 | definition | W1 and W8 key the cast on TESTopicInfo::InitItem; W2/W3/W4/W5 on BGSPerk's descriptor 0x011861dc | strict 1 | `0x0061d290` ?InitItem@TESTopicInfo@@UAEXXZ |
 | 1 | R2 | W2 C W3 C W4 C W5 C | W1 W6 | definition | W1 keys a wrong-class reference on the function or handler array that holds it; W6 compares a descriptor's run-time bytes; which descriptor code passes is not data | strict 1 | `0x011861dc` ??_R0?AVBGSPerk@@@8 |
 | 1 | R2 | W3 C W5 C W7 C | W1 W4 W6 | definition | W1 keys a wrong-class reference on the function or handler array that holds it; W4 keys the SpeedTree catches on the 29 FuncInfos (P9) and casts on the descriptor; W6 compares a descriptor's run-time bytes; which descriptor code passes is not data | strict 1 | `0x01185d14` .?AVexception@std@@ |
-| 1 | R2 | W4 B W7 C | W1 W2 W5 W8 | open | W1 keys a wrong-class reference on the function or handler array that holds it; W2 judges only addresses an object declares; EH tables and compiler records are W1/W3/W4/W5's; W5 keys the SpeedTree catches on the descriptor 0x01185d14 it sees at two storages; W8 reports one wrong-class cast (TESTopicInfo::InitItem); it does not say why the other casts read the same to it | strict 1 | `0x0116f904` __TI1?AVexception@std@fnv_00b05420@@ |
+| 1 | R2 | W4 B W7 C | W1 W2 W5 W8 | miss | W1 keys a wrong-class reference on the function or handler array that holds it; W2 judges only addresses an object declares; EH tables and compiler records are W1/W3/W4/W5's; W5 keys the SpeedTree catches on the descriptor 0x01185d14 it sees at two storages; W8 reports one wrong-class cast (TESTopicInfo::InitItem); the bytes show all eight, in functions on its own strict walk (compiled.md, the corrections) | strict 1 | `0x0116f904` __TI1?AVexception@std@fnv_00b05420@@ |
 | 1 | R2 | W4 B W7 C | W1 W5 | definition | W1 keys a wrong-class reference on the function or handler array that holds it; W5 keys the SpeedTree catches on the descriptor 0x01185d14 it sees at two storages | strict 1 | `0x0116f9a4` __CTA1?AVexception@std@fnv_00b05420@@ |
-| 1 | R2 | W7 C | W1 W4 W5 W8 | open | W1 keys a wrong-class reference on the function or handler array that holds it; W4 keys the SpeedTree catches on the 29 FuncInfos (P9) and casts on the descriptor; W5 keys the SpeedTree catches on the descriptor 0x01185d14 it sees at two storages; W8 reports one wrong-class cast (TESTopicInfo::InitItem); it does not say why the other casts read the same to it | strict 1 | `0x01140d08` CatchableType .?AVexception@std@@ |
+| 1 | R2 | W7 C | W1 W4 W5 W8 | miss | W1 keys a wrong-class reference on the function or handler array that holds it; W4 keys the SpeedTree catches on the 29 FuncInfos (P9) and casts on the descriptor; W5 keys the SpeedTree catches on the descriptor 0x01185d14 it sees at two storages; W8 reports one wrong-class cast (TESTopicInfo::InitItem); the bytes show all eight, in functions on its own strict walk (compiled.md, the corrections) | strict 1 | `0x01140d08` CatchableType .?AVexception@std@@ |
 | 1 | R3 | W1 C W5 C | W3 W4 W8 | miss | W3 judges a reference by T over the original item's extent; past the island it reaches a piece T also places; W4 judges name + offset by content; zero bytes (.bss) match by accident (its P4 caveat: 6,398 fields not judged); W8 keys it on the functions that reach past the island | strict 1 | `0x00cd7850` ?FUN_00cd7850@@YAHABUS_00cd7850_Vec@@PBU1@ABUS_… |
 | 1 | R3 | W1 C W5 C W8 A | W4 | miss | W4 judges name + offset by content; zero bytes (.bss) match by accident (its P4 caveat: 6,398 fields not judged) | strict 1 | `0x00b861d0` ?FUN_00b861d0@Owner@@QAE_NXZ |
 | 1 | R3 | W1 D W4 B W6 E | W3 | miss | W3 judges a reference by T over the original item's extent; past the island it reaches a piece T also places | strict 1 | `0x011ac04a` corr@011ac04a |
@@ -303,9 +305,12 @@ play state with no static counterpart, as `runtime.md` says:
 | `0x01268318` | ?DAT_01268318@@3HA | play state | W1 OK W4 OK W5 OK |
 <!-- /compile:runtime -->
 
-**What the compile corrects in the reports** (each checked here, outside every tool):
+**What the compile corrects in the reports** (each checked here, outside every tool). These are corrections to the
+merged reports: the reports stay as merged, and this section is the record. The manager accepted the first three on
+2026-11-04.
 
-- *W3's address-fields stops at 0x00fc791c, 0x00fc7926, 0x00fde577, 0x00fde581 and 0x010a3dcc are not findings.*
+- *W3's address-fields stops at 0x00fc791c, 0x00fc7926, 0x00fde577, 0x00fde581 and 0x010a3dcc are not findings*
+  (corrects `ghidra.md`, "Findings by rule", `address-fields`).
   W3's T gives a code.obj island the extent of Ghidra's function there. `.text$fnv00fc791c` is 10 bytes (the map:
   `0001:00a8e450 00000016H`, 12 bytes of alignment padding, then the island at 0x00e8f45c). So W3 compares the
   original's 0x00fc7926.. (the listed initialiser `??__Eg_0126fc94`, whose relink copy is at 0x00f0b1f0) with the
@@ -315,14 +320,19 @@ play state with no static counterpart, as `runtime.md` says:
   this. W3's other 4 address-fields stops are real (the `"@\nT"` literal, QuantityMenu's `int`, TrapEntry's slot
   1; and 0x01270a6c, where T places the decomp's `_FUN_00ec61c0` at libcmt memset's address, which is W5's memset
   group).
-- *FUN_00853de0 (and 0x011a11fc) is not a stop.* W1 (other), W3 (`bind-by-address`), W4 (P5) and W5 flag the base
+- *FUN_00853de0 (and 0x011a11fc) is not a stop* (corrects `reloc.md` "Other stops", `ghidra.md` `bind-by-address`,
+  `linkrecords.md` P5 and `bytes.md`; `reach.md` is right). W1 (other), W3 (`bind-by-address`), W4 (P5) and W5 flag the base
   field `DAT_011a11fc - 4000`. W8 calls it a biased base, and the source agrees: `FUN_00853de0` reads
   `DAT_011a11fc[index - 1000]` only when `index >= 1000` (fnv_decomp `src/fallout/misc/saveload/bgssaveloadstructs.cpp`
   lines 116-123). The unit's map binds that name to the table at 0x011a219c = 0x011a11fc + 0xfa0, which globals.obj
   keeps whole, so every address the code forms is right in the relink.
-- *`??_R0?AVTESObjectANIO@@@8` is bound to TESIdleForm's descriptor by five units, not three* (highprocess,
-  bgsidlecollection, packageeventaction, tesidleform, tesobjectanio, in units.json; W8's count). `reloc.md`'s rule
-  2 table names the first three, though its cast list has all five units' casts.
+- *`??_R0?AVTESObjectANIO@@@8` is bound to TESIdleForm's descriptor by five units, not three* (corrects `reloc.md`,
+  rule 2's table): highprocess, bgsidlecollection, packageeventaction, tesidleform and tesobjectanio, in units.json
+  (W8's count). `reloc.md`'s rule 2 table names the first three, though its cast list has all five units' casts.
+- *All eight wrong-class casts reach the wrong class in reached code, not only `TESTopicInfo::InitItem`'s*
+  (corrects `reach.md`, "C: verified code reaching another storage", "Only InitItem's reaches the wrong class in the
+  relink's reached code"). The bytes of both images show all eight (b., "The wrong-class casts"), and all eight
+  casting functions are on W8's own strict walk.
 
 ## b. The reconciliations
 
@@ -554,19 +564,32 @@ units bind the same name to TESFaction's own descriptor (0x01184704), so the nam
 W8 counts 10 bindings of 5 names by 9 units naming another class, against 1,197 that name the original's class and
 253 that differ by `struct`/`class` only.
 
-**The casts it reaches** (W1, rule 2), each passing another class's descriptor:
+**The casts it reaches, site by site.** W1 lists them (rule 2). Each was checked here in both images' bytes: the
+descriptor the original's field holds, against the class name at the relink's target. The source line says whether
+the cast stands alone or is one of a tried pair, and that decides whether the swap has an effect:
 
-| function | relink passes | the original passes |
-|---|---|---|
-| `BipedAnim::QueueBipedObjectLoads` | TESFaction's descriptor | TESNPC's |
-| `LowProcess::ResolvePackageTarget` | TESFaction's | TESNPC's |
-| `BGSIdleCollection::InitItem`, `TESObjectANIO::InitItem`, `TESIdleForm::BuildIdleParentPath`, `PackageEventActionData::InitItem`, `HighProcess::LoadGame` | TESObjectANIO's | TESIdleForm's |
-| `TESTopicInfo::InitItem` | ActorValueInfo's (via `?typeinfo_BGSPerk@@3HB` in actorvalue.obj) | BGSPerk's |
+| site | source (fnv_decomp `src/`) | the cast | original / relink | effect |
+|---|---|---|---|---|
+| `BipedAnim::QueueBipedObjectLoads` +0x27 | `fallout_shared/bipedanim.cpp:558` | alone: `(TESNPC*)dynamic_cast<TESFaction*>(…)`, then `if (npc)` | TESNPC / TESFaction | NULL for every NPC: the NPC's biped parts and body-texture models are never queued (what loads them instead was not traced; the plays show the town's NPCs). Stop |
+| `LowProcess::ResolvePackageTarget` +0x612 | `fallout/ai/lowprocess.cpp:1021` | alone: `TESFaction* faction = dynamic_cast<TESFaction*>(…->GetOwner()); if (faction) …` | TESNPC / TESFaction | an NPC owner gives no target where the original finds one; a faction owner passes where the original's cast rejects it. Stop |
+| `BGSIdleCollection::InitItem` +0x5b | `fallout_shared/bgsidlecollection.cpp:26` | alone, its result used as a TESIdleForm | TESIdleForm / TESObjectANIO | NULL for every idle: the collection's slots are not resolved. Stop |
+| `TESObjectANIO::InitItem` +0x55 | `fallout_shared/tesobjectanio.cpp:15` | alone | TESIdleForm / TESObjectANIO | `pObject` NULL where the original resolves the idle. Stop |
+| `TESIdleForm::BuildIdleParentPath` +0x7b | `fallout_shared/tesidleform.cpp:132` | alone, `TESIdleForm* idle = dynamic_cast<TESObjectANIO*>(…)` | TESIdleForm / TESObjectANIO | every element NULL: the parent path is not built. Stop |
+| `PackageEventActionData::InitItem` +0x2b | `fallout_shared/packageeventaction.cpp:16` | alone | TESIdleForm / TESObjectANIO | the idle not resolved, and the "Unable to find Idle" warning instead. Stop |
+| `HighProcess::LoadGame` +0x718 | `fallout/ai/highprocess.cpp:338` | alone, stored as `(TESIdleForm*)` | TESIdleForm / TESObjectANIO | the saved idle restored as NULL on every load. Stop |
+| `TESTopicInfo::InitItem` +0x374 and +0x3b1 | `fallout_shared/testopicinfo.cpp:472, 477` | a tried pair into one base pointer: the first cast, else the second, into `m_pPerkSkillStat` | +0x374: BGSPerk / ActorValueInfo; +0x3b1: ActorValueInfo / ActorValueInfo | **not harmless**: a pair would be if the relink only swapped the order, but it tests ActorValueInfo twice and BGSPerk never. A topic info linked to a perk gets NULL; one linked to an actor value works. Stop |
+
+The bytes give the outcome at TESTopicInfo's two sites: both reach 0x01104158, actorvalue.obj's ActorValueInfo
+descriptor, which that unit also names `?typeinfo_BGSPerk@@3HB` (its own misleading name, bound to 0x0119a554).
+How link.py's binder arrives there is a reading, not traced in link.py. The second site would be rebound by its
+original pointer (0x0119a554) to that pointer's owner, ActorValueInfo's descriptor, which is right. The first
+stays on `??_R0?AVActorValueInfo@@@8`, a name two addresses share, which resolves by name to the same descriptor,
+which is wrong.
 
 **The three views agree once linked.** W1 keys the eight casts on the casting functions. W2, W3, W4 and W5 key the
 same faults on the descriptors 0x01183a1c, 0x01186a18 and 0x011861dc. W3's "name-based redirect" is the same
-`redirect_descriptors` behaviour seen from the image. W8 reports only TESTopicInfo's (its report does not say why
-the others read the same to it). The SpeedTree catches (29 clauses catching a decomp-invented class instead of
+`redirect_descriptors` behaviour seen from the image. W8 reports only TESTopicInfo's, which is a miss: the bytes
+show all eight (the corrections in a.). The SpeedTree catches (29 clauses catching a decomp-invented class instead of
 `std::exception`, `pe.md`) are this mechanism in EH tables. Those units' own descriptors are placed nowhere, so not
 even the by-address rule would reach them (`linkrecords.md`, P9).
 
@@ -578,18 +601,18 @@ items in brackets; then the stop addresses across all methods, by liveness. A st
 strict walk (its entry point and initialiser tables) reaches the address, which is W8's walk re-run.
 
 <!-- compile:rules -->
-| rule | W1 | W2 | W3 | W4 | W5 | W6 | W7 | W8 | stop addresses | live | slot only | dead | no W8 item | W6 evidence |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **R1** | 819 (819) | 1 (0) |  | 9 (1) | 25 (24) | 21 (0) | 22 (21) |  | 842 | 773 | 46 | 0 | 23 | 7 |
-| **R2** | 41 (39) | 3 (3) | 35 (4) | 32 (32) | 9 (9) |  | 33 (33) | 1 (1) | 80 | 80 | 0 | 0 | 0 | 0 |
-| **R3** | 6 (6) | 1 (1) | 7 (7) | 4 (3) | 25 (25) | 22 (8) |  | 21 (21) | 41 | 39 | 0 | 2 | 0 | 8 |
-| **R4** | 3 (3) | 7 (7) | 23 (13) | 10 (10) | 11 (11) |  |  | 9 (9) | 22 | 22 | 0 | 0 | 0 | 2 |
-| **R5** | 214 (214) | 2 (2) | 208 (208) |  | 221 (220) |  |  |  | 229 | 222 | 7 | 0 | 0 | 1 |
-| **R6** | 3 (2) | 3 (2) | 1 (1) | 3 (3) | 5 (5) |  |  |  | 6 | 6 | 0 | 0 | 0 | 0 |
-| **R7** | 2 (0) |  | 63 (3) | 2 (1) | 1,270 (2) |  | 44 (1) | 241 (0) | 7 | 7 | 0 | 0 | 0 | 0 |
-| **R8** | 1 (1) | 1 (0) |  | 1 (1) | 1 (1) | 4 (0) | 1 (0) |  | 1 | 1 | 0 | 0 | 0 | 0 |
-| **R9** | 3 (3) | 2 (2) |  | 3 (3) | 7 (7) |  |  |  | 7 | 6 | 1 | 0 | 0 | 0 |
-| **R10** |  |  |  |  |  |  | 232 (0) |  | 0 | 0 | 0 | 0 | 0 | 0 |
+| rule | W1 | W2 | W3 | W4 | W5 | W6 | W7 | W8 | stop addresses | live (walk) | live (run time) | slot only | dead | no liveness | W6 evidence |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **R1** | 819 (819) | 1 (0) |  | 9 (1) | 25 (24) | 21 (0) | 22 (21) |  | 842 | 773 | 23 | 46 | 0 | 0 | 7 |
+| **R2** | 41 (39) | 3 (3) | 35 (4) | 32 (32) | 9 (9) |  | 33 (33) | 1 (1) | 80 | 80 | 0 | 0 | 0 | 0 | 0 |
+| **R3** | 6 (6) | 1 (1) | 7 (7) | 4 (3) | 25 (25) | 22 (8) |  | 21 (21) | 41 | 39 | 0 | 0 | 2 | 0 | 8 |
+| **R4** | 3 (3) | 7 (7) | 23 (13) | 10 (10) | 11 (11) |  |  | 9 (9) | 22 | 22 | 0 | 0 | 0 | 0 | 2 |
+| **R5** | 214 (214) | 2 (2) | 208 (208) |  | 221 (220) |  |  |  | 229 | 222 | 0 | 7 | 0 | 0 | 1 |
+| **R6** | 3 (2) | 3 (2) | 1 (1) | 3 (3) | 5 (5) |  |  |  | 6 | 6 | 0 | 0 | 0 | 0 | 0 |
+| **R7** | 2 (0) |  | 63 (3) | 2 (1) | 1,270 (2) |  | 44 (1) | 241 (0) | 7 | 7 | 0 | 0 | 0 | 0 | 0 |
+| **R8** | 1 (1) | 1 (0) |  | 1 (1) | 1 (1) | 4 (0) | 1 (0) |  | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
+| **R9** | 3 (3) | 2 (2) |  | 3 (3) | 7 (7) |  |  |  | 7 | 6 | 0 | 1 | 0 | 0 | 0 |
+| **R10** |  |  |  |  |  |  | 232 (0) |  | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 <!-- /compile:rules -->
 
 **R1, TLS: one storage per original TLS offset.** Give `.tls` the original's 708-byte template with its initial
@@ -603,7 +626,8 @@ bytes, and bind every SECREL field of verified code by the original's offset. Ke
   TLS duplicates as notes. link.json: 1,980 "TLS bound by name", 22 "rebound (image, TLS)". `__tls_index` has two
   storages: libcmt's (1,060 fields, the loader writes it) and the decomp's `?DAT_0126fd98@@3IA` (11 fields, never
   written, right by luck since the index is 0) (W5, W1, W4 P6).
-- Stops: 819 functions (W1) and 23 TLS variables (W5, W7). 773 of the functions are live.
+- Stops: 819 functions (W1), 773 of them live by the walk; and 23 TLS variables (W5, W7), live at run time by W6's
+  proof of the rule (the walk cannot see `.tls`).
 - Worked example (W6): the per-thread save-load flags at the original's TLS+0x294. `SetThreadAllowChanges`
   (FUN_004623f0, fallout_shared/tesdatahandler.cpp) writes its copy at +0xc07c; `GetThreadAllowChanges`
   (FUN_00462480, staging/blk_00460000_od.cpp) reads its own at +0x12074. Loading records 390 placed references of
@@ -621,7 +645,9 @@ type of a catch clause.
 - Stops: 80 addresses (29 FuncInfos, 27 + 2 handler arrays, 2 try-block maps, the casting functions, the
   descriptors, the throw records), all live.
 - Worked example: `TESTopicInfo::InitItem` at 0x0061d604 pushes ActorValueInfo's descriptor where the original
-  pushes BGSPerk's: testopicinfo.cpp's map has the two names swapped (W8, W1, W2-W5).
+  pushes BGSPerk's: testopicinfo.cpp's map has the two names swapped (W8, W1, W2-W5). Its second cast tests
+  ActorValueInfo too, so a topic info linked to a perk gets NULL. Every one of the eight casts changes what its
+  code gets (b., "The wrong-class casts", site by site).
 
 **R3, islands: whole extent, and name + offset by address.** globals.obj covers an original item's whole extent:
 unnamed bytes between two islands of one item, and arrays the decomp declares as a pointer. A reference written as
@@ -663,7 +689,9 @@ at slot -1 begins 4 bytes earlier, and the locator (with its hierarchy, option A
 read-only data, a definition stays only when its bytes are the original's over what the code reads. That covers
 statics and every named constant, not only `$SG`/`??_C@`/`__real@` names and externals. An alias
 (`/ALTERNATENAME`) whose target is a literal names the original's copy unless the literal holds the original's
-bytes. A literal never stands for writable data.
+bytes. A literal never stands for writable data. And a static that an object registers in `.CRT$XCU` with an
+initialiser no unit lists was initialised at compile time in the original. The link runs the original's
+initialiser table and drops the objects' own registrations, so such a static must take the original's bytes.
 - Whole image: W1 has 1 (PathBounds). W2 has 2 B stops (0x010231d8: 256.0 read as 200.0 by 11 of 24
   references; 0x011872b4: a writable 88-byte buffer read at the literal `"CELL:"` by 8 of 9). W4 has P1 and P2.
   W5 has kNegMax and the 200.0.
@@ -673,8 +701,29 @@ bytes. A literal never stands for writable data.
   the object registers `??__ENEG_INFINITY_69B@@YAXXZ` in `.CRT$XCU` (checked in
   `C:/fnv-toolchain/obj/src/staging/blk_00680000_od.obj`). The link runs the original's initialiser table and drops
   the objects' own registrations (docs/link.md step 3), so the static stays 0.0, and `PathBounds69B::FUN_0069be00`
-  reads 0.0 where the original reads −FLT_MAX. A rule candidate follows: an object's `.CRT$XCU` entry for an
-  initialiser no unit lists marks a static the original initialised at compile time. Those were not counted here.
+  reads 0.0 where the original reads −FLT_MAX.
+- The reach of the `.CRT$XCU` clause, counted over the built objects (`compile.py`, `crt_registrations`: every
+  `.CRT$XCU` relocation of every object in `C:/fnv-toolchain/obj`, against every symbol units.json lists):
+
+<!-- compile:crt -->
+7 of the objects' 10,526 `.CRT$XCU` registrations name an initialiser no unit lists:
+
+| object | initialiser | the static in the original | what it means |
+|---|---|---|---|
+| `src/fallout_shared/tempeffects/bstempeffectsimpledecal.obj` | `??__E?ms_pPreloadDecalDataFile@BSTempEffectSimpleDecal@@1V?…` | `0x011d6c40` (.bss) | zero in the original's file; not R6 |
+| `src/fallout_shared/tempeffects/bstempeffectsimpledecal_ob1_variant.obj` | `??__E?ms_pPreloadDecalDataFile@BSTempEffectSimpleDecal@@1V?…` | - | no original address (a decomp-only static); not R6 |
+| `src/gamebryo2.2/corelibs/nimain/nitrishapedata_h_unit.obj` | `??__Es_SNAMemBlocks@@YAXXZ` | - | no original address (a decomp-only static); not R6 |
+| `src/havok/physics/utilities/visualdebugger/viewer/dynamics/hkprigidbodycentreofmassviewer.obj` | `??__Eforce_vtable@fnv_00d6a1f0@@YAXXZ` | - | no original address (a decomp-only static); not R6 |
+| `src/staging/blk_00680000_od.obj` | `??__ENEG_INFINITY_69B@@YAXXZ` | `0x01015f5c` (.rdata) | an original constant, initialised at compile time: R6 (its bytes are the original's) |
+| `src/staging/blk_00ac0000_od_ob1_variant.obj` | `??__E?id@?$codecvt@DDH@std@@2V0locale@2@A@@YAXXZ` | `0x011c33e0` (.bss) | zero in the original's file; not R6 |
+| `src/staging/blk_00ac0000_od_ob1_variant.obj` | `??__E?id@codecvt@fnv_00acfab0@@2U02@A@@YAXXZ` | - | no original address (a decomp-only static); not R6 |
+<!-- /compile:crt -->
+
+  So the clause has one static to fix, kNegMax, at an original constant. Two sit in `.bss`: the NiPointer static
+  `ms_pPreloadDecalDataFile`, a null pointer and so all zeros in either program, and `std::codecvt<char,char,int>::id`,
+  which is R8's library object. Four have no address in their unit's map: the NiPointer static's `_ob1_variant`
+  twin, `s_SNAMemBlocks`, `force_vtable@fnv_00d6a1f0`, and the decomp's own `codecvt` in namespace `fnv_00acfab0`.
+  They have no original bytes to take.
 
 **R7, calls and code pointers bind by original address.** A call or a code pointer whose original target has a
 storage in the relink binds to that storage, also when a unit names a runtime function for game code or another
@@ -715,32 +764,38 @@ initialiser slots.
 
 ### The order of attack
 
-By live stops fixed, with W6's run-time evidence where it measured something:
+By live stops fixed (the walk's, and the TLS stops W6 proved live at run time), with W6's run-time evidence where
+it measured something:
 
 <!-- compile:attack -->
-| # | rule | stop addresses | live (strict walk) | slot only or dead | no W8 item | W6 evidence at |
+| # | rule | stop addresses | live (walk) | live (run time, W6) | slot only or dead | W6 evidence at |
 |---:|---|---:|---:|---:|---:|---|
-| 1 | R1 | 842 | 773 | 46 | 23 | `0x004121b0`, `0x004623f0`, `0x00462480`, `0x00469570` +3 |
-| 2 | R5 | 229 | 222 | 7 | 0 | `0x010ce838` |
+| 1 | R1 | 842 | 773 | 23 | 46 | `0x004121b0`, `0x004623f0`, `0x00462480`, `0x00469570` +3 |
+| 2 | R5 | 229 | 222 | 0 | 7 | `0x010ce838` |
 | 3 | R2 | 80 | 80 | 0 | 0 |  |
-| 4 | R3 | 41 | 39 | 2 | 0 | `0x011a6230`, `0x011a6238`, `0x011a6240`, `0x011a6248` +4 |
+| 4 | R3 | 41 | 39 | 0 | 2 | `0x011a6230`, `0x011a6238`, `0x011a6240`, `0x011a6248` +4 |
 | 5 | R4 | 22 | 22 | 0 | 0 | `0x00d2eae0`, `0x010ce838` |
 | 6 | R7 | 7 | 7 | 0 | 0 |  |
-| 7 | R9 | 7 | 6 | 1 | 0 |  |
+| 7 | R9 | 7 | 6 | 0 | 1 |  |
 | 8 | R6 | 6 | 6 | 0 | 0 |  |
 | 9 | R8 | 1 | 1 | 0 | 0 |  |
 <!-- /compile:attack -->
 
 The address counts weigh rules by how their faults are spread, not by how hard they are:
 
-1. **R1 (TLS)** fixes 773 live functions with one mechanism (30 offsets). It is the only rule with a measured
-   effect on every save.
+1. **R1 (TLS)** fixes 773 live functions and 23 TLS variables live at run time, with one mechanism (30 offsets).
+   It is the only rule with a measured effect on every save.
 2. **R5 (slot -1)** fixes 205 live vftables (+18 records) with one change in the island builder.
 3. **R2 (descriptors)** has 80 live stops: 5 source maps and the SpeedTree units, or one by-address rule.
 4. **R3 (islands)** has 39 live stops over about a dozen gaps, among them NVAPI's table and the water shader.
 5. **R4 (vftable identity)** has 22 live stops, among them the Havok agent's destructor, which W6 hit 73 times.
 
 R7, R9, R6 and R8 have 7, 6, 6 and 1. Each is one rule with a short list.
+
+**R5 and R4 are one piece of work.** Both come from how link.py copies a vftable the decomp declares as data. R5 is
+one change in its island builder (start the island at slot -1); R4 is one change in its binder (every reference
+to the address, an object's own static or stub included, reaches that copy). The link-rules session implements them
+together, so R4's place in the list does not mean later.
 
 ## d. Behaviour
 
@@ -846,11 +901,14 @@ correction says which:
 In docs/findings.md: section 11 (the A1.3 Ghidra analysis ran without the RTTI, EH and TEB analyzers, W3),
 section 13's Reached, and section 14's 139 addresses, descriptor identity, launch 57's vftable and the 244.
 
-**The spec's rows** (`spec.md` is the manager's, so this commit leaves it alone):
+**The spec's rows.** `spec.md` is the manager's. At the manager's decision, a follow-up commit put the interior-slot
+definition where acceptance 1 counted 244 slots (16 by the image). The other rows are recorded here, not applied:
 - acceptance 2 says 8 missing imports; there are 9, and W8 reads them as dead in both.
 - acceptance 2 calls the 146 no-locator vftables D; the original has none either, and the D that matter are the
   211 of R5.
 - acceptance 1 says hkpBvTreeStreamAgent's vftable is fixed at 14 slots; its destructor still stores the 4-slot
   static, and slot -1 is 0.
-- acceptance 1 counts 244 interior slots; by the image there are 16.
 - acceptance 3 expects 0 differences; W5 finds 0 bytes and 286 fields that are findings.
+
+The same follow-up added the manager's two pointers to the Ghidra re-analysis (`docs/ghidra_reanalysis.md`): a
+Hazards paragraph in docs/link.md and a status line under plan A1.3.

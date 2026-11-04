@@ -96,6 +96,7 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
         `new[]` and `delete[]`. They need real names first (`docs/out_of_scope.md`, "Recipe names a relink would
         resolve differently").
       - `nvapi.lib`, `dinput8.lib` and several DirectX/Steam/Bink import libraries are not in the toolchain.
+      re-analysed with the Microsoft analyzers 2026-11-04; the link still reads the A1.3 files; switch recipe in docs/ghidra_reanalysis.md
 - [x] Identify data the source declares `extern` but never defines (the `DAT_xxxxxxxx` globals).
       These live in `.data`/`.rdata` in the original; for a relink they need definitions, and for
       byte-identity they need the original initial values — which are game data we can't copy. Decide:
