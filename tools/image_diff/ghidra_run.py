@@ -23,6 +23,7 @@ tools/get_ghidra.ps1 installs to (%USERPROFILE%/ghidra_12.1.4_PUBLIC, %USERPROFI
 import argparse
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -88,14 +89,21 @@ def export(a):
     project_dir, name, program = PROJECTS[a.which]
     out = os.path.join(WORK, 'export', a.which)
     if os.path.exists(out):
-        shutil.rmtree(out)
+        shutil.rmtree(out, onerror=lambda fn, path, exc: (os.chmod(path, stat.S_IWRITE), fn(path)))
     os.makedirs(out)
     code = headless([project_dir, name, '-process', program, '-noanalysis', '-readOnly',
                      '-scriptPath', HERE, '-postScript', 'ghidra_export.java', out], 'export_' + a.which, a.heap)
     meta = os.path.join(out, 'meta.tsv')
     if os.path.exists(meta):
         print(open(meta, encoding='utf-8').read())
+    publish(out)
     return code
+
+
+def publish(folder):
+    """The exports are read by the other image_diff workers: read-only files (cleared again before a rewrite)."""
+    for f in os.listdir(folder):
+        os.chmod(os.path.join(folder, f), stat.S_IREAD)
 
 
 def main():

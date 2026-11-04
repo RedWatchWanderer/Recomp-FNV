@@ -27,6 +27,10 @@ UNITS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abs
 MAP_LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
 OWN = re.compile(r'^[?_]*(?:FUN|DAT|g|UNK|SUB|LAB|PTR|fnvFloat|_fnv_code|_fnv_data|fnv_code|fnv_data)_([0-9a-f]{8})(?:@|$)')
 FNV = re.compile(r'^(.*)\$fnv([0-9a-f]{8})$')
+# a line of the map's section table that is a globals.obj island or a code.obj item:
+#  0002:0009db50 000010b0H .rdata$G00ee6e60        DATA
+SECTION_LINE = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+(\S+\$(?:G|fnv)([0-9a-f]{8}))\s+\S+\s*$',
+                          re.I)
 
 
 class Intervals:
@@ -79,12 +83,24 @@ class T:
         pe = int.from_bytes(head[0x3c:0x40], 'little')
         base = int.from_bytes(head[pe + 52:pe + 56], 'little')
         self.relink_extent = (base + 0x1000, base + int.from_bytes(head[pe + 80:pe + 84], 'little'))
+        nsec = int.from_bytes(head[pe + 6:pe + 8], 'little')
+        sh = pe + 24 + int.from_bytes(head[pe + 20:pe + 22], 'little')
+        section_va = {i + 1: base + int.from_bytes(head[sh + 40 * i + 12:sh + 40 * i + 16], 'little')
+                      for i in range(nsec)}
         self.map_rows = []                       # (relink address, name, object)
+        self.contributions = []                  # (original start, length, relink start, section name)
         with open(os.path.join(snapshot, 'FalloutNV_relink.map'), encoding='latin-1') as f:
             for line in f:
                 m = MAP_LINE.match(line)
                 if m and m.group(3) != '<absolute>' and self.relink_extent[0] <= int(m.group(2), 16) < self.relink_extent[1]:
                     self.map_rows.append((int(m.group(2), 16), m.group(1), m.group(3)))
+                    continue
+                m = SECTION_LINE.match(line)
+                if m:
+                    va = section_va.get(int(m.group(1), 16))
+                    if va is not None:
+                        self.contributions.append((int(m.group(5), 16), int(m.group(3), 16),
+                                                   va + int(m.group(2), 16), m.group(4)))
         self.map_rows.sort()
         self.relink_of = {}
         for a, n, o in self.map_rows:
@@ -109,7 +125,8 @@ class T:
         self.islands = [(int(i['start'], 16), int(i['end'], 16), i.get('kind')) for i in g['islands']]
         with open(os.path.join(snapshot, 'tools_out', 'code_islands.json'), encoding='utf-8') as f:
             c = json.load(f)
-        self.code_items = [(int(i['start'], 16), int(i['end'], 16), i.get('exports', []), i.get('cls')) for i in c['islands']]
+        self.code_items = [(int(i['start'], 16), int(i['end'], 16), i.get('exports', []), i.get('cls'),
+                            int(i.get('island') or i['start'], 16)) for i in c['islands']]
 
         fnv = collections.defaultdict(set)
         for a, n, o in self.map_rows:
@@ -151,21 +168,34 @@ class T:
                 pieces.append((int(m.group(1), 16), 1, a, n, 'name'))
                 if o == 'globals.obj':
                     gen.append((int(m.group(1), 16), a))
-        # globals.obj's islands keep the original's layout end to end: one piece each
+        # globals.obj's islands keep the original's layout end to end, and so do code.obj's items: one piece each,
+        # placed by the map's section table (a contribution `<section>$G<address>` or `.text$fnv<address>`: the
+        # island's original start in its name, its place and length in the relink), names inside or not
+        # A section keeps its island's original offset modulo 16 (its alignment), so the island starts that many bytes
+        # into the contribution: the contribution's length less the island's size (globals.obj's map; code.obj's
+        # items, grouped by island).
+        sizes = {s: e - s for s, e, kind in self.islands}
+        code_end = collections.defaultdict(int)
+        for s, e, exports, cls, island in self.code_items:
+            code_end[island] = max(code_end[island], e)
+        sizes.update({s: e - s for s, e in code_end.items()})
+        placed = set()
+        for orig, length, a, n in self.contributions:
+            kind = 'code' if n.startswith('.text$fnv') else 'island'
+            pad = length - sizes[orig] if orig in sizes else orig % 16
+            if not 0 <= pad < 16 or pad % 16 != orig % 16 and kind == 'island':
+                pad = orig % 16
+            pieces.append((orig, length - pad, a + pad, n, kind))
+            placed.add(orig)
+        # an island the section table does not show (none expected): placed through any of its names
         gen.sort()
         gs = [x[0] for x in gen]
         for s, e, kind in self.islands:
+            if s in placed:
+                continue
             i = bisect.bisect_left(gs, s)
             if i < len(gen) and gen[i][0] < e:
                 pieces.append((s, e - s, gen[i][1] - (gen[i][0] - s), 'island@%08x' % s, 'island'))
-        # code.obj's items copied from the image
-        for s, e, exports, cls in self.code_items:
-            for x in exports:
-                m = OWN.match(x)
-                if m and x in self.relink_of:
-                    o = int(m.group(1), 16)
-                    if s <= o < e:
-                        pieces.append((o, e - o, self.relink_of[x], x, 'code'))
         self.pieces = pieces
         self._index()
 
@@ -184,7 +214,8 @@ class T:
                 continue
             storages = {}
             for x in hits:
-                if x[0] == o:
+                # a literal (`??_C@`, `__real@`) is one constant of its own size: it never stands for more
+                if x[0] == o and not x[3].startswith(('??_C@', '__real@')):
                     storages.setdefault(x[2], x[3])
             added.extend((o, size, a, n, 'extent') for a, n in sorted(storages.items()))
         self.pieces.extend(added)

@@ -26,6 +26,7 @@ import json
 import os
 import random
 import re
+import struct
 import sys
 import time
 
@@ -37,6 +38,8 @@ import ghidra_translate  # noqa: E402
 EXPORT = 'C:/fnv-toolchain/ghidra_relink/export'
 SNAPSHOT = ghidra_translate.SNAPSHOT
 OUT = os.path.join(ROOT, 'tools', 'out', 'image_diff_ghidra.json')
+ORIGINAL_IMAGE = 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'
+RELINK_IMAGE = os.path.join(SNAPSHOT, 'FalloutNV_relink.exe')
 TRAP = '_fnv_unreachable'
 CODE_TYPES = set('cCjJ')
 
@@ -89,7 +92,10 @@ class Export:
         self.ext = {}
         for r in rows(os.path.join(d, 'ext.tsv')):
             self.ext.setdefault(int(r[0], 16), (r[1], r[2], r[3]))
-        self.relocs = sorted(int(r[0], 16) for r in rows(os.path.join(d, 'relocs.tsv')))
+        # (type 0 is IMAGE_REL_BASED_ABSOLUTE, a block's padding entry: Ghidra records it at the page's first
+        # address, where nothing is relocated)
+        self.relocs = sorted(int(r[0], 16) for r in rows(os.path.join(d, 'relocs.tsv')) if r[1] != '0')
+        self.reloc_set = set(self.relocs)
         self.code_runs = sorted((int(r[0], 16), int(r[1], 16)) for r in rows(os.path.join(d, 'coverage.tsv')) if r[2] == 'c')
         self.code_starts = [x[0] for x in self.code_runs]
         self.ptrs = {int(r[0], 16): (int(r[1], 16), r[2]) for r in rows(os.path.join(d, 'ptrs.tsv'))}
@@ -230,6 +236,57 @@ def gate(a):
     print('\nwrote %s (%.0f s)' % (path, time.time() - t0))
 
 
+# The link rule that would fix each kind of finding (docs/image_diff/ghidra.md, "Findings by rule"): the first row
+# whose class, kind (None: any) and words of the detail match.
+RULES = [
+    ('D', 'rtti', 'starts at the vftable', 'vftable-island-locator'),
+    ('C', 'rtti', 'starts at the vftable', 'vftable-island-locator'),
+    ('D', 'rtti', 'holds no locator', 'locator-slot'),
+    ('D', 'rtti', 'compiled without RTTI', 'no-rtti'),
+    ('C', 'rtti', 'without RTTI', 'no-rtti'),
+    ('C', 'rtti', 'another locator', 'locator-of-class'),
+    ('C', 'rtti', 'hierarchy differs', 'hierarchy'),
+    ('D', 'rtti', 'no locator at the relink', 'hierarchy'),
+    ('A', 'vftable', "slots in the relink's storage", 'vftable-island-extent'),
+    ('D', 'vftable', 'hold no pointer', 'vftable-island-extent'),
+    ('D', 'vftable', 'past the original', 'trap-past-end'),
+    ('D', 'vftable', 'where the original has code', 'trap'),
+    ('C', 'vftable', 'the vftable reference reaches', 'vftable-reference'),
+    ('C', 'vftable', 'with the same', 'one-vftable-storage'),
+    ('C', 'vftable', 'the literal', 'literal-for-address'),
+    ('C', 'vftable', 'another storage of the vftable', 'one-vftable-storage'),
+    ('C', 'vftable', 'reach another function', 'vftable-slots'),
+    ('C', 'vftable', "runtime library's own copy", 'runtime-library'),
+    ('C', 'descriptor', 'another name', 'descriptor-by-address'),
+    ('C', 'descriptor', '', 'one-descriptor-storage'),
+    ('D', 'iat', '', 'imports'),
+    ('A', 'function', 'bytes of body', 'function-body'),
+    ('C', 'function', 'runtime library code', 'runtime-library'),
+    ('C', 'function', 'with no original counterpart', 'call-into-function'),
+    ('C', None, 'an equivalent function', 'library-copy'),
+    ('C', None, "the runtime library's own", 'runtime-library'),
+    ('C', None, 'the literal', 'literal-for-address'),
+    ('B', None, 'runtime library code', 'runtime-library'),
+    ('B', None, '', 'address-fields'),
+    ('D', None, 'holds none', 'address-fields'),
+    ('D', None, 'INT3', 'trap'),
+    ('D', None, "past the original's item", 'trap-past-end'),
+    ('D', None, 'reaches code', 'trap'),
+    ('A', None, 'is shorter', 'item-extent'),
+    ('A', None, 'lays the item out differently', 'item-layout'),
+    ('C', None, '', 'bind-by-address'),
+    ('F', None, '', 'reach'),
+    ('D', None, '', 'reach'),
+]
+
+
+def rule_of(cls, kind, detail):
+    for c, k, words, rule in RULES:
+        if c == cls and (k is None or k == kind) and words in detail:
+            return rule
+    return None
+
+
 class Report:
     """The items of the spec's output, one per (original address, kind)."""
 
@@ -241,7 +298,7 @@ class Report:
         self.items = {}
 
     def add(self, orig, kind, cls, detail, severity='note', name=None, orig_size=None, relink=None, relink_size=None,
-            **extra):
+            basis=None, **extra):
         key = (orig, kind)
         old = self.items.get(key)
         # one item per place and kind: a finding replaces OK, a more severe finding replaces a milder one
@@ -255,21 +312,162 @@ class Report:
         it = {'orig': h(orig), 'name': name, 'kind': kind, 'unit': self.units_of.get(name),
               'orig_size': orig_size, 'relink_addr': h(relink) if relink is not None else None,
               'relink_size': relink_size, 'class': cls, 'detail': detail, 'severity': severity}
+        if cls != 'OK':
+            it['rule'] = rule_of(cls, kind, basis or detail)
         it.update(extra)
         self.items[key] = it
         return it
 
 
+EH_TYPES = ('FuncInfo', 'UnwindMapEntry', 'TryBlockMapEntry', 'HandlerType', 'IPToStateMapEntry', 'ESTypeList')
+RTTI_TYPES = ('TypeDescriptor', 'RTTICompleteObjectLocator', 'RTTIClassHierarchyDescriptor', 'RTTIBaseClassDescriptor',
+              'RTTIBaseClassArray')
+FUNCLET = re.compile(r'^(Unwind|Catch|Catch_All)@')
+DEFAULT_NAME = re.compile(r'^(?:thunk_)?(?:FUN|LAB|SUB)_[0-9a-f]{8}$')
+
+
+def name_kind(n):
+    m = FUNCLET.match(n)
+    if m:
+        return m.group(1)
+    return 'default' if DEFAULT_NAME.match(n) else 'named'
+
+
+class Image:
+    """Bytes of a PE image by virtual address (for content checks of literals; nothing is copied out)."""
+
+    def __init__(self, path):
+        with open(path, 'rb') as f:
+            self.b = f.read()
+        pe = int.from_bytes(self.b[0x3c:0x40], 'little')
+        base = int.from_bytes(self.b[pe + 52:pe + 56], 'little')
+        n = int.from_bytes(self.b[pe + 6:pe + 8], 'little')
+        sh = pe + 24 + int.from_bytes(self.b[pe + 20:pe + 22], 'little')
+        self.secs = []
+        for i in range(n):
+            vs, va, rs, ro = struct.unpack_from('<IIII', self.b, sh + 40 * i + 8)
+            self.secs.append((base + va, base + va + max(vs, rs), ro, rs))
+
+    def u32(self, a):
+        b = self.read(a, 4)
+        return int.from_bytes(b, 'little') if b else None
+
+    def read(self, a, n):
+        for s, e, ro, rs in self.secs:
+            if s <= a and a + n <= e:
+                off = a - s
+                head = self.b[ro + off:ro + min(rs, off + n)] if off < rs else b''
+                return head + bytes(n - len(head))
+        return None
+
+
+def correspond(T, o, r, img_o, img_r, rounds=12):
+    """Extend T to what no name translates (the exception-handling pieces the compiler makes: handler stubs, their
+    FuncInfo and unwind/try maps, the funclets; RTTI records and anonymous literals objects keep): where a translated
+    place of the original references such a target, the relink's reference from the same place names its storage.
+    Accepted only when every such reference agrees on one storage, and only for code (a function of the same kind of
+    name: two funclets, two default names, or one default name, never two different library names; unnamed code such
+    as a handler stub up to the next entry), exception-handling tables and RTTI records of the same type (a type
+    descriptor with the same class name), and other data with the same bytes. Returns {original: relink} and the
+    refusals, one per target."""
+    added, refused = {}, {}
+    entries = sorted(set(o.functions) | o.taken)
+
+    def same_size(e):
+        return any(r.functions.get(x, (None,))[0] == o.functions[e][0] for x in T.all(e))
+
+    def accept(t, g):
+        """(size, None) or (None, why not)."""
+        if o.is_code(t):
+            if not r.is_code(g):
+                return None, 'code in the original, no code in the relink'
+            if t in o.functions:
+                if g not in r.functions:
+                    return None, 'a function in the original, none at the relink target'
+                ka, kb = name_kind(o.functions[t][3]), name_kind(r.functions[g][3])
+                if ka != kb and 'default' not in (ka, kb):
+                    return None, 'functions of other kinds'
+                if ka == kb == 'named' and o.functions[t][3] != r.functions[g][3]:
+                    return None, 'functions of two different library names'
+                if r.functions[g][0] != o.functions[t][0]:
+                    return None, 'a function of another body size'
+                return o.functions[t][0], None
+            i = bisect.bisect_right(entries, t)
+            end = entries[i] if i < len(entries) else t + 1
+            run = bisect.bisect_right(o.code_starts, t) - 1
+            return max(1, min(end, o.code_runs[run][1]) - t), None
+        d, dr = o.data.get(t), r.data.get(g)
+        if d is not None and any(k in d[1] for k in EH_TYPES + RTTI_TYPES):
+            if dr is None or dr[1] != d[1]:
+                return None, 'an exception-handling table or RTTI record of another type'
+            if 'TypeDescriptor' in d[1] and o.td.get(t) != r.td.get(g):
+                return None, 'a type descriptor of another class name'
+            return d[0], None
+        size = d[0] if d is not None else 4
+        a, b = img_o.read(t, size), img_r.read(g, size)
+        if a is None or a != b:
+            return None, 'data of other bytes'
+        return size, None
+
+    cands = []                                   # address references to what T does not know, made once
+    for f, t, typ, op, src, kind, ln in o.refs:
+        if kind == 'u' or o.block(t) not in ('.text', '.rdata', '.data'):
+            continue
+        if typ not in 'cCjJ' and not o.relocated(f, ln if kind == 'i' else 4):
+            continue
+        if not T.all(t):
+            cands.append((f, t, op, kind))
+    for _ in range(rounds):
+        seen = collections.defaultdict(set)
+        for f, t, op, kind in cands:
+            if t in added:
+                continue
+            fr = T.all(f)
+            if not fr:
+                continue
+            if kind == 'i':
+                e = o.function_at(f)
+                if (e is not None and not same_size(e)) or not r.is_code(fr[0]):
+                    continue
+            for x in fr:
+                got = r.by_from.get((x, op))
+                if got:
+                    seen[t].update(g for g, gt, gl in got)
+                    break
+                if kind == 'd' and x in r.ptrs:
+                    seen[t].add(r.ptrs[x][0])
+                    break
+        new = []
+        for t, gs in seen.items():
+            if len(gs) != 1:
+                refused[t] = 'the relink reaches several storages'
+                continue
+            g = next(iter(gs))
+            size, why = accept(t, g)
+            if why:
+                refused[t] = why
+                continue
+            refused.pop(t, None)
+            new.append((t, size, g, 'corr@%08x' % t, 'corr'))
+            added[t] = g
+        if not new:
+            break
+        T.pieces.extend(new)
+        T._index()
+    return added, collections.Counter(refused.values())
+
+
 def run_length(x, v, limit=4096, extent=None):
     """Slots of the vftable at v: aligned pointers into code from v on, up to the next item (a slot -1 locator
-    pointer, an address code takes as a value) or, with extent, at most that many slots."""
+    pointer, an address code takes as a value, another vftable's label). With extent (the relink's storage of an
+    original vftable): the leading pointers into code, at most that many, whatever the relink's code points at."""
     n = 0
     while n < limit and (extent is None or n < extent):
         a = v + 4 * n
         p = x.ptrs.get(a)
         if p is None or p[1] not in 'FIU' or x.block(p[0]) != '.text':
             break
-        if n > 0 and (a in x.taken or a in x.vft):
+        if extent is None and n > 0 and (a in x.taken or a in x.vft):
             break
         n += 1
     return n
@@ -296,7 +494,32 @@ def compare(a):
     ext = [(d, size) for d, (size, typ, label) in o.data.items()
            if size > 1 and o.block(d) in ('.rdata', '.data', '.tls', 'CONST')]
     ext += [(v, 4 * n) for v, n in runs.items() if n > 1]
+    # and code a name stands for by its first byte (a runtime function, a handler stub `__ehhandler$...`): the
+    # function's body, or unnamed code up to the next entry or place the code takes as a value
+    entries = sorted(set(o.functions) | o.taken)
+    for p in T.pieces:
+        if p[1] == 1 and o.is_code(p[0]):
+            if p[0] in o.functions:
+                ext.append((p[0], o.functions[p[0]][0]))
+            else:
+                i = bisect.bisect_right(entries, p[0])
+                end = entries[i] if i < len(entries) else p[0] + 1
+                ext.append((p[0], min(end, o.code_runs[bisect.bisect_right(o.code_starts, p[0]) - 1][1]) - p[0]))
     stats['T pieces given the original item\'s extent'] = len(T.extend(ext))
+    # import address table slots, by the import's name (Ghidra's external reference from each slot)
+    slot_r = {}
+    for f, (lib, n, typ) in r.ext.items():
+        if r.block(f) != '.text':
+            slot_r.setdefault((lib.upper(), n), f)
+    iat = [(f, 4, slot_r[(lib.upper(), n)], 'iat:%s!%s' % (lib, n), 'iat') for f, (lib, n, typ) in o.ext.items()
+           if o.block(f) != '.text' and (lib.upper(), n) in slot_r]
+    T.pieces.extend(iat)
+    T._index()
+    stats['T pieces for import slots'] = len(iat)
+    img_o, img_r = Image(ORIGINAL_IMAGE), Image(RELINK_IMAGE)
+    corr, refused = correspond(T, o, r, img_o, img_r)
+    stats['T extended by correspondence'] = {'pieces': len(corr), 'refused': dict(refused)}
+    print('T by correspondence: %d pieces; refused %s' % (len(corr), dict(refused)), flush=True)
 
     def relink_desc(t):
         if t is None:
@@ -304,13 +527,32 @@ def compare(a):
         n, off = T.name_at(t)
         return '%s+0x%x' % (n, off) if n else h(t)
 
+    print('%.0f s' % (time.time() - t0), flush=True)
     # 1. functions
     verdict = function_verdicts(T, o, r)
     stats['functions'] = dict(collections.Counter(verdict.values()))
-    callers = collections.defaultdict(list)
+    callers = collections.defaultdict(list)          # every reference to a function's entry, by kind of source
     for f, t, typ, op, src, kind, ln in o.refs:
-        if typ in 'cj' and t in verdict:
-            callers[t].append(f)
+        if t in verdict:
+            callers[t].append((f, typ, kind))
+    r_refs_to = collections.defaultdict(list)
+    for f, t, typ, op, src, kind, ln in r.refs:
+        if t in r.functions or not r.is_code(t) or kind == 'd':
+            r_refs_to[t].append((f, typ, kind))
+    r_entries = sorted(r.functions)
+    o_starts = sorted(o.functions)
+
+    def starts_inside(entries, a, n):
+        i = bisect.bisect_right(entries, a)
+        return [y for y in entries[i:i + 64] if y < a + n]
+
+    def how_reached(e):
+        """How the original's analysis reaches a function: calls, jumps, pointers in data, address taken in code."""
+        c = collections.Counter('call' if typ in 'cC' else 'jump' if typ in 'jJ' else
+                                'pointer in data' if kind == 'd' else 'address taken in code' for f, typ, kind in callers[e])
+        return ', '.join('%d %s' % (n, k) for k, n in c.most_common()) or 'no reference (an entry Ghidra found by pattern)'
+
+    reasons_a, reasons_b = collections.Counter(), collections.Counter()
     for e, v in verdict.items():
         size = o.functions[e][0]
         here = T.all(e)
@@ -321,23 +563,49 @@ def compare(a):
         elif v == 'other size':
             x = next(x for x in here if x in r.functions)
             size_r = r.functions[x][0]
-            rep.add(e, 'function', 'A', 'the relink analysis gives the function %d bytes of body, the original %d'
-                    % (size_r, size), 'note', orig_size=size, relink=x, relink_size=size_r)
+            if size_r < size:
+                cut = [y for y in starts_inside(r_entries, x, size)]
+                why = ('the relink analysis starts another function inside it at +0x%x (%s)'
+                       % (cut[0] - x, ', '.join('%s %s from %s' % ('call' if typ in 'cC' else 'jump' if typ in 'jJ'
+                                                                   else 'pointer', h(f2), relink_desc(f2))
+                                                for f2, typ, kind in r_refs_to.get(cut[0], [])[:2]) or 'found by pattern')
+                       if cut else 'the relink body ends earlier (a call it takes for one that never returns)')
+            else:
+                inner = [y for y in starts_inside(o_starts, e, size_r)]
+                why = ('the original analysis starts %s inside it at +0x%x, which the relink body takes in'
+                       % (o.functions[inner[0]][3], inner[0] - e) if inner else
+                       'the relink body runs on (a call the original takes for one that never returns)')
+            reasons_a[why.split(' (')[0].split(' at +')[0] if size_r < size or not inner else
+                      'the original analysis starts a %s inside it, which the relink body takes in'
+                      % ('catch funclet' if FUNCLET.match(o.functions[inner[0]][3]) else 'function')] += 1
+            rep.add(e, 'function', 'A', 'the relink analysis gives the function %d bytes of body, the original %d: %s'
+                    % (size_r, size, why), 'note', orig_size=size, relink=x, relink_size=size_r)
         elif v == 'no function there':
             x = here[0]
             inside = r.function_at(x)
-            how = ('inside the relink function at %s' % h(inside)) if inside is not None else \
-                ('code no function holds' if r.is_code(x) else 'bytes the relink analysis never disassembled')
-            placed_callers = [f for f in callers.get(e, ()) if T.all(f)]
-            rep.add(e, 'function', 'F', 'placed, but the relink analysis never starts a function there (%s); %d of '
-                    'its %d original callers are placed' % (how, len(placed_callers), len(callers.get(e, ()))),
-                    'note', orig_size=size, relink=x)
+            refs_r = r_refs_to.get(x, [])
+            if inside is not None:
+                how = 'inside the relink function at %s (%s), which takes it in' % (h(inside), relink_desc(inside))
+            elif not r.is_code(x):
+                how = 'bytes the relink analysis never disassembled: nothing it follows reaches them'
+            elif refs_r:
+                how = 'code the relink reaches only by %s, never as a call' % (
+                    ', '.join(sorted({'jump' if typ in 'jJ' else 'pointer' for f2, typ, kind in refs_r})))
+            else:
+                how = 'code with no reference in the relink (disassembled from a neighbour), so no function'
+            reasons_b[how.split(' (')[0].split(' at ')[0].split(':')[0]] += 1
+            rep.add(e, 'function', 'F', 'placed, but the relink analysis never starts a function there: %s; the '
+                    'original reaches it by %s' % (how, how_reached(e)), 'note', orig_size=size, relink=x)
         else:
-            placed_callers = [f for f in callers.get(e, ()) if T.all(f)]
-            rep.add(e, 'function', 'F', 'not placed in the relink; %d of its %d original callers are placed'
-                    % (len(placed_callers), len(callers.get(e, ()))), 'note', orig_size=size)
-    print('functions:', stats['functions'], flush=True)
+            placed_callers = [f for f, typ, kind in callers.get(e, ()) if T.all(f)]
+            rep.add(e, 'function', 'F', 'not placed in the relink; the original reaches it by %s, %d of those places '
+                    'placed' % (how_reached(e), len(placed_callers)), 'note', orig_size=size)
+    stats['functions of another size, by reason'] = dict(reasons_a)
+    stats['functions with code but no function in the relink, by reason'] = dict(reasons_b)
+    print('functions:', stats['functions'], dict(reasons_a), dict(reasons_b), flush=True)
 
+
+    print('%.0f s' % (time.time() - t0), flush=True)
     # 2. references, from every placed instruction and data item of the original. A data reference (read, write,
     # address taken) is an address only where the original relocates the field: Ghidra also turns numbers that fall
     # inside the image into references, and the same number falls elsewhere in the relink's layout. Calls and jumps
@@ -350,11 +618,14 @@ def compare(a):
     seen_from = set()
     listed_src = False
 
+    outcomes = collections.defaultdict(set)     # original target -> what the references to it came to
+
     def count(what, t=None):
         rs[what] += 1
         if listed_src:
             calib[what] += 1
         if t is not None:
+            outcomes[t].add(what)
             for k, (s, n) in WATCH.items():
                 if s <= t < s + n:
                     watched[k][what] += 1
@@ -373,6 +644,95 @@ def compare(a):
         if d is not None:
             return 'data', d, o.data[d][0]
         return 'data', t, 1
+
+    o_entries = sorted(o.functions)
+    map_starts = [x[0] for x in T.map_rows]
+
+    def map_object(g):
+        i = bisect.bisect_right(map_starts, g) - 1
+        return T.map_rows[i][2] if i >= 0 else None
+
+    def canon(n):
+        """A function name as Function ID and the map spell it, made comparable: the bare name of a decorated one
+        (`??0length_error@std@@...` is length_error's constructor, `?what@runtime_error@std@@...` is what)."""
+        n = (n or '').split('::')[-1].replace('FID_conflict:', '')
+        m = re.match(r'^\?\?([01])(\w+)@', n)
+        if m:
+            return ('~' if m.group(1) == '1' else '') + m.group(2).lower()
+        return n.lstrip('?').lstrip('_').split('@')[0].lower()
+
+    def library(a):
+        """The runtime library member that holds a relink address (libcmt, libcpmt, oldnames), or None."""
+        obj = map_object(a) or ''
+        return obj if obj.split(':')[0].lower() in ('libcmt', 'libcpmt', 'oldnames') else None
+
+    def cstr(img, a, n=256):
+        b = img.read(a, n) or b''
+        return b.split(b'\0')[0] if b'\0' in b else None
+
+    def same_content(t, g, n):
+        """n bytes of read-only data at the original's t and the relink's g say the same: equal bytes, a field the
+        original relocates aside, which must be relocated in the relink too and reach a storage of the original's
+        target (a table of pointers copied by an object)."""
+        a_, b_ = img_o.read(t, n), img_r.read(g, n)
+        if a_ is None or b_ is None:
+            return False
+        fields = o.relocs_in(t, n)
+        masked = set()
+        for p in fields:
+            q = g + (p - t)
+            if q not in r.reloc_set:
+                return False
+            v_o, v_r = img_o.u32(p), img_r.u32(q)
+            if v_r not in T.all(v_o):
+                # a pointer to something no name translates (a string of a table zlib keeps): the same string
+                c_o, c_r = cstr(img_o, v_o), cstr(img_r, v_r)
+                if c_o is None or c_o != c_r:
+                    return False
+            masked.update(range(p - t, p - t + 4))
+        return all(a_[i] == b_[i] for i in range(n) if i not in masked)
+
+    def literal_size(g):
+        """The extent of the literal the relink reaches at g, from its decorated name: `__real@` and 8 or 16 hex digits
+        is a float or a double, `??_C@` a string up to its terminator; None for anything else."""
+        n, off = T.name_at(g)
+        m = re.match(r'^__real@([0-9a-f]+)$', n or '')
+        if m and off == 0:
+            return len(m.group(1)) // 2
+        if (n or '').startswith('??_C@') and off == 0:
+            c = cstr(img_r, g, 4096)
+            return len(c) + 1 if c is not None else None
+        return None
+
+    def equivalent(t, g):
+        """The original's function at t and the relink's at g have one body size and the same bytes, the bytes of
+        relocated fields (in either image) aside."""
+        n = o.functions[t][0]
+        if r.functions[g][0] != n or n > 65536:
+            return False
+        a_, b_ = img_o.read(t, n), img_r.read(g, n)
+        if a_ is None or b_ is None:
+            return False
+        skip_o = {p - t + k for p in o.relocs_in(t, n) for k in range(4)}
+        skip_r = {p - g + k for p in r.relocs_in(g, n) for k in range(4)}
+        if {p - t for p in o.relocs_in(t, n)} != {p - g for p in r.relocs_in(g, n)}:
+            return False
+        i = 0
+        while i < n:
+            if i in skip_o or i in skip_r or a_[i] == b_[i] and not (a_[i] in (0xe8, 0xe9) and i + 5 <= n and
+                                                                    a_[i + 1:i + 5] != b_[i + 1:i + 5]):
+                i += 1
+                continue
+            # a relative call or jump (an adjustor thunk's `jmp`) to two copies of one target
+            if a_[i] == b_[i] and a_[i] in (0xe8, 0xe9) and i + 5 <= n:
+                t2 = t + i + 5 + int.from_bytes(a_[i + 1:i + 5], 'little', signed=True)
+                g2 = g + i + 5 + int.from_bytes(b_[i + 1:i + 5], 'little', signed=True)
+                if g2 in T.all(t2) or library(g2) or g2 in r.functions and t2 in o.functions and \
+                        r.functions[g2][0] == o.functions[t2][0]:
+                    i += 5
+                    continue
+            return False
+        return True
 
     def judge(f, t, x, tos, kind, tally):
         """The original's reference from f reaches t; the relink's from x reaches tos (one or more targets)."""
@@ -395,13 +755,91 @@ def compare(a):
                                 "of the item (%s) is shorter: that offset is %s, another item"
                                 % (h(f), t - s, relink_desc(x_s), relink_desc(g)), sev, orig_size=size, relink=x_s)
                         return
-            tally('same target', t)
+            # T can hold two storages for one original address when a unit names a literal there: a literal whose
+            # bytes spell what the original holds (`"@\nT"` for a vftable's first slot 0x00540a40). Where the
+            # original's item holds relocated fields, a literal cannot stand for it: in the relink those are other
+            # addresses
+            n_g, off_g = T.name_at(g)
+            if len(targets) > 1 and n_g and n_g.startswith(('??_C@', '__real@')) and o.relocs_in(s, size):
+                tally('a literal where the original has an item with addresses', t)
+                rep.add(s, k, 'C', "from %s the original reaches %s, which holds addresses; the relink reaches the "
+                        "literal %s, whose bytes stand for the original's addresses (not the relink's)"
+                        % (h(f), h(t), relink_desc(g)), sev, orig_size=size, relink=g)
+                return
+            p = T.piece(t)
+            tally('same target, T by correspondence' if p and p[4] == 'corr' else 'same target', t)
             return
         g = tos[0]
         if g == trap:
             tally('the relink reaches the trap', t)
             rep.add(s, k, 'D', "the original's %s at %s reaches %s; the relink's reaches %s (INT3)"
                     % (src, h(f), h(t), TRAP), sev, orig_size=size, relink=T.one(s))
+            return
+        # inside code: a table or label of a function (a switch table after the body), reached at the same offset of
+        # the function's translated storage
+        if o.block(t) == '.text':
+            i = bisect.bisect_right(o_entries, t) - 1
+            e_t = o_entries[i] if i >= 0 else None
+            if e_t is not None and any(g == y + (t - e_t) for y in T.all(e_t)):
+                tally('the same offset of the translated function (a table or label inside code)', t)
+                return
+        # another function with the original's bytes, relocated fields aside: the library's own copy of code the
+        # original took from a game object, or two identical functions /OPT:ICF folded into one
+        if t in o.functions and g in r.functions and equivalent(t, g):
+            tally('an equivalent function at another storage', t)
+            rep.add(t, 'function', 'C', 'from %s the original reaches %s, the relink an equivalent function at another '
+                    'storage (%s: the same bytes, relocated fields aside)' % (h(f), h(t), relink_desc(g)), 'note',
+                    orig_size=o.functions[t][0], relink=g)
+            return
+        # a constant: read-only data whose bytes the relink's target holds too (the link keeps an object's literal
+        # where its bytes are the original's); for a constant the storage does not matter, only the bytes
+        if k == 'data' and o.block(t) in ('.rdata', '.text'):
+            # from the byte the code points at to the item's end (code may point past a string's first character),
+            # or over the literal the relink reaches (a float, a double, a string)
+            n = literal_size(g) or min(max(s + size - t, 4), 4096)
+            typ_o = o.data.get(s, (0, ''))[1].lower()
+            if 'string' in typ_o or 'unicode' in typ_o or typ_o.startswith('char'):
+                c = cstr(img_o, t, 4096)
+                n = len(c) + 1 if c is not None else n          # a string: up to its terminator
+            if same_content(t, g, n):
+                tally('another storage with the same bytes (a constant)', t)
+                return
+        # a vftable: another storage behaves the same only if it holds the original's slots (the decomp's own short
+        # array `_g_vtblAgent` holds 4 of hkpBvTreeStreamAgent's 14, then the next item)
+        if t in runs and runs[t] > 0:
+            n_o = runs[t]
+            agree = sum(1 for i in range(n_o) if r.ptrs.get(g + 4 * i) and
+                        (r.ptrs[g + 4 * i][0] in T.all(o.ptrs[t + 4 * i][0]) or library(r.ptrs[g + 4 * i][0])))
+            tally('another storage of a vftable, %s' % ('every slot agrees' if agree == n_o else 'other slots'), t)
+            if agree == n_o:
+                rep.add(t, 'vftable', 'C', 'from %s the original reaches its vftable %s, the relink another storage of '
+                        'it (%s) with the same %d slots' % (h(f), h(t), relink_desc(g), n_o), 'note', relink=g)
+            else:
+                rep.add(t, 'vftable', 'C', "from %s the original reaches its vftable %s (%d slots); the relink stores "
+                        "another storage, %s, of which %d slots agree (the vftable reference reaches a shorter or other "
+                        "array)" % (h(f), h(t), n_o, relink_desc(g), agree), sev, orig_size=4 * n_o, relink=g)
+            return
+        # a type descriptor: another storage of the same class name matches by name at run time (a string compare);
+        # one of another name does not match at all
+        if s in o.td and g - (t - s) in r.td:
+            same = r.td[g - (t - s)] == o.td[s]
+            tally('another descriptor storage, %s' % ('the same name' if same else 'another name'), t)
+            rep.add(s, 'descriptor', 'C', 'from %s the original reaches its descriptor %s (%s), the relink another '
+                    'storage of %s %s' % (h(f), h(s), o.td[s], 'the same name' if same else 'another name:',
+                                          relink_desc(g) if same else r.td[g - (t - s)]),
+                    'note' if same else sev, name=o.td[s], relink=g)
+            return
+        # the runtime library's own copy (libcmt, libcpmt): the link gives library names to the library (docs/link.md,
+        # step 1), where the original had its copy of the code; a note, unless Function ID names another function
+        n_g, off_g = T.name_at(g)
+        lib = map_object(g)
+        if lib and lib.split(':')[0].lower() in ('libcmt', 'libcpmt', 'oldnames'):
+            n_o = o.functions[t][3] if t in o.functions else ''
+            other = n_o and name_kind(n_o) == 'named' and canon(n_o) != canon(n_g)
+            tally("the runtime library's own copy" + (' of another function' if other else ''), t)
+            rep.add(s, k, 'C', "from %s the original reaches %s%s, the relink the runtime library's own %s (%s)"
+                    % (h(f), h(t), ' (%s)' % n_o if n_o else '', relink_desc(g), lib),
+                    'stop' if other else 'note', orig_size=size, relink=g)
             return
         if not targets:
             tally('target not placed, the relink reaches another storage', t)
@@ -434,37 +872,60 @@ def compare(a):
         if not fr:
             count('source not placed')
             continue
+        if e is not None and verdict.get(e, 'same size') != 'same size':
+            # the relink's copy of the source function is not the original's (another body size or none):
+            # instruction by instruction comparison would compare different code
+            count('source function of another size in the relink')
+            continue
         seen_from.add((f, op))
-        if typ not in 'cCjJ' and not o.relocated(f, ln if kind == 'i' else 4):
+        # of several storages of the source (an object's compile and code.obj's copy), the live one: inside a function
+        # of the relink's analysis
+        fr = sorted(fr, key=lambda y: r.function_at(y) is None)
+        x = fr[0]
+        if kind == 'i' and not r.is_code(x):
+            count('source not disassembled in the relink')
+            continue
+        if typ in 'cCjJ':
+            # relative calls and jumps, and the cases of a switch: the relink's analysis gives the targets
+            hit = [r.by_from[(y, op)] for y in fr if (y, op) in r.by_from]
+            if not hit:
+                count('a computed jump the relink analysis did not resolve' if typ in 'CJ' else
+                      'a call or jump with no reference in the relink', t)
+                continue
+            judge(f, t, x, [g[0] for g in hit[0]], kind, count)
+            continue
+        # an address field: one the original relocates, whose value is the target. Ghidra's reference picks the
+        # operand; the comparison reads the field itself on both sides (a reference Ghidra computes, the entry of a
+        # switch table `jmp [ecx*4+table]` for one, can differ between the analyses while the fields agree)
+        fields = [p for p in o.relocs_in(f, ln if kind == 'i' else 4)]
+        if not fields:
             count('a number in the original (no relocation)')
             continue
-        hit = [(x, r.by_from[(x, op)]) for x in fr if (x, op) in r.by_from]
-        x = fr[0]
-        if not hit and kind == 'd' and x in r.ptrs:
-            hit = [(x, [(r.ptrs[x][0], typ, 4)])]
-        if not hit:
-            if kind == 'i' and not r.is_code(x):
-                count('source not disassembled in the relink')
-                continue
-            if r.relocated(x, ln if kind == 'i' else 4):
-                count('relocated in both, no reference in the relink', t)
-                if len(examples['relocated in both, no reference in the relink']) < 20:
-                    examples['relocated in both, no reference in the relink'].append((f, t, x))
-                continue
+        at = [p for p in fields if img_o.u32(p) == t]
+        if not at:
+            count("a reference Ghidra computes from the field, not the field's value")
+            continue
+        p = at[0]
+        xr = x + (p - f)
+        if xr not in r.reloc_set:
             count('an address in the original, a number in the relink', t)
             k, s, size = item_of(t)
-            rep.add(s, k, 'B', "the original's %s at %s holds an address (%s), the relink's at %s a number"
-                    % ('instruction' if kind == 'i' else 'dword', h(f), h(t), h(x)),
-                    'stop' if kind == 'd' or r.function_at(x) is not None else 'note', orig_size=size)
+            lib = library(x)
+            rep.add(s, k, 'B', "the original's %s at %s holds an address (%s), the relink's at %s a number%s"
+                    % ('instruction' if kind == 'i' else 'dword', h(f), h(t), h(x),
+                       ' (runtime library code of another build: %s)' % lib if lib else ''),
+                    'note' if lib else 'stop' if kind == 'd' or r.function_at(x) is not None else 'note',
+                    orig_size=size)
             continue
-        x, got = hit[0]
-        judge(f, t, x, [g[0] for g in got], kind, count)
+        judge(f, t, x, [img_r.u32(xr)], kind, count)
     listed_src = False
 
     # every relocated dword of the original's data that points into the image and that the analysis did not type
     # as a pointer (tables, records): the dword at the translated place
     def ptally(what, t=None):
         ps[what] += 1
+        if t is not None:
+            outcomes[t].add(what)
 
     for p, (val, kd) in sorted(o.ptrs.items()):
         if (p, 0) in o.by_from or o.block(p) not in ('.rdata', '.data', '.tls', 'CONST') or not o.relocated(p, 4):
@@ -496,11 +957,19 @@ def compare(a):
         n = ln if kind == 'i' else 4
         if typ in 'cCjJ' or len(r.relocs_in(x, n)) <= len(o.relocs_in(b, n)):
             continue
+        extra = [q for q in r.relocs_in(x, n) if b + (q - x) not in o.reloc_set]
+        if extra and all(img_r.u32(q) in T.all(img_o.u32(b + (q - x))) for q in extra):
+            # the original holds the absolute address without a relocation (it never moves from its preferred base);
+            # the relink relocates it to the storage of the same target: consistent
+            rs['an address the original does not relocate, the relink does, the same target'] += 1
+            continue
         rs['an address in the relink, a number in the original'] += 1
         k, s, size = item_of(b)
-        rep.add(s, k, 'B', "the relink's %s at %s holds an address (%s) where the original's at %s holds a number"
-                % ('instruction' if kind == 'i' else 'dword', h(x), relink_desc(to), h(b)),
-                'stop' if kind == 'd' or r.function_at(x) is not None else 'note', orig_size=size)
+        lib = library(x)
+        rep.add(s, k, 'B', "the relink's %s at %s holds an address (%s) where the original's at %s holds a number%s"
+                % ('instruction' if kind == 'i' else 'dword', h(x), relink_desc(to), h(b),
+                   ' (runtime library code of another build: %s)' % lib if lib else ''),
+                'note' if lib else 'stop' if kind == 'd' or r.function_at(x) is not None else 'note', orig_size=size)
     for x, (val, kd) in sorted(r.ptrs.items()):
         if not r.relocated(x, 4) or (x, 0) in r.by_from:
             continue
@@ -512,6 +981,34 @@ def compare(a):
         rep.add(s, k, 'B', "the relink's dword at %s holds an address (%s) where the original's at %s holds a number"
                 % (h(x), relink_desc(val), h(b)), 'stop', orig_size=size)
 
+    # code of the relink that stands for nothing of the original (the decomp's own helpers, reached by name): a call or
+    # jump of it into the middle of an original function lands where the original never enters that function
+    ro = collections.Counter()
+    for f, t, typ, op, src, kind, ln in r.refs:
+        if kind != 'i' or typ not in 'cj' or T.back(f) is not None:
+            continue
+        b = T.back(t)
+        if b is None:
+            continue
+        e = o.function_at(b)
+        if e is None or e == b:
+            ro['to the start of an original function' if e == b else 'to no original function'] += 1
+            continue
+        if r.function_at(f) is not None and r.function_at(f) == r.function_at(t):
+            # a jump inside one function of the relink, whose own body T only partly covers (a library function of
+            # another build): not a way into the original's function
+            ro['inside one relink function'] += 1
+            continue
+        lib = library(f)
+        ro['into the middle of an original function' + (' (from runtime library code)' if lib else '')] += 1
+        rep.add(e, 'function', 'C', "code of the relink with no original counterpart (%s%s) %s %s, %d bytes into the "
+                "original's function %s, not its start" % (relink_desc(f), ', runtime library code of another build: '
+                                                            + lib if lib else '', 'calls' if typ == 'c' else 'jumps to',
+                                                            h(t), b - e, h(e)),
+                'note' if lib else 'stop' if r.function_at(f) is not None else 'note', orig_size=o.functions[e][0],
+                relink=T.one(e))
+    stats['relink-only code reaching original functions'] = dict(ro)
+    print('relink-only code:', dict(ro), flush=True)
     stats['references'] = dict(rs)
     stats['references from listed functions of the same size (calibration)'] = dict(calib)
     stats['relocated dwords of the original the analysis did not type'] = dict(ps)
@@ -522,6 +1019,7 @@ def compare(a):
     print('untyped relocated dwords:', dict(ps), flush=True)
     print('the four stops:', stats['references into the four fixed stops'], flush=True)
 
+    print('%.0f s' % (time.time() - t0), flush=True)
     # 3. vftables
     vs = collections.Counter()
     inside = collections.Counter()
@@ -547,15 +1045,18 @@ def compare(a):
         c_o = o.ptrs.get(v - 4, (None, ''))[0] if v in o.vft else None
         c_r = r.ptrs.get(x - 4, (None, ''))[0]
         loc_name = name.replace('::vftable', '::locator slot')
+        island = any(p[0] == x and p[4] == 'island' for p in T.rev.holding(x))
+        cause = ('; the globals.obj island that provides the vftable starts at the vftable, so slot -1 is whatever '
+                 'precedes it in the relink' if island else '')
         if v in o.vft:
             if c_r is None or c_r not in r.col:
                 rep.add(v - 4, 'rtti', 'D', "slot -1 of the vftable holds no locator in the relink (the original's: "
-                        "%s); typeid and dynamic_cast on the class find no RTTI" % h(c_o), 'stop', name=loc_name,
-                        orig_size=4, relink=x - 4)
+                        "%s); typeid and dynamic_cast on the class find no RTTI%s" % (h(c_o), cause), 'stop',
+                        name=loc_name, orig_size=4, relink=x - 4)
             elif c_r not in T.all(c_o):
                 td_o, td_r = o.td.get(o.col.get(c_o, {}).get('td')), r.td.get(r.col[c_r]['td'])
-                rep.add(v - 4, 'rtti', 'C', "slot -1 is another locator (%s for %s; the original's %s for %s)"
-                        % (h(c_r), td_r, h(c_o), td_o), 'stop' if td_o != td_r else 'note', name=loc_name,
+                rep.add(v - 4, 'rtti', 'C', "slot -1 is another locator (%s for %s; the original's %s for %s)%s"
+                        % (h(c_r), td_r, h(c_o), td_o, cause), 'stop' if td_o != td_r else 'note', name=loc_name,
                         orig_size=4, relink=x - 4)
             else:
                 rep.add(v - 4, 'rtti', 'OK', "slot -1 is the original's locator through T", name=loc_name,
@@ -568,7 +1069,13 @@ def compare(a):
             rep.add(v - 4, 'rtti', 'D', 'no RTTI locator at slot -1, as in the original (compiled without RTTI)',
                     'debt', name=loc_name, orig_size=4, relink=x - 4)
         # the slots the original has
-        traps, other, missing = [], [], []
+        def slot_agrees(t, g):
+            """A relink slot target g stands for the original's t: through T, the runtime library's own copy of it,
+            or an equivalent function."""
+            return (g in T.all(t) or library(g) is not None or
+                    (t in o.functions and g in r.functions and equivalent(t, g)))
+
+        traps, other, missing, libs = [], [], [], []
         for i in range(n_o):
             t = o.ptrs[v + 4 * i][0]
             p = r.ptrs.get(x + 4 * i)
@@ -577,7 +1084,11 @@ def compare(a):
             elif p[0] == trap:
                 traps.append(i)
             elif p[0] not in T.all(t):
-                other.append((i, t, p[0]))
+                (libs if slot_agrees(t, p[0]) else other).append((i, t, p[0]))
+        if libs:
+            i, t, g = libs[0]
+            found.append(('C', 'note', "%d slots reach the runtime library's own copy or an equivalent function "
+                          '(slot %d: the original %s, the relink %s)' % (len(libs), i, h(t), relink_desc(g))))
         if n_r < n_o:
             found.append(('A', 'stop', "%d slots in the relink's storage where the original has %d" % (n_r, n_o)))
         if traps:
@@ -603,9 +1114,20 @@ def compare(a):
             found.append(('D', 'debt', '%d slots past the original\'s %d reach %s' % (len(past), n_o, TRAP)))
         reached = [y for y in here if y != x and r.refs_into(y, 4 * max(n_o, 1))]
         if reached:
-            found.append(('C', 'stop', 'another storage of the vftable that the relink reaches: %s (the owner %s)'
-                          % (', '.join('%s, %d references' % (relink_desc(y), r.refs_into(y, 4 * max(n_o, 1)))
-                                       for y in reached), relink_desc(x))))
+            lit = [y for y in reached if relink_desc(y).startswith(('??_C@', '__real@'))]
+            # a second storage that holds the same slots behaves the same (only a comparison of vftable pointers
+            # tells the copies apart); one that holds fewer or other slots is another vftable
+            def copy_slots(y):
+                return sum(1 for i in range(n_o) if r.ptrs.get(y + 4 * i) and
+                           slot_agrees(o.ptrs[v + 4 * i][0], r.ptrs[y + 4 * i][0]))
+            bad = [y for y in reached if y in lit or copy_slots(y) < n_o]
+            found.append(('C', 'stop' if bad else 'note', 'another storage of the vftable that the relink reaches: %s '
+                          '(the owner %s)%s' % (', '.join('%s, %d references, %d of %d slots agree'
+                                                          % (relink_desc(y), r.refs_into(y, 4 * max(n_o, 1)),
+                                                             copy_slots(y), n_o) for y in reached), relink_desc(x),
+                                                "; the literal stands for the vftable: its bytes spell the original's "
+                                                "first slot, not the relink's" if lit else
+                                                '' if bad else '; an identical copy')))
         # what the original's code points at inside the vftable lies inside the relink's storage too
         for s in range(v + 4, v + 4 * n_o, 4):
             if s in o.code_refs_to:
@@ -621,7 +1143,7 @@ def compare(a):
         vs[cls] += 1
         rep.add(v, 'vftable', cls, '; '.join(f[2] for f in found) or
                 "%d slots, every one reaching the original's target through T" % n_o, sev,
-                name=name, orig_size=4 * n_o, relink=x, relink_size=4 * (n_r + len(past)),
+                name=name, orig_size=4 * n_o, basis=found[0][2] if found else None, relink=x, relink_size=4 * (n_r + len(past)),
                 ghidra_slots=[ghidra_o, r.vft.get(x, {}).get('slots')])
     stats['vftables'] = dict(vs)
     stats['vftable slots the original\'s code points at'] = dict(inside)
@@ -659,6 +1181,7 @@ def compare(a):
     stats['places holding the trap'] = dict(tr)
     print('trap:', dict(tr), flush=True)
 
+    print('%.0f s' % (time.time() - t0), flush=True)
     # 4. descriptors: one storage per original descriptor, no second descriptor of a class that anything reaches
     ds = collections.Counter()
     norm = lambda n: (n or '').replace('.?AU', '.?AV')
@@ -689,9 +1212,12 @@ def compare(a):
             continue
         if reached:
             ds['C'] += 1
+            # dynamic_cast and catch compare descriptors by address, then by name: a second storage with the
+            # original's name costs a string compare; one with another name (struct for class) fails the match
+            other_name = any(r.td[x] != n for x in reached)
             rep.add(d, 'descriptor', 'C', 'a second descriptor of the class in the relink, reached by %d references: %s'
                     % (sum(r.refs_into(x, 8) for x in reached), ', '.join('%s (%s)' % (h(x), r.td[x]) for x in reached)),
-                    'stop', name=n, relink=here[0])
+                    'stop' if other_name else 'note', name=n, relink=here[0])
             continue
         ds['OK'] += 1
         rep.add(d, 'descriptor', 'OK', 'one storage, the original\'s class name%s'
@@ -707,6 +1233,7 @@ def compare(a):
     stats['descriptors'] = dict(ds)
     print('descriptors:', dict(ds), flush=True)
 
+    print('%.0f s' % (time.time() - t0), flush=True)
     # 5. hierarchies: every locator of the original, its relink storage's hierarchy base by base
     hs = collections.Counter()
     for c, info in sorted(o.col.items()):
@@ -734,6 +1261,7 @@ def compare(a):
     stats['hierarchies'] = dict(hs)
     print('hierarchies:', dict(hs), flush=True)
 
+    print('%.0f s' % (time.time() - t0), flush=True)
     # 6. imports
     imp_o = collections.defaultdict(list)
     for f, (lib, n, typ) in o.ext.items():
@@ -752,8 +1280,13 @@ def compare(a):
     stats['imports added by the relink'] = sorted('%s!%s' % k for k in imp_r - set(imp_o))
     print('imports:', dict(ims), stats['imports added by the relink'], flush=True)
 
-    # 7. data items something references: placed and referenced in the relink
+    print('%.0f s' % (time.time() - t0), flush=True)
+    # 7. data items something references: placed and referenced in the relink. What the engine already judged decides
+    # first: an item the relink does not place but whose references all reach an equal constant is served
+    OKLIKE = {'same target', 'same target, T by correspondence', 'another storage with the same bytes (a constant)',
+              'the same offset of the translated function (a table or label inside code)'}
     dsx = collections.Counter()
+    targets_seen = sorted(outcomes)
     refs_from = collections.defaultdict(set)
     for f, t, typ, op, src, kind, ln in o.refs:
         refs_from[t].add(f)
@@ -765,33 +1298,134 @@ def compare(a):
         n_o = o.refs_into(d, size)
         if not n_o:
             continue
+        i, j = bisect.bisect_left(targets_seen, d), bisect.bisect_left(targets_seen, d + size)
+        judged = set().union(*(outcomes[t] for t in targets_seen[i:j])) if j > i else set()
         here = T.all(d)
         if not here:
+            if judged - OKLIKE:
+                dsx['not placed, references judged above'] += 1
+                continue
+            if judged:
+                dsx['not placed, served by an equal constant or the same table'] += 1
+                rep.add(d, 'data', 'OK', 'not placed under its own name; every judged reference reaches an equal '
+                        'constant or the same table in the relink', orig_size=size)
+                continue
             sources = set()
-            for t in range(d, d + size):
+            for t in targets_seen[i:j] or range(d, d + min(size, 4096)):
                 sources |= refs_from.get(t, set())
             placed = [f for f in sources if T.all(f)]
             dsx['not placed'] += 1
-            if (d, 'data') not in rep.items:
-                rep.add(d, 'data', 'F' if not placed else 'D', 'not placed in the relink; %d of the %d places that '
-                        'reference it in the original are placed' % (len(placed), len(sources)),
-                        'note' if not placed else 'stop', orig_size=size)
+            rep.add(d, 'data', 'F', 'not placed in the relink; %d of the %d places that reference it in the original '
+                    'are placed, and none of their references was judged (numbers, or code of another size)'
+                    % (len(placed), len(sources)), 'note', orig_size=size)
             continue
         x = T.one(d)
         n_r = r.refs_into(x, size)
-        if n_r == 0:
+        if n_r == 0 and not (judged & OKLIKE):
             dsx['placed, no reference in the relink'] += 1
-            if (d, 'data') not in rep.items:
-                rep.add(d, 'data', 'D', 'the original references it %d times, the relink analysis never (reached only '
-                        'by name, or its users are not placed)' % n_o, 'note', orig_size=size, relink=x)
+            rep.add(d, 'data', 'D', 'the original references it %d times, the relink analysis never (reached only by '
+                    'name, or its users are not placed)' % n_o, 'note', orig_size=size, relink=x)
         else:
             dsx['OK'] += 1
-            if (d, 'data') not in rep.items:
-                rep.add(d, 'data', 'OK', 'placed and referenced (%d references in the original, %d in the relink)'
-                        % (n_o, n_r), orig_size=size, relink=x)
+            rep.add(d, 'data', 'OK', 'placed and referenced (%d references in the original, %d in the relink)'
+                    % (n_o, n_r), orig_size=size, relink=x)
     stats['data items'] = dict(dsx)
     print('data items:', dict(dsx), flush=True)
 
+    # 8. the lists behind the counts (tools/out/image_diff_ghidra_details.json)
+    details = collections.OrderedDict()
+    # vftables the original's RTTI gives that the relink's analysis does not label, and why
+    why_c, rows_c = collections.Counter(), []
+    for v in sorted(o.vft):
+        x = T.one(v)
+        if x is None:
+            why_c['not placed'] += 1
+            continue
+        if x in r.vft:
+            why_c['a vftable of the relink analysis too'] += 1
+            continue
+        c_r = r.ptrs.get(x - 4, (None, ''))[0]
+        if c_r not in r.col:
+            why = 'slot -1 holds no locator'
+        elif r.td.get(r.col[c_r]['td']) != o.td.get(o.col.get(o.vft[v]['col'], {}).get('td')):
+            why = "slot -1 holds another class's locator"
+        else:
+            others = [y + 4 for y in r.colptrs.get(c_r, []) if y + 4 != x]
+            why = ('the locator has another vftable too, which the relink analysis labelled' if others else
+                   'the relink analysis did not take it for a vftable')
+        why_c[why] += 1
+        rows_c.append({'orig': h(v), 'class': o.vft[v]['ns'], 'relink': h(x), 'why': why})
+    details['vftables with RTTI in the original, not in the relink analysis'] = {'counts': dict(why_c), 'items': rows_c}
+    # descriptors by name: how many storages each class name has on each side
+    names_o, names_r = collections.Counter(o.td.values()), collections.Counter(r.td.values())
+    extra = []
+    for n in sorted(set(names_r) | set(names_o)):
+        if names_r[n] > names_o[n]:
+            stor = sorted(d for d, m in r.td.items() if m == n)
+            extra.append({'name': n, 'original': names_o[n], 'relink': names_r[n],
+                          'relink storages': ['%s (%d references%s)' % (h(d), r.refs_into(d, 8),
+                                                                        ', T: ' + h(T.back(d)) if T.back(d) else '')
+                                              for d in stor]})
+    details['descriptor names with more storages in the relink'] = {
+        'original descriptors': len(o.td), 'relink descriptors': len(r.td), 'names': len(extra), 'items': extra}
+    # one class per descriptor: per class name, the storages the relink's RTTI records name (bases of hierarchies)
+    by_name = collections.defaultdict(set)
+    for c, info in r.chd.items():
+        for td, m, p, vd in info['bases']:
+            by_name[r.td.get(td, h(td))].add(td)
+    split = {n: sorted(h(d) for d in ds) for n, ds in by_name.items() if len(ds) > 1}
+    details['class names whose relink hierarchies name more than one descriptor'] = split
+    # exception handling per function: the original's FuncInfo against the relink's, through T
+    def eh(x):
+        out = {}
+        for row in rows(os.path.join(x.dir, 'eh.tsv')):
+            if row[0].startswith('#'):
+                continue
+            rec = dict(fi=int(row[0], 16), states=int(row[3]), tries=int(row[5]), handlers=int(row[6]),
+                       unwind=[int(a, 16) for a in row[4].split(',') if a], catch=[int(a, 16) for a in row[7].split(',') if a])
+            for fn in row[1].split(','):
+                if fn:
+                    out.setdefault(int(fn, 16), rec)
+        return out
+    eh_o, eh_r = eh(o), eh(r)
+    ec, ex = collections.Counter(), []
+    for fn, a_ in sorted(eh_o.items()):
+        xs = [y for y in T.all(fn) if y in eh_r]
+        if not T.all(fn):
+            ec['function not placed'] += 1
+            continue
+        if not xs:
+            ec['no exception handling found at the relink function'] += 1
+            if len(ex) < 40:
+                ex.append({'function': h(fn), 'relink': h(T.one(fn)), 'what': 'no FuncInfo'})
+            continue
+        b_ = eh_r[xs[0]]
+        same = (a_['states'], a_['tries'], a_['handlers']) == (b_['states'], b_['tries'], b_['handlers'])
+        fun_ok = all(any(y in b_['unwind'] for y in T.all(u)) for u in a_['unwind']) and \
+            all(any(y in b_['catch'] for y in T.all(c)) for c in a_['catch'])
+        k = ('same states, try blocks and handlers' if same else 'other states, try blocks or handlers') + \
+            (', funclets through T' if fun_ok else ', funclets not all through T')
+        ec[k] += 1
+        if (not same or not fun_ok) and len(ex) < 40:
+            ex.append({'function': h(fn), 'relink': h(xs[0]), 'original': [a_['states'], a_['tries'], a_['handlers']],
+                       'relink_eh': [b_['states'], b_['tries'], b_['handlers']], 'funclets through T': fun_ok})
+    funclets = [e for e in o.functions if FUNCLET.match(o.functions[e][3])]
+    details['exception handling per function'] = {
+        'functions with a FuncInfo': len(eh_o), 'counts': dict(ec), 'examples': ex,
+        'original funclets': len(funclets),
+        'funclets by verdict': dict(collections.Counter(verdict.get(e, 'outside .text') for e in funclets))}
+    stats['exception handling per function'] = dict(ec)
+    stats['funclets by verdict'] = details['exception handling per function']['funclets by verdict']
+    stats['vftables with RTTI in the original, not in the relink analysis'] = dict(why_c)
+    stats['descriptor names with more storages in the relink'] = len(extra)
+    stats['class names whose relink hierarchies name more than one descriptor'] = len(split)
+    with open(OUT.replace('.json', '_details.json'), 'w', encoding='utf-8') as f:
+        json.dump(details, f, indent=1)
+    print('details:', {k: v for k, v in stats.items() if k in ('exception handling per function', 'funclets by verdict',
+          'vftables with RTTI in the original, not in the relink analysis', 'descriptor names with more storages in the relink',
+          'class names whose relink hierarchies name more than one descriptor')}, flush=True)
+
+    print('%.0f s' % (time.time() - t0), flush=True)
     # write
     items = sorted(rep.items.values(), key=lambda it: (Report.SEVERITY[it['severity']], it['class'], it['orig']))
     counts = collections.Counter(it['class'] for it in items)
@@ -805,7 +1439,11 @@ def compare(a):
            'stats': stats, 'items': items}
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, 'w', encoding='utf-8') as f:
-        json.dump(out, f, indent=0)
+        # one item per line: the file stays greppable, and small enough for the compile step to read eight of
+        f.write('{"method": "ghidra", "snapshot": %s, "counts": %s,\n"stats": %s,\n"items": [\n'
+                % (json.dumps(out['snapshot']), json.dumps(out['counts']), json.dumps(out['stats'])))
+        f.write(',\n'.join(json.dumps(it, separators=(',', ':')) for it in out['items']))
+        f.write('\n]}\n')
     print('counts:', out['counts'])
     print('wrote %s (%d items, %.0f s)' % (OUT, len(items), time.time() - t0))
 
