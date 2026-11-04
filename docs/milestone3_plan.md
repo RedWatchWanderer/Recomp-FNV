@@ -619,6 +619,9 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   place, 85 at an address only their unit's map gives; 7 code sections, 66 bytes; and their 343 dead-piece
   relocations, 339 in `.text$x`). They come back in 3b1 and 3c1, from the objects' verified sections by the kept-set
   rule, never from islands; the list is in the stage's hand-over note.
+- **Done 2026-11-04.** The boot: the final link into the link folder reproduced the checkpoint `38013e85...`; launch
+  107 reached the main menu with no debugger, launch 108 played Goodsprings, saved and exited with code 0, and the
+  probe found your files as they were after both (`docs/link.md`, Launches).
 
 ### 3b1. Game code at its original addresses
 

@@ -315,7 +315,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    | the value | your relink |
    |---|---|
-   | `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3` | **the project's**: the checkpoint (milestone 3, stage 3a: the stage's relink and a second link of the same code in another folder gave it; before the stage it was `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
+   | `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3` | **the project's**: the checkpoint (milestone 3, stage 3a: the stage's relink, a second link of the same code in another folder and the project's link folder gave it; the project's own file, its stamp included, is `310eba14171490c0875a45db4a5108d8be478262f7c107d7fb51c42cbf3b2e3d`; before the stage it was `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
    | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra (the kit trial's, with or without `eh_check.py`) |
    | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
 
