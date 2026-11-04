@@ -130,7 +130,8 @@ paths are constants: the toolchain root and the image path in `tools/undefined_s
 others import, the probe's `owner_saves`, `saves` and `shots` folders under `C:\fnv-toolchain\link\`, and the static
 checks' snapshot folder. The simplest course is to use exactly these paths, and to pass `--game` to `dump_image.py`
 and `launch_probe.py` when your game is installed elsewhere. Run every command from the repository's root folder:
-several tools take relative default paths (`tools\out\...`).
+several tools take relative default paths (`tools\out\...`). A fresh clone has no `tools\out\` (git ignores it); the
+first tool that writes there (step 3.6) creates it.
 
 ### 3.1 Clone the decomp at the recorded commit, apply the patches
 
@@ -195,11 +196,12 @@ Success: every function of `miscstats` matches (5 of 5, 496 bytes on the owner's
 ### 3.4 Build and match every unit
 
 ```powershell
+New-Item -ItemType Directory -Force C:\fnv-toolchain\results | Out-Null
 python fnv_decomp\tools\build_and_match.py --image C:\fnv-toolchain\image\FalloutNV_1.4.0.525_plain.exe --out C:\fnv-toolchain\results\full.json
 ```
 
-It compiles each unit in a temporary folder, compares every listed function with your image and deletes the
-objects. Success: exit code 0; 2,988 units; functions 68,667 of 68,667; bytes 11,458,254 of 11,458,254; exception
+The first line matters: the matcher writes `--out` at the very end without creating its folder. It compiles each
+unit in a temporary folder, compares every listed function with your image and deletes the objects. Success: exit code 0; 2,988 units; functions 68,667 of 68,667; bytes 11,458,254 of 11,458,254; exception
 tails 1,954 of 1,954; about 170 s with 8 jobs on a 16-thread machine [unverified: plan.md, A0: measured at `87eb937`
 before patch 0001; with the patch its 14 units were matched again, and a full run on the patched tree is not
 recorded].
