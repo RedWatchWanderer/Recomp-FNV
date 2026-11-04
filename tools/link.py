@@ -1010,6 +1010,47 @@ class Linker:
         if self.type_info_vftable:
             self.lib_data_at.setdefault(self.type_info_vftable, '??_7type_info@@6B@')
 
+    def bind_locator_slots(self):
+        """Slot -1 of a vftable kept from an object, the complete-object locator pointer RTTI reads, gets what the
+        original holds at vftable - 4: the pointer to its locator (the original's copy, option A) where the original
+        has one, else the original's own dword (a class compiled without RTTI: the bytes of the item before it).
+        redirect_locators reaches an object's locator only by a name placed at the original's locator, so a vftable
+        kept from an object whose locator has another name, or whose class has no RTTI in the original, kept the
+        decomp's locator and the hierarchy behind it: 227 sections of RTTI records the original does not have, behind
+        about 34 vftables (stage 3a's first links). The slot is outside the vftable's verified piece (which starts at
+        the ??_7 name), so this binds it by the vftable's own verified address."""
+        stats = collections.Counter()
+        prog = self.prog
+        for obj in self.objs:
+            for secn, pieces in obj.places.items():
+                sec = obj.coff.sections[secn]
+                if sec.is_code or secn in obj.drop:
+                    continue
+                at = {off: n for n, (off, si, typ) in enumerate(sec.relocs) if typ == DIR32}
+                for start, end, a, ok in pieces:
+                    n = at.get(start - 4)
+                    if not ok or start < 4 or n is None or a not in self.vft_starts or \
+                            n in obj.drop_rel.get(secn, ()):
+                        continue
+                    si, delta = obj.target(secn, n)
+                    if not obj.name_of(si).startswith('??_R4'):      # (already the original's, or no locator)
+                        continue
+                    p = a - 4
+                    if p in prog.site_set:
+                        field, = struct.unpack_from('<I', sec.data, start - 4)
+                        c = self.canon((prog.u32(p) - field) & 0xffffffff, dry=True)
+                        if c is None:
+                            self.missing[prog.u32(p)].add(obj.rel)
+                            stats['no owner'] += 1
+                            continue
+                        obj.redirect[(secn, n)] = (obj.ext(c[0]), c[1])
+                        stats["locator slots bound to the original's pointer there"] += 1
+                    else:
+                        obj.drop_rel[secn].add(n)
+                        obj.constants[(secn, start - 4)] = prog.u32(p)
+                        stats["locator slots given the original's number there (no RTTI in the original)"] += 1
+        return stats
+
     def redirect_locators(self):
         """A vftable kept from an object reaches its locator by name where its piece's place is not verified there
         (??_7FUN_004012d0_shell@@6B@ kept ??_R4FUN_004012d0_shell@@6B@, a hierarchy of 4 bases where the original's
@@ -3312,6 +3353,8 @@ def main():
         L.log('fields: %s' % result['fields'])
         result['bindings'] = dict(L.plan_bindings())
         result['locators'] = dict(L.redirect_locators())
+        result['locator slots'] = dict(L.bind_locator_slots())
+        L.log('locator slots: %s' % result['locator slots'])
         result['descriptors'] = dict(L.redirect_descriptors())
         L.log('bindings: %s [%.0fs]' % (result['bindings'], time.time() - L.t0))
         L.log('descriptors: %s' % result['descriptors'])
