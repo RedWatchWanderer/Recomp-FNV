@@ -31,14 +31,19 @@ island's end, a type descriptor of another class), a used storage whose bytes ar
 code reads (B), a storage shorter than the original's item (A), several storages written (C), a vftable whose slots
 trap or that has no locator (D), else OK (debt when globals.obj provides it).
 
+The 82 interior slots are items too, each with where the relink's references to it land. A second column measures
+every item with W3's Ghidra analysis of the original as well (its data items and references as more boundaries:
+--ghidra, `orig_size_ghidra`); W2's own boundaries stay primary.
+
 Inputs, all read-only: the recipe (through the fnv_decomp junction), the objects tools/build_objs.py built
 (C:/fnv-toolchain/obj, objs.json says which unit each is), the original image, the snapshot of the link
-(C:/fnv-toolchain/image_diff/snapshot). Outputs: tools/out/image_diff_symbols_table.json (stage 1's table) and
-tools/out/image_diff_symbols.json (the spec's format; --records also writes stage 2's per-address records).
-Addresses, sizes and names only: nothing of the game's bytes is written. Python 3.8, standard library.
+(C:/fnv-toolchain/image_diff/snapshot), W3's Ghidra export of the original when present. Outputs:
+tools/out/image_diff_symbols_table.json (stage 1's table) and tools/out/image_diff_symbols.json (the spec's format,
+with three more keys: declared_size, relink_storage, orig_size_ghidra; --records also writes stage 2's per-address
+records). Addresses, sizes and names only: nothing of the game's bytes is written. Python 3.8, standard library.
 
 usage: python tools/image_diff/symbols.py [--stage 1|2] [--records FILE] [--units ...] [--objs ...] [--image ...]
-           [--snapshot ...] [--table ...] [--out ...]
+           [--snapshot ...] [--ghidra DIR|""] [--table ...] [--out ...]
 """
 import argparse
 import bisect
@@ -283,8 +288,15 @@ class Original:
             return self.runs[i]
         return None
 
+    def use_ghidra(self, export):
+        """A third boundary set: the fine one plus what a Ghidra analysis of the original types or references."""
+        self.ghidra = sorted((set(self.fine) | export.boundaries) - set(self.interior))
+        self.ghidra_export = export
+
     def next_boundary(self, a, fine=True):
-        b = self.fine if fine else self.coarse
+        """fine: True (names, relocation targets, structure), False (names and structure), 'ghidra' (fine plus a
+        Ghidra export's data items and references)."""
+        b = self.ghidra if fine == 'ghidra' else self.fine if fine else self.coarse
         i = bisect.bisect_right(b, a)
         return b[i] if i < len(b) else None
 
@@ -302,12 +314,12 @@ class Original:
             return run
         return gap
 
-    def item(self, a, text=None, descriptor=False):
+    def item(self, a, text=None, descriptor=False, fine=True):
         """(the original's item at a, what measured it). A vftable is its run of slots; a string the decomp declares
         is the original's string there, to its terminator; a type descriptor is its 8 bytes and its class name. What
         follows those up to the next boundary is another item nothing points at, not part of this one. Anything
         else runs to the next boundary."""
-        gap, run = self.extent(a)
+        gap, run = self.extent(a, fine)
         if gap is None:
             return None, None
         if a in self.vftable_starts and run is not None:
@@ -347,6 +359,67 @@ class Original:
             return True
         b = self.prog.read(start, end - start)
         return b is not None and not any(b)
+
+
+# -- a Ghidra analysis of the original -------------------------------------------------------------------------------
+GHIDRA = 'C:/fnv-toolchain/ghidra_relink/export/original'
+POINTER_TYPES = ('undefined *', 'pointer', 'pointer32', 'addr')
+
+
+class GhidraExport:
+    """W3's analysis of the original with Ghidra's Microsoft analyzers on (tools/image_diff/ghidra_export.java of the
+    W3 branch): its data items and memory references, as a second source of the original's item boundaries, and its
+    references for the severity of a short item. A data item starts an item unless it is a bare pointer (Ghidra types
+    every pointer it finds as an item of its own: the fields of a structure, the slots of a vftable), the class name
+    that follows a type descriptor, or a slot inside a run of code pointers that Ghidra does not label a vftable."""
+
+    def __init__(self, path, orig):
+        self.path = path
+        items = []
+        with open(os.path.join(path, 'data.tsv'), encoding='utf-8', errors='replace') as f:
+            for line in f:
+                p = line.rstrip('\n').split('\t')
+                a = int(p[0], 16)
+                if orig.region(a) in DATA_REGIONS:
+                    items.append((a, int(p[1]), p[2]))
+        vftables = set()
+        with open(os.path.join(path, 'vftables.tsv'), encoding='utf-8', errors='replace') as f:
+            for line in f:
+                vftables.add(int(line.split('\t', 1)[0], 16))
+        names = {a + 8 for a, n, ty in items if ty == 'TypeDescriptor'}
+        self.items = len(items)
+        self.skipped = collections.Counter()
+        starts = set()
+        for a, n, ty in items:
+            if ty in POINTER_TYPES or (ty.endswith('*') and '[' not in ty):
+                self.skipped['a bare pointer'] += 1
+            elif a in names:
+                self.skipped['the class name of a type descriptor'] += 1
+            elif orig.run_at(a) is not None and orig.run_at(a)[0] < a and a not in vftables:
+                self.skipped['a slot inside a run of code pointers'] += 1
+            else:
+                starts.add(a)
+        self.refs_to = collections.defaultdict(list)     # target in a data region -> [(from, type)]
+        with open(os.path.join(path, 'refs.tsv'), encoding='utf-8', errors='replace') as f:
+            for line in f:
+                p = line.split('\t', 3)
+                to = int(p[1], 16)
+                if orig.region(to) in DATA_REGIONS:
+                    self.refs_to[to].append((int(p[0], 16), p[2]))
+        self.targets = sorted(self.refs_to)
+        targets = set(self.refs_to) - set(orig.interior)
+        fine = set(orig.fine)
+        self.boundaries = starts | targets
+        self.counts = {'data items in data regions': self.items, 'boundaries from data items': len(starts),
+                       'skipped': dict(self.skipped), 'reference targets in data regions': len(self.refs_to),
+                       'data item starts not already a W2 boundary': len(starts - fine),
+                       'reference targets not already a W2 boundary': len(targets - fine)}
+
+    def refs_into(self, lo, hi):
+        """How many of Ghidra's references of the original land in [lo, hi)."""
+        i = bisect.bisect_left(self.targets, lo)
+        j = bisect.bisect_left(self.targets, hi)
+        return sum(len(self.refs_to[t]) for t in self.targets[i:j])
 
 
 # -- the objects -----------------------------------------------------------------------------------------------------
@@ -841,6 +914,11 @@ def stage1(args, log):
         'and %d fine boundaries, %d interior slots [%.0fs]' % (
             len(orig.prog.sites), len(orig.prog.refs), len(orig.runs), len(orig.vftable_starts), len(orig.col_slots),
             len(orig.coarse), len(orig.fine), len(orig.interior), time.time() - t0))
+    ghidra = None
+    if args.ghidra and os.path.exists(os.path.join(args.ghidra, 'data.tsv')):
+        ghidra = GhidraExport(args.ghidra, orig)
+        orig.use_ghidra(ghidra)
+        log('ghidra export %s: %s [%.0fs]' % (args.ghidra, ghidra.counts, time.time() - t0))
 
     units = recipe.units
     manifest = objs.manifest
@@ -857,6 +935,8 @@ def stage1(args, log):
             r['orig_run'] = run
             r['orig_size'] = orig.item_extent(a)
             r['orig_size_coarse'] = orig.item_extent(a, fine=False)
+            if ghidra:
+                r['orig_size_ghidra'] = orig.item_extent(a, 'ghidra')
 
     # declared against original, once per (name, address): shorter (beyond alignment padding), padding, equal, longer
     def compare(declared, size, a):
@@ -870,8 +950,8 @@ def stage1(args, log):
             return 'padding'
         return 'shorter'
 
-    cmp_fine, cmp_coarse = collections.Counter(), collections.Counter()
-    disagree = collections.Counter()
+    cmp_fine, cmp_coarse, cmp_ghidra = collections.Counter(), collections.Counter(), collections.Counter()
+    disagree, disagree_g, moves = collections.Counter(), collections.Counter(), collections.Counter()
     seen = {}
     for r in objs.rows:
         if r.get('orig_size') is None and r.get('orig_size_coarse') is None:
@@ -888,6 +968,14 @@ def stage1(args, log):
         cmp_coarse['all: %s' % c] += 1
         if (f == 'shorter') != (c == 'shorter'):
             disagree['shorter by %s only' % ('the coarse bound' if c == 'shorter' else 'the fine bound')] += 1
+        if ghidra:
+            g = r['cmp_ghidra'] = compare(r['declared'], r.get('orig_size_ghidra'), r['orig'])
+            cmp_ghidra['all: %s' % g] += 1
+            moves['extent changes'] += r.get('orig_size_ghidra') != r['orig_size']
+            if g != f:
+                moves['%s -> %s' % (f, g)] += 1
+            if (g == 'shorter') != (c == 'shorter'):
+                disagree_g['shorter by %s only' % ('the coarse bound' if c == 'shorter' else 'the ghidra bound')] += 1
 
     # coverage
     cov = collections.Counter()
@@ -942,21 +1030,28 @@ def stage1(args, log):
         'declared against original (once per name and address; fine bound)': dict(sorted(cmp_fine.items())),
         'declared against original (coarse bound)': dict(sorted(cmp_coarse.items())),
         'fine and coarse disagree on shorter': dict(disagree),
+        'ghidra': ghidra and {'export': ghidra.path, **ghidra.counts,
+                              'declared against original (ghidra bound)': dict(sorted(cmp_ghidra.items())),
+                              'changes from the fine bound': dict(sorted(moves.items())),
+                              'ghidra and coarse disagree on shorter': dict(disagree_g),
+                              'the cases': {hx(a): [orig.item_extent(a), orig.item_extent(a, 'ghidra')] for a in
+                                            (0x011f8270, 0x010ce838, 0x01183fd0, 0x010c45cc)}},
         'units': [{'unit': units[u]['source'], **dict(c)} for u, c in sorted(per_unit.items())],
         'columns': ['unit', 'name', 'storage', 'section', 'comdat', 'raw', 'declared', 'orig', 'source', 'kind',
                     'what', 'relocated', 'region', 'orig_gap', 'orig_gap_coarse', 'orig_run', 'orig_size',
-                    'orig_size_coarse', 'cmp', 'cmp_coarse'],
+                    'orig_size_coarse', 'cmp', 'cmp_coarse', 'orig_size_ghidra', 'cmp_ghidra'],
         'rows': [[units[manifest[r['oid']]['unit']]['source'], r['name'], r['storage'], r['section'], r['comdat'],
                   r['raw'], r['declared'], hx(r['orig']), r['source'], r['kind'], r['what'], r['relocated'],
                   r.get('region'), r.get('orig_gap'), r.get('orig_gap_coarse'), r.get('orig_run'),
-                  r.get('orig_size'), r.get('orig_size_coarse'), r.get('cmp'), r.get('cmp_coarse')]
+                  r.get('orig_size'), r.get('orig_size_coarse'), r.get('cmp'), r.get('cmp_coarse'),
+                  r.get('orig_size_ghidra'), r.get('cmp_ghidra')]
                  for r in objs.rows],
     }
     os.makedirs(os.path.dirname(args.table), exist_ok=True)
     with open(args.table, 'w', encoding='utf-8') as f:
         json.dump(table, f, separators=(',', ':'))
     log('wrote %s (%d rows) [%.0fs]' % (args.table, len(table['rows']), time.time() - t0))
-    return {'table': table, 'recipe': recipe, 'objs': objs, 'orig': orig, 'compare': compare}
+    return {'table': table, 'recipe': recipe, 'objs': objs, 'orig': orig, 'compare': compare, 'ghidra': ghidra}
 
 
 # -- stage 2 ---------------------------------------------------------------------------------------------------------
@@ -999,7 +1094,14 @@ def stage2(args, ctx, log):
     for a in sorted(by_addr):
         rec = record(a, by_addr[a], orig, rl, access, manifest, units)
         rec['verdict'] = classify(rec, orig)
+        sg = rec.get('orig_size_ghidra')
+        if sg is not None and sg != rec['orig_size']:
+            # the same address measured with the Ghidra export's boundaries: which verdicts would change
+            alt = dict(rec, orig_size=sg, pointer_offsets=[o for o in rec['pointer_offsets'] if o < sg])
+            v = classify(alt, orig)
+            rec['verdict_ghidra'] = [v['cls'], v['severity'], v['category']]
         recs.append(rec)
+    interior = interior_items(orig, rl, access)
     checked = [v for k, v in access.cache.items() if isinstance(k, tuple) and k[0] == 'ok']
     log('stage 2: %d original addresses with a declaration; %d listed functions compared with the relink\'s copy, '
         '%d differ; %d references not followed for that [%.0fs]' % (
@@ -1010,7 +1112,77 @@ def stage2(args, ctx, log):
         summary['%s %s: %s' % (v['cls'], v['severity'], v['category'])] += 1
     for k, n in sorted(summary.items()):
         log('  %6d  %s' % (n, k))
-    return {'relink': rl, 'records': recs, 'summary': dict(summary)}
+    changed = collections.Counter('%s %s -> %s %s' % (r['verdict']['cls'], r['verdict']['severity'],
+                                                        r['verdict_ghidra'][0], r['verdict_ghidra'][1])
+                                  for r in recs if 'verdict_ghidra' in r and
+                                  r['verdict_ghidra'][:2] != [r['verdict']['cls'], r['verdict']['severity']])
+    log('  with the Ghidra export\'s boundaries: %d addresses measure otherwise, verdicts that change: %s' % (
+        sum(1 for r in recs if 'verdict_ghidra' in r), dict(changed) or 'none'))
+    log('  interior slots: %s' % dict(collections.Counter('%s %s' % (i['class'], i['severity']) for i in interior)))
+    return {'relink': rl, 'records': recs, 'summary': dict(summary), 'interior': interior,
+            'ghidra_changes': dict(changed)}
+
+
+def interior_items(orig, rl, access):
+    """Each interior slot as an item of its own (a slot inside a run of code pointers that the original's code
+    points at, or that a unit names without defining it), with where the relink's references to it land: the
+    original's bytes of that very slot (an island), or the same slot of an object's copy of the vftable."""
+    prog = orig.prog
+    items = []
+    for t in sorted(orig.interior):
+        r0, how = orig.interior[t]
+        run = orig.run_at(t)
+        n, k = (run[1] - run[0]) // 4, (t - run[0]) // 4
+        used, sites = collections.Counter(), 0
+        for s in prog.refs.get(t, ()):
+            if prog.lo <= s < prog.hi:
+                sites += 1
+                p = access.relink_va(s)
+                ins = access.instruction(s) if p is not None else None
+                if p is None or ins is None or not access.verified(s) or \
+                        not same_code(prog, rl, ins[0], ins[1], p - s):
+                    continue
+            else:
+                p = rl.island_address(s)
+            v = rl.u32(p) if p is not None else None
+            if v is not None:
+                used[v] += 1
+        lands, ok = [], True
+        for v, c in sorted(used.items()):
+            back = rl.island_at_va(v)
+            if back is not None:
+                good = back[0] == t
+                lands.append(('the original\'s bytes of 0x%08x' % back[0], v, c, good, 'copy'))
+            else:
+                pub = rl.data_containing(v)
+                good = False
+                if pub is not None and pub[1] != 'globals.obj':
+                    off = v - pub[2]
+                    size = rl.declared_size(pub[0], pub[1]) or 0
+                    bound = {b for nm in pub[0] for b in orig.recipe_addresses(nm)}
+                    good = off < size and any(b <= t and t - b == off for b in bound)
+                lands.append(('%s+0x%x' % (pub[0][0], v - pub[2]) if pub else '(nothing)', v, c, good, 'declared'))
+            ok = ok and good
+        name = sorted(orig.recipe.names_at.get(t, ())) or ['(slot)']
+        head = 'interior slot %d of a run of %d (0x%08x), the original\'s code points at it from %d sites' % (
+            k, n, run[0], sites)
+        if not lands:
+            cls, sev, detail, va, st = ('F', 'note', head + '; nothing in the relink does', None, None)
+        elif ok:
+            cls, sev, va = 'OK', 'note', lands[0][1]
+            detail = head + '; the relink\'s references reach the same slot (%s)' % lands[0][0]
+            st = lands[0][4]
+        else:
+            bad = [x for x in lands if not x[3]]
+            cls, sev, va, st = 'C', 'stop', bad[0][1], None
+            detail = head + '; %d of %d references reach %s instead' % (
+                sum(x[2] for x in bad), sum(x[2] for x in lands), bad[0][0])
+        items.append(collections.OrderedDict([
+            ('orig', hx(t)), ('name', name[0]), ('kind', 'vftable'), ('unit', ''), ('orig_size', 4),
+            ('relink_addr', hx(va)), ('relink_size', 4 if cls == 'OK' else None), ('class', cls),
+            ('detail', detail), ('severity', sev), ('declared_size', None),
+            ('relink_storage', st if cls == 'OK' else None), ('orig_size_ghidra', 4)]))
+    return items
 
 
 def unrelocated_equal(prog, a, mine, theirs):
@@ -1067,7 +1239,9 @@ def record(a, rows, orig, rl, access, manifest, units):
     size, how = orig.item(a, text, descriptor)
     region = orig.region(a)
     rec = {'orig': a, 'region': region, 'orig_size': size, 'measured_by': how, 'gap': orig.extent(a)[0],
-           'vftable': a in orig.vftable_starts, 'decls': decls, 'stores': []}
+           'vftable': a in orig.vftable_starts, 'decls': decls, 'stores': [],
+           'orig_size_ghidra': orig.item(a, text, descriptor, 'ghidra')[0] if hasattr(orig, 'ghidra') else None,
+           'g_names': rl.g_at.get(a, [])}
     # The storage the relink's references to this address reach: the same instruction in the relink's copy of each
     # listed function that points here (a listed function has the original's bytes, so the offset is the same), and
     # the same pointer in globals.obj's copy of the original's data. The map then says what is at each target.
@@ -1227,7 +1401,7 @@ def classify(rec, orig):
     elif kind == 'data' and rec['pointer_offsets'] and size and size > 4:
         kind = 'table'
     out = {'name': d0['name'], 'unit': d0['unit'], 'kind': kind, 'what': what, 'declared': declared,
-           'declared_cmp': None, 'relink_addr': None, 'relink_size': None}
+           'declared_cmp': None, 'relink_addr': None, 'relink_size': None, 'relink_storage': None}
     if size is None:
         out.update(cls='OK', severity='note', category='no extent', detail='the original has no item extent here')
         return out
@@ -1264,6 +1438,7 @@ def classify(rec, orig):
         bad = [s for s in stores if not s.get('same_import')]
         out.update(cls='C' if bad else 'OK', severity='stop' if bad else 'note',
                    category='another import' if bad else 'iat', relink_size=4,
+                   relink_storage=None if bad else 'declared',
                    detail=('%d of %d references reach %s instead of the relink\'s slot of %s!%s' % (
                        sum(s['refs'] for s in bad), total, bad[0]['name'], *orig.prog.iat[a])) if bad else
                    'every reference reaches the relink\'s IAT slot of %s!%s; %s' % (*orig.prog.iat[a], head))
@@ -1339,11 +1514,16 @@ def classify(rec, orig):
     st = s['size']
     out['relink_addr'] = s['va']
     out['relink_size'] = min(st, size) if st is not None else None
+    out['relink_storage'] = storage_kind(s, rec)
     relayed = s['where'] == 'globals.obj'
     if st is None or st >= size or padding(st, size, a, orig):
         if relayed:
+            relaid = out['relink_storage'] == 'relaid'
             out.update(cls='OK', severity='debt', category='relayed' if cmp == 'shorter' else 'globals',
-                       detail='%s; the link gives it the original\'s layout (globals.obj, %d bytes)' % (head, size))
+                       detail='%s, the original\'s item %d; %s (%s)' % (
+                           head, size, 'the link relays the declaration to the original\'s layout in globals.obj'
+                           if relaid else 'the references reach globals.obj\'s copy of the original\'s bytes',
+                           relay_rule(d0, rec, region)))
         else:
             out.update(cls='OK', severity='note', category='kept',
                        detail='%s; the references reach the %s (%s), which covers the original\'s %d bytes' % (
@@ -1356,16 +1536,26 @@ def classify(rec, orig):
     reads_past = rec['max_width'] is not None and rec['max_width'] > st
     indexed = ev.get('indexed', 0)
     taken = ev.get('address taken', 0)
+    # references of the original into the part the relink lacks: its relocation targets (only interior slots of a
+    # run can be there: every other target is a boundary) and Ghidra's references
+    into = sum(1 for t in orig.interior if a + st <= t < a + size)
+    g = getattr(orig, 'ghidra_export', None)
+    into_g = g.refs_into(a + st, a + size) if g else 0
     # a scalar (a literal, or a fundamental type by its mangled name) that code indexes is an array in the original;
     # an array the decomp declares bounds the index itself, and what follows it may be another item nothing points at
     scalar = d0['name'].startswith(('__real@', '__xmm@')) or mangled_size(d0['name']) is not None
     why = []
+    if writable:
+        why.append('writable')
+    if into or into_g:
+        why.append('the original refers into the missing part (%d relocation targets, %d Ghidra references)' % (
+            into, into_g))
     if reads_past:
         why.append('code reads %d bytes there' % rec['max_width'])
     if indexed:
         why.append('code indexes it' + (' as an array' if scalar else ' within its declared array'))
     if taken and (writable or past_pointers or rec['vftable']):
-        why.append('code passes its address on')
+        why.append('code stores or passes its address' + (' (a vptr)' if rec['vftable'] else ''))
     if past_pointers:
         why.append('the original has %d pointers past the relink\'s end' % past_pointers)
     if region == 'tls':
@@ -1373,13 +1563,52 @@ def classify(rec, orig):
     no_col = sum(1 for x in live if x.get('locator') is False) if rec.get('original_locator') else 0
     if no_col:
         why.append('%d of its storages have no RTTI locator at slot -1' % no_col)
-    stop = bool(reached and region != 'tls' and (
-        reads_past or (indexed and scalar) or (taken and (writable or past_pointers or rec['vftable']))))
+    # the manager's rule: writable, or the original refers into the missing part; and the evidence of the code: a
+    # short vftable stored as a vptr (virtual calls index past it with no reference into the missing part: launch 57),
+    # a read wider than the storage, a scalar indexed as an array
+    stop = bool(writable or into or into_g or (reached and region != 'tls' and (
+        reads_past or (indexed and scalar) or (taken and (writable or past_pointers or rec['vftable'])))))
     out.update(cls='A', severity='stop' if stop else 'note', category='still short',
                detail='%s; %d of %d references reach a storage of %d of the original\'s %d bytes (%s %s)%s' % (
                    head, s['refs'], total, st, size, s['where'], s['name'][:60],
                    (' (' + ', '.join(why) + ')') if why else ''))
     return out
+
+
+def storage_kind(s, rec):
+    """relaid (globals.obj provides a name the objects declare: the link moved the declaration to the original's
+    layout), copy (globals.obj's copy of the original's bytes under another name), declared (an object's own
+    storage, an import library's IAT slot)."""
+    if s['where'] != 'globals.obj':
+        return 'declared'
+    declared = {d['name'] for d in rec['decls']}
+    for n in rec.get('g_names', ()):
+        if n in declared or n.split('$fnv', 1)[0] in declared:
+            return 'relaid'
+    return 'copy'
+
+
+def relay_rule(d0, rec, region):
+    """The rule of tools/link.py (docs/link.md, What link.py does) that gives this item the original's layout."""
+    w, storage, sec = d0['what'], d0['storage'], d0['section']
+    if rec['vftable']:
+        return 'short vftables are the original\'s; vftables declared as plain data too (launch 57)'
+    if d0['kind'] in ('descriptor', 'rtti'):
+        return 'every placed class gets the original\'s RTTI; descriptors at their address (launches 35, 47)'
+    if storage == 'external' and d0['comdat'] and w in ('static of an inline function', 'guard flag',
+                                                        'template static member'):
+        return 'external COMDAT variables get the original\'s layout (launch 54)'
+    if storage == 'static' and sec in ('data', 'bss'):
+        return 'statics get the original\'s layout (launch 29)'
+    if w in ('string literal', 'constant'):
+        return 'a literal is kept only with the original\'s bytes; its padded end ends no item'
+    if region in ('data', 'bss') and sec in ('data', 'bss'):
+        return 'writable variables get the original\'s layout'
+    if region in ('data', 'bss'):
+        return 'variables the decomp declares const but the original writes get its layout'
+    if region in ('rdata', 'const'):
+        return 'read-only data keeps a definition only with the original\'s bytes'
+    return 'globals.obj provides the original\'s bytes'
 
 
 SPEC_KINDS = ('function', 'island', 'vftable', 'descriptor', 'rtti', 'static', 'data', 'table', 'string', 'iat',
@@ -1399,8 +1628,16 @@ def write_json(args, s2, log):
         items.append(collections.OrderedDict([
             ('orig', hx(rec['orig'])), ('name', v['name']), ('kind', kind), ('unit', unit),
             ('orig_size', rec['orig_size']), ('relink_addr', hx(v['relink_addr'])), ('relink_size', v['relink_size']),
-            ('class', v['cls']), ('detail', v['detail']), ('severity', v['severity'])]))
+            ('class', v['cls']), ('detail', v['detail']), ('severity', v['severity']),
+            # extra keys (the spec allows them): what the decomp declares, which storage the relink uses (relaid,
+            # declared, copy) for A and OK, and the item measured with the Ghidra export's boundaries
+            ('declared_size', v['declared']),
+            ('relink_storage', v['relink_storage'] if v['cls'] in ('A', 'OK') else None),
+            ('orig_size_ghidra', rec.get('orig_size_ghidra'))]))
         counts[v['cls']] += 1
+    for item in s2.get('interior', ()):
+        items.append(item)
+        counts[item['class']] += 1
     out = collections.OrderedDict([
         ('method', 'symbols'),
         ('snapshot', collections.OrderedDict([('commit', snap.get('commit')),
@@ -1477,6 +1714,8 @@ def main():
     ap.add_argument('--snapshot', default=SNAPSHOT)
     ap.add_argument('--table', default=os.path.join(OUT, 'image_diff_symbols_table.json'))
     ap.add_argument('--out', default=os.path.join(OUT, 'image_diff_symbols.json'))
+    ap.add_argument('--ghidra', default=GHIDRA, help='a Ghidra export of the original (W3\'s data.tsv, refs.tsv, '
+                    'vftables.tsv) for a second column of extents; empty to leave it out')
     args = ap.parse_args()
     ctx = stage1(args, print)
     t = ctx['table']
