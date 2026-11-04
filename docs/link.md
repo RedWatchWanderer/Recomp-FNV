@@ -323,7 +323,7 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 
 | what | where | count | bytes |
 |---|---|---:|---:|
-| unlisted game functions | `code.obj` | 89 | 4,250 |
+| unlisted game functions (since the v2 inventory, `docs/ghidra_reanalysis.md`: 89 and 4,250 before, three islands that copied runs of adjustor thunks, two of them dead, now six islands of one thunk each) | `code.obj` | 92 | 4,194 |
 | NVAPI stubs and loader | `code.obj` | 4 | 172 |
 | dynamic initialisers no unit lists | `code.obj` | 534 | 51,682 |
 | atexit destructors they register | `code.obj` | 286 | 14,709 |
@@ -392,7 +392,8 @@ debugger, and records the first unhandled exception with registers and the call 
 named from the link map and, where known, the original address it stands for. Steam was running for every launch.
 Launches 1-11 are milestone 1's; 12 on are milestone 2's; 42 on are its second part's (plays: no debugger, a game, a
 save), where the probe also runs the game with no debugger and drives it (below the table). 74-93 measure the link
-rules of the static checks.
+rules of the static checks. 106 boots the relink of the inventory on the redone Ghidra analysis
+(`docs/ghidra_reanalysis.md`, "The switch, measured").
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -457,6 +458,7 @@ rules of the static checks.
 | 99 | snap_rule2, run from its own folder | the window is DPI-virtualised (Windows keeps a HIGHDPIAWARE compatibility entry for the link folder's exe path and the original's, not for another folder): the shots are a quarter of the view or black | where the exe ran | snapshots run from the link folder's path, the final relink put back after (SHA-256 checked) |
 | 100-102 | + rules 1-7, your plain image, snap_rule2 from the link folder | the store and the saloon at four headings each, a save in the saloon and its load: Chet upright behind the counter in all three (at the register in 101 and 102, in the back doorway in 100); the saloon's coc marker is in a back hallway, with no settler in its views | | |
 | 103-105 | snap_rule2 from the link folder, + rules 1-7, your plain image; `tools/play/goodsprings_idles.txt` (cameras aimed by the master file's editor positions) | Chet upright behind the register in 103 and 104 (away from it in 105); the bar camera stood against a wall in all three; the south-east view shows Sunny Smiles and Cheyenne at the same spot and in the same pose in all three. **Inconclusive: a walk does not reach the paths the lone casts affect** (the casts are proven from the bytes and bound right by rule 3's counts) | | the last set (the manager's bound). The mouse was moved during 105: its views are the scripted ones; its console shows one line no step typed and its save is 240 KB larger. Each run ended at the probe's time limit (the console stays open after `load`, so the closing `qqq` went in as game keys); your files as they were after every run |
+| 106 | + the v2 inventory (three islands re-cut into six thunks; `C:\fnv-toolchain\image_diff\snapshot_v2`), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions; your files as they were | | the switch's one boot |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
