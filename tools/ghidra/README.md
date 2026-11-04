@@ -41,8 +41,9 @@ project, and a later re-export of it would otherwise look like an analysis.
 
 Two folders are records and the script refuses to open them: `C:\fnv-toolchain\ghidra` (the A1.3 analysis, the source
 of `tools\out\ghidra_functions.json`) and `C:\fnv-toolchain\ghidra_relink` (the static check's analyses,
-`tools/image_diff/ghidra_run.py`). Opening a project, even read-only, takes its lock in the project folder. To
-re-export one, copy `fnv.gpr` and `fnv.rep` elsewhere and pass that folder as `-ProjectDir`.
+`tools/image_diff/ghidra_run.py`). Even a read-only open may write to a project's folder (Ghidra locks a project
+while it has it open), so these are never opened at all. To re-export one, copy `fnv.gpr` and `fnv.rep` elsewhere and
+pass that folder as `-ProjectDir`.
 
 ## Why the compiler is set, and why that takes two runs
 
