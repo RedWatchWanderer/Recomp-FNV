@@ -508,8 +508,10 @@ baseline's.
 
 **Every stage that merges changes the relink, so every stage's "done when" includes the kit's checkpoint**: the
 implementer runs `docs/rebuild.md` step 7's own one-line command on the stage's relink and updates the value in step 7
-in the same merge (from 3f on, the command also zeroes the record's GUID and age and the debug directory's time stamp,
-Part 3); 3f replaces it with the final one.
+in the same merge; 3f replaces it with the final one. From the stage that first links with `/DEBUG` (3c1b) on, every
+link carries a new GUID and debug time stamp, so that stage extends the command to zero the record's GUID and age and
+the debug directory's time stamp too (Part 3), finding them through the debug directory rather than at fixed offsets:
+the offsets 3f names are the original's layout and hold only once `.rdata` is in place.
 
 The order differs from the sketch in the brief that asked for this plan (functions at their addresses first, the
 functions nothing reaches after) for two measured reasons. Every listed function the relink drops shifts everything
@@ -536,11 +538,21 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
    runs after a change keep their own layout and only move); a changed or new piece, whose original address no longer
    applies, takes 16, the compiler's own for code (data: its compiler's own).
 4. **A changed function is still an owner**: its key is its original address, and it stays in the kept set.
-5. **A new piece with no original address** takes a key by one of two policies, chosen by the patch: after every other
-   piece of its group (`.text$~<n>`, `.rdata$G~<n>`: nothing original moves, as long as the group stays within its last
-   page), the default; or right after its unit's last piece of the group (that piece's key + `_<n>`), when a patch wants
-   its code beside its unit's, at the price of shifting what follows. A new piece is kept because a kept piece reaches
-   it: the kept-set rule removes only sections without an original address that nothing kept reaches.
+5. **A new piece with no original address** takes a key by one of two policies, chosen by the patch. The default puts
+   it after every original piece it can follow without moving one, and what that moves depends on the group:
+   - code: `.text$~<n>` sorts after every key, and moves nothing while `.text` stays within its last page (2,677 bytes
+     of slack before `.rdata`'s page; `modbuild_end`);
+   - uninitialised data: `.bss$G~<n>` moves nothing while `.data` stays within its page (1,380 bytes before `.tls`);
+   - initialised writable data: `.data$G~<n>` moves all of `.bss`, which follows it in the same section;
+   - read-only data: no key moves nothing, because link.exe's own groups follow every key of ours (`.rdata$T`, the
+     record's `.rdata$debug`, the `.rdata$r` keys, `.rtc$*`, `.xdata$x`, then the import directory). `.rdata$G~<n>`
+     moves the TLS directory, the record, every RTTI record and EH table and the import directory; `.xdata$x~<n>`, the
+     least, moves only the import directory, its lookup table and names.
+
+   The other policy keys it right after its unit's last piece of the group (that piece's key + `_<n>`), when a patch
+   wants it beside its unit's, at the price of shifting what follows in the group (`modbuild_mid`). A new piece is kept
+   because a kept piece reaches it: the kept-set rule removes only sections without an original address that nothing
+   kept reaches.
 
 ### 3a. The original's kept set, and the original's link options
 
@@ -557,8 +569,8 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
 - **Done when**: listed functions placed 68,657 [65,795]; folds 0 [350 addresses, 1,380 functions]; the 33 breaks of
   those 17 names gone; the kept set (layout_diff's `code` and `data`): renamed duplicate copies 0, other object symbols
   outside `.text$x` 0 bytes [56,914], kept object data symbols without an original address 0 [3,897 in `.rdata`, 641
-  in `.data`]; runtime members with code 318 and 318, none only on one side [17 and 16], 0 pulled from the libraries
-  once 3b2 extracts them; imports 280, none missing or extra [9 missing]; `.tls` 709 bytes [2,094 under plain NOREF],
+  in `.data`]; runtime members with code 318 and 318, none only on one side [17 and 16]; imports 280, none missing or
+  extra [9 missing]; `.tls` 709 bytes [2,094 under plain NOREF],
   link.py's own TLS check passing (the template equal to the original's 708 bytes, its 596 names at their offsets) and
   `tools/check_inittab.py` unchanged (61,684 slots, 17,741 entries, every one a function start); link.exe 0
   unresolved, 0 LNK2005; the static checks' stop counts not up; the kit's checkpoint updated.
@@ -633,7 +645,8 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
   breaks at a change of provider 0 [2,066 in `keyed`]; `.rdata` at 0x00fdf000, 1,716,300 bytes, every byte equal but
   the relocated dwords that point into `.data`, `.bss` and `.tls`, the record's GUID and age and the directory's time
   stamp; the debug directory at 0x01011410, the record at 0x01101494 holding the original's path, the TLS directory at
-  0x0110147c, the import directory at 0x0118062c; the kit's checkpoint updated.
+  0x0110147c, the import directory at 0x0118062c; the kit's checkpoint updated, its command now zeroing the record's
+  GUID and age and the debug time stamp.
 - **Depends on**: 3b2 (`.rdata` starts where `.text` ends). **Risk**: the split (the largest new edit); RTTI records
   and vftables that link.py copies from the image already sit in globals.obj's islands and must keep their owners
   (rules 2 and 3), while the objects' own 26,254 RTTI sections leave; the extents (an item the decomp declares longer
