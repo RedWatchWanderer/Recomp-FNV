@@ -291,7 +291,10 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    `code.obj`, `aliases.obj` and `original.res` (your bytes), all outside the repository. Before it runs link.exe,
    `link.py` checks that `globals.obj` reproduces your image byte for byte at the original addresses and stops if not.
    Success: link.exe exits 0 with **0 unresolved externals and 0 duplicate definitions** (`tools/out/link.json`,
-   `final`: `unresolved` 0, `lnk2005` 0), and one warning, LNK4078 for `modelloader.obj`'s `.tls` sections. Then
+   `final`: `unresolved` 0, `lnk2005` 0), and eight warnings LNK4078 ("multiple sections found with different
+   attributes"): one for each section name under which link.exe meets the sections the kept set removes, which carry
+   `IMAGE_SCN_LNK_REMOVE` and alignment 1 (`.rdata`, `.data`, `.text`, `.bss`, `.xdata`, `.debug`, `.CRT`), and one for
+   `.tls`, the original's template in `globals.obj` against the objects' sections. Then
    `check_inittab.py` checks that every entry of the initialiser tables is the start of a function, exits 0 when all
    are, and prints `___xi_a..___xi_z: 8 slots, 8 entries`, `___xc_a..___xc_z: 61684 slots, 17741 entries` and
    `0 entries that are not the start of a function in .text`. `tools/out/link.json` also holds the link's own checks
@@ -312,7 +315,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    | the value | your relink |
    |---|---|
-   | `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621` | **the project's**: the checkpoint (the project's relink and the kit trial's gave it; the project's own file, its stamp included, is `eb216714651bfe2b3035aff6c4e93aaf117da10595dac793eac00495baebeab3`) |
+   | `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3` | **the project's**: the checkpoint (milestone 3, stage 3a: the stage's relink, a second link of the same code in another folder and the project's link folder gave it; the project's own file, its stamp included, is `310eba14171490c0875a45db4a5108d8be478262f7c107d7fb51c42cbf3b2e3d`; before the stage it was `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
    | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra (the kit trial's, with or without `eh_check.py`) |
    | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
 

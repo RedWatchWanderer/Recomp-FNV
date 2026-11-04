@@ -181,7 +181,7 @@ pieces at their original addresses yet, the numbers here are about order and com
 | `modbuild_mid` | `secnames_noref` + a new 64-byte function keyed after 0x0040a140's | | 68,657 | 84 | 8,048 / 1,909,978 | 68,640 | 0.0001 | 83 | 0 | | | one break more; 199,076 names after it move by 64, none before |
 | `modbuild_end` | the same function keyed at the end of `.text` | | 68,657 | 83 | 8,048 / 1,909,978 | 68,640 | 0.0001 | 82 | 0 | | | nothing moves |
 
-### Identical-code folding (`/OPT:ICF`): the original folded nothing
+### Identical-code folding (`/OPT:ICF`): the original folded no code
 
 The relink folds 1,380 listed functions into 350 addresses. In the original, 232 of those groups (1,101 functions)
 are byte for byte identical, raw bytes, and still sit at distinct addresses; the other 118 groups differ only where
@@ -193,14 +193,19 @@ addresses the recipe lists twice are one function under two names, not folds, an
 
 This also settles the switch's finding (`docs/ghidra_reanalysis.md`, "The switch, measured"): with nothing folded,
 link.exe chooses no representative, so the 3,260 statics named from another copy and the 320 bytes `WinMain` moved
-cannot recur. **Verdict: `/OPT:NOICF`.** Together with the next section and the CodeView record (Part 1), the
-original's options were those `/DEBUG` implies when `/OPT` is not given: `/OPT:NOREF,NOICF`.
+cannot recur. **Verdict: `/OPT:NOICF`.**
 
-### Unreferenced code (`/OPT:REF`): the original pruned nothing
+Corrected by stage 3a: the original's link had ICF semantics for COMDATs. libcmt's `L"\0"` and the units'
+`__real@00000000`, four zero bytes under two names, are one item at 0x01011d78 (`docs/link.md`, "What `link.py`
+does", step 5, rule 7), which only folding identical read-only COMDATs gives. Its code shows none because the listed
+functions are not COMDATs, or none that folding could merge. The verdict stands: the relink folds nothing, and
+link.py gives each original address one storage (rule 7 for that item).
+
+### Unreferenced code (`/OPT:REF`): the original pruned no listed function
 
 With `/OPT:NOREF` every one of the 68,657 listed addresses is placed by its own symbol (2,862 missing before), and the
 9 missing imports come back. So what kept the 2,799 functions nothing reaches was no reference and no shared section:
-**the original's linker pruned nothing**, and its objects held exactly what its image holds. Ours hold more: the
+**the original's linker pruned no listed function** (COMDATs it did prune: the correction below). Ours hold more: the
 `noref` image has 15.8 MB of code against 12.4, made of 350,923 bytes of link.py's renamed duplicate copies
 (`<name>$fnvdup<object>`), 3,161,812 of other decomp-only COMDATs (unlisted compiles, the decomp's own helpers), and
 the runtime's members pulled whole (351,826 bytes against 160,127, 65 members more than the original's, 8 imports
@@ -217,6 +222,17 @@ those 3 relocations, the kept-set rule removes the section); and the 17 runtime 
 in `noref` only 7 are missing. The alternative, `/OPT:REF` with the 2,799 as roots (`/INCLUDE`), keeps whatever they
 reach and still lets link.exe drop what the original has and nothing reaches; it is not needed once link.py decides.
 **Verdict: `/OPT:NOREF` with an explicit kept set.**
+
+Corrected by stage 3a: "pruned nothing" holds for the listed functions only. The original's link had REF semantics for
+COMDATs: 155 of its 318 runtime members are partial in its image (`wcerr.obj` 1 of 240 code sections, `vsprintf.obj`
+2 of 7; whole they are 237,057 bytes, the original holds 146,453), `__vscprintf` is absent, and so are the 2.3 MB of
+decomp-only COMDATs (the unlisted compiles: out-of-line inlines, template instances), which a NOREF link would keep.
+Its listed functions survive because they are not COMDATs, or are COMDATs a dead non-COMDAT section still
+references: link.exe prunes by relocation from kept sections, not by reachability, which is why the 2,799 functions
+nothing reaches prove nothing about REF. The verdict stands: the relink's options need not be the original's, its
+layout must be, and NOREF with the kept set by address reproduces a pruned original deterministically. The library
+code the original pruned (23 members, 6 imports) leaves in 3b2, which links each of the 318 members as an object with
+only its placed sections.
 
 ### The order file (`/ORDER`)
 
@@ -579,6 +595,33 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
 - **Depends on**: nothing. **Risk**: code that runs today reaching decomp-only code (the 56,914 bytes): each case is
   found by the link (an unresolved name) or by the attribution; a dead section NOREF keeps with a fixup link.exe
   refuses (the SECREL of `blk_00d80000_o2.obj`): the kept-set rule removes it. **Boot**: yes.
+- **Measured** (the stage relink, `link_m3a/k21`, commit f09978a; `docs/link.md`, "What `link.py` does", step 5):
+  listed functions placed 68,657 (68,655 by their own object's symbol, the 2 libcmt twins by the runtime member);
+  folds 0, placed through another object's copy 0; the 33 breaks of the 17 names gone (`secnames.py --align` replayed
+  on the stage's inputs: 48 breaks against `secnames_noref`'s 82, "other symbols in between" 17 -> 0, "out of order"
+  16 -> 2, the libcmt twins; LIS 68,655 of 68,657); renamed duplicate copies 0; other object symbols outside
+  `.text$x` 0 bytes (the 8,949 bytes in `.text$x` are 765 unwind funclets 3b1 verifies at their addresses); kept
+  object data symbols without an original address 28, not 0: each lies outside every verified piece of its section
+  (18 string-end markers of the decomp, Havok constants, two function pointers, zlib's copyright strings), named in
+  the stage's hand-over, which 3c1's split separates (`tools/layout_diff.py` had counted 25 COMMON variables of the
+  runtime with them, 53 in all; an object's address from its unit's map is now named as such there); runtime
+  members with code 333 and 318, 23 only in the relink (19 pulled by members the original has, through code the
+  original's own `/OPT:REF` discarded: Part 2's corrected verdicts; 4 by our own references, to items the original
+  holds from game objects) and 8 only in the original (7 of the 17 above, and `wperror`), both left to 3b2 (manager,
+  decision (a)); imports 280, none missing, 6 extra from those members;
+  `.tls` 709 bytes, link.py's TLS check passing; `check_inittab.py` unchanged; link.exe 0 unresolved, 0 LNK2005, 8
+  LNK4078; the static checks' stops as snapshot_v2's, item for item (W1 4, W5 6, W7 3, W8 0); globals.obj 737,624
+  bytes of the image in 2,029 islands [737,610, 2,033]; the kit's checkpoint `38013e85...`. Seven binding rules on
+  the way, each by original address, and a gate in every link against references to RVA 0 (the first link's
+  finding: link.exe binds a name a removed section defines to the image base and says nothing; `docs/link.md`,
+  Hazards). One deviation from the kept-set definition, decided by the manager: the sections with an original
+  address that nothing kept reaches or holds are removed in 3a (229 data sections, 112,297 bytes: 144 at a verified
+  place, 85 at an address only their unit's map gives; 7 code sections, 66 bytes; and their 343 dead-piece
+  relocations, 339 in `.text$x`). They come back in 3b1 and 3c1, from the objects' verified sections by the kept-set
+  rule, never from islands; the list is in the stage's hand-over note.
+- **Done 2026-11-04.** The boot: the final link into the link folder reproduced the checkpoint `38013e85...`; launch
+  107 reached the main menu with no debugger, launch 108 played Goodsprings, saved and exited with code 0, and the
+  probe found your files as they were after both (`docs/link.md`, Launches).
 
 ### 3b1. Game code at its original addresses
 

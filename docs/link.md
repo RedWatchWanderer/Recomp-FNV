@@ -285,6 +285,101 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    relocations; then every emptied section whose references all resolve gets them back (114,585 of 121,838), so what
    link.exe keeps on its own initiative is intact. If the final generated data uses a definition the prune emptied,
    that name becomes a root and the prune runs again (it ran twice).
+5. **The kept set, by original address** (milestone 3, stage 3a: `docs/milestone3_plan.md`, Part 2 "Unreferenced
+   code" and "The kept set, counted"; in place of step 4's prune). The original was linked without identical-code
+   folding and pruned no listed function (2,799 that nothing reaches are in it), so link.exe runs with
+   `/OPT:NOREF /OPT:NOICF`: it keeps every section it is given and folds nothing, and `link.py` decides what is kept
+   (`plan_kept_set`). The kept set is every listed function, one section per original address (the listing unit's: the
+   17 names link.exe had taken from another object's copy are the listed unit's now), and what kept sections reach
+   through their relocations once the bindings point every reference at its address's owner. Its other roots are the
+   generated objects' and aliases.obj's references, WinMain, the objects' plain `.CRT$X*` sections (their
+   registrations emptied in step 3, kept as `/OPT:REF` kept them, so the table is unchanged), the objects' own
+   `/include`, and the runtime libraries' references to a definition with an original address. Names resolve as
+   link.exe resolves them: a definition, else an alias of aliases.obj, of globals.obj's `/ALTERNATENAME` (A1.4's) or of
+   an object's own `/alternatename`. A name several COMDATs define keeps one copy (5,904 names): the listed unit's,
+   else what link.exe's own selection takes ("largest"), else one verified at its original address, else the first
+   linked. Every other object section is removed: `IMAGE_SCN_LNK_REMOVE`, aligned 1 (an emptied section still aligns
+   its group), its relocations deleted, its associative sections and debug records with it (40,238), and its symbols'
+   values past the image (link.exe lists a removed section's symbols at section 0 with their offsets for addresses,
+   which tools reading the map took for the image's first page). Emptied is removed too: a reached associative section
+   none of whose pieces a live relocation reaches goes (1). Dead pieces of kept sections lose their relocations
+   (17,588), and those that reach a kept section get them back (17,126; the 343 left name another symbol in `.text$x`
+   (217), a removed definition in `.text$x` (122) and 4 things in `.data`). A modified build keeps its pieces the same
+   way: a changed function still owns its original address, and a new piece without one stays because a kept piece
+   reaches it.
+
+   What the first link showed: **link.exe does not honour `IMAGE_SCN_LNK_REMOVE` in name resolution.** A name
+   resolves to the first definition link.exe reads, a removed one too, with no error: the 17 listed functions another
+   object's removed copy came first for were absent from the map and their call sites bound to 0x00400000 (RVA 0);
+   literals whose first copy was removed pulled runtime members that define the same name. So a removed section
+   defines nothing: its external definitions are renamed `<name>$fnvrm<object>_<symbol>` (100,251; one name per
+   symbol, `_fabsf` being two COMDATs of one Havok object, LNK1179 otherwise), the object's own references and weak
+   defaults follow the name to its kept definition (10,362 references), and a name only removed sections define is an
+   unresolved external, reported. Weak externals no kept relocation uses (`??_E` of a removed vftable, which pulled
+   libcpmt's `cout.obj`) become `ORPHAN` like unused undefined externals.
+
+   The census (`tools/out/link.json`, `final`, "kept set census"; sections, bytes). Kept: 68,655 listed functions
+   (11,458,031), 6,441 other code sections at a verified place (350,216), 13,743 data sections at an original address
+   (6,419 literals kept as the original's bytes, 7,322 verified places, 2 placed by a unit's map only) and 16 `.CRT$`
+   sections. Removed, in the classes of the plan's table: decomp-only helpers 27,946 code sections (1,008,170 bytes;
+   the plan's count) and 19,315 in `_variant` twins (1,289,205; the plan counted 19,310 and 1,287,729 before the
+   stage's bindings), the objects' own initialisers 7,292 (162,366), link.py's `$fnvdup` duplicates 2,598 code and 251
+   data sections, copies of an addressed name 321 code and 6 data, the decomp's RTTI records 10,967, vftables 2,353
+   (27,516), EH tables 1,827 and literals 59 without an address; and sections with an original address whose address
+   another kept storage holds (37,055 data, 217 code) or that nothing kept reaches or holds (229 data, 112,297 bytes;
+   7 code, 66 bytes). Those last are the stage's one deviation from a kept set by address (the manager's decision):
+   they come back in stages 3b1 and 3c1, from these objects' verified sections, never from islands.
+
+   The binding rules it took, found by the census or by the static checks on the stage's relink, all in milestone 2's
+   style (a reference goes to what the original's pointer names, verified at the site); counts are the stage relink's:
+   1. **a runtime COMDAT name the objects define keeps the game's copy** (50 names): step 1 had handed every name a
+     runtime library defines to the library and killed the objects' copies (240 names), so a kept reference to 2.0
+     (`__real@4000000000000000`, which nibsplinebasis.obj defines itself) pulled libcmt's `_bessel_.obj`, "true"
+     libcpmt's `wlocale.obj`, and so on: whole under `/OPT:NOREF`, and pulling more. The original's linker read the
+     objects first, and the runtime's code reads the game's copy by its name. The rule covers literals and float
+     constants, and other names no member of the original defines;
+   2. **a kept vftable's locator slot holds what the original has at vftable - 4**: the original's locator (option A's
+     copy) where it has one (82), else the original's dword (200, classes without RTTI in the original, none with a
+     fixup there: 174 dwords that are no image address, 26 image-range values that are another item's tail, string
+     bytes such as `"ask\0"`, and none pointing at a locator-shaped record, so no locator Ghidra missed); the 227
+     sections of decomp RTTI records behind about 34 vftables leave;
+   3. **a copy of a listed function is not bound "here"**: code verified at an address a listed function owns is a
+     copy, and the reference goes to the listed function (244; tesobject_ob1_variant.obj's inline copy constructors of
+     `ios_base::failure` and `runtime_error`, byte for byte 0x00aca390 and 0x00aca270, came in with its newly kept
+     throw);
+   4. **the runtime's own variable owns its address**: a non-COMDAT variable of libcmt or libcpmt a unit's map places
+     (`std::locale::id::_Id_cnt` at 0x0126fba0, two counters of facet ids before), and a name globals.obj would store
+     there follows it (6 references); R8's `codecvt<char>::id`, a COMDAT, stays as analysed (Hazards);
+   5. **read-only data shorter than the original's item gives way to the original's copy** where a verified site
+     reaches it and the rest of the item holds data (4 items, 124 bytes, 56 references: `?DAT_010ec990@@3MB` is 4 of
+     the original's 0x50 bytes that its listed functions index; zeros after a definition are alignment padding);
+   6. **a removed section's symbols lie past the image in the map** (`coff_edit.set_value`; a symbol step 1 made a
+     reference keeps 0, a value would make it COMMON): the image base that `___tmainCRTStartup` addresses had read as
+     a removed funclet;
+   7. **a literal the original's runtime reads under another name owns its address**. The original's linker folded
+     identical read-only COMDATs: libcmt's `L"\0"` (`??_C@_13NOLLCAOD@...`, which `__crtLCMapStringA_stat` and
+     `__crtGetStringTypeA_stat` read) and the units' `__real@00000000` are one item of four zero bytes at
+     0x01011d78, with 18 more unit names. Under `/OPT:NOICF` they were two storages. Now the units' literal takes the
+     runtime's name at every site (662 references; `runtime_literals_at` names the member's own literal by its
+     bytes, as the survey keys it by section), the runtime's literal owns the address (`lib_data_at`, like the
+     runtime's variables), an object's definition there with the same bytes gives way (hkdisplaybox_rtm_variant.obj's
+     `?DAT_01011d78@@3MB`), A1.4 aliases onto it name the runtime's literal itself (14: `/ALTERNATENAME` does not
+     chain), and the debt's rule 7 (an alias onto a literal of other bytes gets the original's) counts the runtime's
+     literal as holding the original's bytes. Rule B of commit ce08f99, withdrawn, gave such names to the library
+     instead: it never made one storage, and link.exe took the first member defining each name, pulling
+     `undname.obj` for `""`, `wild.obj` for `"."` and `_xmmi2_fp_emul_.obj` for `__real@00000000`, and
+     `mbsnbcpy_s.obj` behind `wild.obj`. Three such addresses are left as they were, a game `$SG` static and the
+     runtime's literal in two storages with the same bytes (0x01011584 `""`, 0x0101ffbc `"*"`, 0x01020760 `"0"`): no
+     check stops there.
+
+   Left after the stage: 23 runtime members the relink has and the original lacks (19 pulled by members the original
+   has, through code its own `/OPT:REF` discarded: the original pruned library COMDATs, and 155 of its 318 members are
+   partial in its image, `wcerr.obj` 1 of 240 code sections; 4 by game references: `nomemoryh`, `wiostrea`, `cout`,
+   `cin`) with 6 kernel32 imports the original lacks, and 8 the original has and the relink lacks (7 for stage 3b2,
+   and `wperror`); 28 symbols of kept object sections outside every verified piece of their section (26 in
+   `.rdata`, 2 in `.data`: 18 of the decomp's string-end markers such as `?g_szPipboyEnd@@3QBDB`, Havok constants,
+   two function pointers, zlib's copyright strings), unreferenced, which only stage 3c1's split separates (the 25
+   COMMON variables `tools/layout_diff.py` had counted with them are the runtime's).
 
 ## Measured, step by step
 
@@ -334,17 +429,23 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | data no object defines (A1.4) | `globals.obj` | 36,715 names | 0.5 MB in all |
 | data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
 | writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | 6,881 names | |
-| A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,446 names | |
+| A1.4 aliases at a short vftable, now the original's bytes (stage 3a; 1,616 in the link before it) | `globals.obj` | 1,455 names | |
 | external COMDAT variables given the original's layout (milestone 2 part 2: statics of inline functions, guard flags, template static members): 36 in `.bss` (zeros) and 1 in `.data` (`magicQuad`, your bytes); and the 5 vftables the decomp declares as plain data, as the original's | `globals.obj` | 37 + 5 names | 16 (`magicQuad`) + 124 (the 5 vftables' runs, all relocated slots) |
 | the original's RTTI of every placed class (option A): 2,187 locators, 2,018 hierarchies, 2,018 base class arrays and 2,392 base descriptors; 1,837 type descriptors (1,763 owners of another class name renamed to the original's, 74 that had no owner; since rule 3 the 16 of runtime classes are the runtime's own); 361 A1.4 aliases moved to the copies; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` (2,154 declarations) | `globals.obj` | 8,615 records, 1,837 descriptors, 361 names | about 180 KB |
 | the original's TLS template (rule 1): the 707 bytes after `_tls_start`, 24 of them nonzero (the six initial values); it replaces the 106,560 bytes of the objects' own copies | `globals.obj` | 1 island | 707 |
 | vftables from their locator slot, whole (rule 2): slot -1 of the 210 copies that lacked it, with the locators and records behind them, and runs no longer cut at a slot a unit names | `globals.obj` | 210 slots | +12,096 (rule 2's link against rule 1's) |
 | an owner longer than the original's vftable (rule 2): an object's complete `??_7hkpEntityListener@@6B@`, now the owner, declares two slots past the original's six; they hold the trap (`_fnv_unreachable`), which byte-identical code never reaches | the object | 2 slots | |
 | whole items (rule 4): the gaps of 1 to 16 bytes between islands of one item, and tables to their terminator (the NVAPI table, 360 pairs: 2,888 bytes) | `globals.obj` | 3,184 -> 2,029 islands | +4,904 |
-| writable and read-only bytes (rules 6 and 7): 6 statics the decomp declares const at an address the original writes; 5 statics of other bytes at a read-only address (kNegMax among them) and 172 A1.4 aliases onto literals of other bytes, now the original's | `globals.obj` | 183 names | +183 |
+| writable and read-only bytes (rules 6 and 7): 6 statics the decomp declares const at an address the original writes; 5 statics of other bytes at a read-only address (kNegMax among them) and 172 A1.4 aliases onto literals of other bytes, now the original's (stage 3a: 11 aliases, as the objects keep their literals, binding rule 1 of the stage) | `globals.obj` | 183 names (22 since stage 3a) | +183 |
+| read-only data shorter than the original's item (stage 3a, binding rule 5): where a verified site reaches an object's definition that ends before the original's item does and the rest of the item holds data, the original's copy of the item (0x01015f5c, 0x01017d10, 0x010959f4, 0x010ec990; the one at 0x01015f5c was inside an island already). A source fix retires each: the declaration's size, re-matched byte for byte | `globals.obj` | 4 items | 124 (112 new) |
 
-After the seven rules globals.obj holds 737,610 bytes of your image in 2,033 islands (`tools/out/link.json`,
-`globals`).
+After the seven rules globals.obj held 737,610 bytes of your image in 2,033 islands; after stage 3a it holds 737,624
+in 2,029 (`tools/out/link.json`, `globals`). The change, island by island against the baseline link
+(`link_globals_map.json`): binding rule 5 adds 112 bytes (the island at 0x01017d20 now starts at 0x01017d10, +16; the
+islands around 0x010959f4 and 0x010ec990 join, +16 and +80, two islands fewer); binding rule 1, the objects keeping
+their own literals, takes 98 (three islands leave: 0x01011584, `""`, 1 byte; 0x01012648, 2; 0x01015890, 8; thirteen
+lose the 2 to 16 bytes at their ends that are an object's literal now; the island at 0x01063a18 splits at 0x01063cbc,
+one island more): +14 bytes, 4 islands fewer.
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
 every data island. Each is a place where source should replace the original's bytes.
@@ -358,28 +459,30 @@ every data island. Each is a place where source should replace the original's by
   heap reserve, linker version 9.0, file characteristics (executable, 32-bit): all equal to the original's.
 - **Entry point**: `_WinMainCRTStartup`, the runtime's; `_WinMain@16` is the recipe's WinMain
   (`?FUN_0086a850@@YGHIIII@Z`).
-- **Imports**: 271 functions from the original's 17 DLLs, against 280. Fourteen DLLs import exactly the original's
-  functions; kernel32 lacks `CreateFileW` and `GlobalMemoryStatus`, user32 the six window-hook and window-text
-  functions, wsock32 #12, and nothing is imported in addition (the current link no longer imports
-  `GetFullPathNameW`). Their callers are among the functions the relink does not place, and every one of them is
-  dead in the original too (`docs/image_diff/reach.md`, `pe.md`).
-- **Sections**: `.text` 11.2 MB (original 11.9), `.rdata` 1.79 MB (1.64), `.data` 1.01 MB of which 266 KB in the file
-  (0.93 MB, 257 KB), `.tls` 709 bytes as in the original (106,561 before rule 1), `.rsrc` 834,208 bytes (834,184:
-  the same 17 resources, rebuilt), `.reloc` 981,522 bytes, 0.94 MiB (821,732). No `CONST` (31 bytes in the
-  original) and no `.bind` (the Steam wrapper's).
+- **Imports**: since stage 3a all of the original's 280 functions from its 17 DLLs, and 6 more from kernel32
+  (`FatalAppExitA`, `GetDateFormatA`, `GetTimeFormatA`, `HeapDestroy`, `SetConsoleCtrlHandler`,
+  `SetCurrentDirectoryA`): 286. The 6 come with the runtime members the relink has and the original lacks (step 5).
+  Before the stage, 271: kernel32 lacked `CreateFileW` and `GlobalMemoryStatus`, user32 the six window-hook and
+  window-text functions, wsock32 #12, all called from listed functions the prune left out and dead in the original
+  too (`docs/image_diff/reach.md`, `pe.md`).
+- **Sections** (stage 3a; bytes, the original's in brackets): `.text` 12,655,837 [12,440,971] (11,762,825 before the
+  stage), `.rdata` 1,963,398 [1,716,300] (1,872,282), `.data` 988,368 of which 265,216 in the file [977,564, 262,656]
+  (1,057,200, 272,384), `.tls` 709 bytes as in the original (106,561 before rule 1), `.rsrc` 834,208 bytes [834,184:
+  the same 17 resources, rebuilt], `.reloc` 764,960 [821,732] (981,522). No `CONST` (31 bytes in the original) and
+  no `.bind` (the Steam wrapper's).
 - **Directories**: TLS present without callbacks, resources, base relocations; no load-config or debug directory.
 - **Initialiser tables** (`tools/check_inittab.py`): `__xc_a..__xc_z` has 61,684 slots holding 17,741 entries
   (the 17,725 game initialisers, the rest the runtime libraries'), `__xi_a..__xi_z` 8; every entry is the start of a
   function in `.text`.
-- **Pruned COMDATs in the image**: 10 code sections the prune emptied are in the executable anyway, identical to a
-  kept copy (`/OPT:ICF` folds them; `operator delete` forwarders) and 1 data section; all inert.
-- **Reached**: 65,794 of the 68,657 listed addresses are placed in the image by their own object's symbol (10.80 of
-  11.46 MB). link.py counts 65,795 of 68,655 (65,797 since rule 2, TrapEntry's second slot's function among the
-  two), leaving out the 2 it gives to libcmt; its extra one is zlib's `_tr_static_init`, matched by a static of that
-  name in another unit's object. 11 more are at their address under another name (`docs/image_diff/reloc.md`). Of
-  the 2,860 link.py does not place, 2,799 the original cannot reach either (its linker kept code nothing reaches);
-  the two programs' reach differs on 61
-  (`docs/image_diff/compiled.md`, "The listed functions the relink does not place").
+- **Removed sections in the image** (stage 3a): none of the 116,960 removed sections, the 116,668 with symbols
+  checked, has a symbol in the map's image range (`checks`, `removed_sections_checked`). Before the stage, 10 code
+  sections the prune emptied were in the executable anyway, identical to a kept copy (`/OPT:ICF` folded them;
+  `operator delete` forwarders), and 1 data section.
+- **Reached**: since stage 3a every listed address is placed: 68,655 by their own object's symbol (11,458,030 bytes)
+  and the 2 link.py gives to libcmt by the runtime member (`listed_functions_in_image`; `tools/layout_diff.py`:
+  68,657 of 68,657, 0 folds). Before it, 65,794 of the 68,657 (10.80 of 11.46 MB); of the 2,860 link.py did not place,
+  2,799 the original cannot reach either (its linker kept code nothing reaches) and the two programs' reach differed
+  on 61 (`docs/image_diff/compiled.md`, "The listed functions the relink does not place").
 - One-off checks against the image (scratch scripts, not in `tools/`): every field `plan_fields` changed holds the
   original's number or a base-relocated pointer to the intended target (94 of 94 in placed functions); every pointer a
   listed function aims at a C string reaches the same string in the relink (20,392, after the placement-end rule).
@@ -393,7 +496,7 @@ named from the link map and, where known, the original address it stands for. St
 Launches 1-11 are milestone 1's; 12 on are milestone 2's; 42 on are its second part's (plays: no debugger, a game, a
 save), where the probe also runs the game with no debugger and drives it (below the table). 74-93 measure the link
 rules of the static checks. 106 boots the relink of the inventory on the redone Ghidra analysis
-(`docs/ghidra_reanalysis.md`, "The switch, measured").
+(`docs/ghidra_reanalysis.md`, "The switch, measured"). 107 and 108 boot milestone 3's stage 3a (step 5).
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -459,6 +562,8 @@ rules of the static checks. 106 boots the relink of the inventory on the redone 
 | 100-102 | + rules 1-7, your plain image, snap_rule2 from the link folder | the store and the saloon at four headings each, a save in the saloon and its load: Chet upright behind the counter in all three (at the register in 101 and 102, in the back doorway in 100); the saloon's coc marker is in a back hallway, with no settler in its views | | |
 | 103-105 | snap_rule2 from the link folder, + rules 1-7, your plain image; `tools/play/goodsprings_idles.txt` (cameras aimed by the master file's editor positions) | Chet upright behind the register in 103 and 104 (away from it in 105); the bar camera stood against a wall in all three; the south-east view shows Sunny Smiles and Cheyenne at the same spot and in the same pose in all three. **Inconclusive: a walk does not reach the paths the lone casts affect** (the casts are proven from the bytes and bound right by rule 3's counts) | | the last set (the manager's bound). The mouse was moved during 105: its views are the scripted ones; its console shows one line no step typed and its save is 240 KB larger. Each run ended at the probe's time limit (the console stays open after `load`, so the closing `qqq` went in as game keys); your files as they were after every run |
 | 106 | + the v2 inventory (three islands re-cut into six thunks; `C:\fnv-toolchain\image_diff\snapshot_v2`), no debugger, `--windowed --seconds 120`, with `--shot 90` added for one picture (kept under `C:\fnv-toolchain\link\shots`, outside the repository) | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions; your files as they were | | the switch's one boot |
+| 107 | + milestone 3 stage 3a (`/OPT:NOREF /OPT:NOICF`, the kept set by original address, binding rules 1-7; `C:\fnv-toolchain\image_diff\snapshot_3a`), linked into the link folder after its checkpoint was reproduced (38013e85...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3a's boot |
+| 108 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 187 s (1,549,801 bytes), the game's own exit, code 0, at 193 s; 0 exceptions; your files as they were | | stage 3a's play |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
@@ -541,6 +646,17 @@ is sent. Scripts live in `tools/play/`.
 ## Hazards for milestone 2
 
 Things the link resolves but a boot may still trip on, in rough order of likely impact:
+
+- **A removed section still defines its names to link.exe** (milestone 3, stage 3a's first link, k1). link.exe
+  resolves a name to the first definition it reads, also when that definition sits in an `IMAGE_SCN_LNK_REMOVE`
+  section; it then drops the section, binds every reference to the name to RVA 0 (the image base, 0x00400000) and
+  reports nothing: no unresolved external, no warning. In k1, 17 listed functions another object's removed copy came
+  first for were missing from the map, 14,259 calls and jumps went to the image base and 1,412 base relocations
+  pointed into the headers. `link.py` renames every definition of a removed section (step 5), and since the stage
+  every link passes a gate in `check_exe` (`tools/out/link.json`, `checks`, `rva0`): no base relocation whose target
+  lies in the header page outside the runtime's own (`___ImageBase` in `___tmainCRTStartup`, `_check_managed_app` and
+  `__IsNonwritableInCurrentImage`: 16 in the relink, 10 in the original), and no rel32 call or jump to the image
+  base. A link that fails it exits with status 3; its image must not be run.
 
 - **The hardware check** (launch 11): resolved, launch 14. The adapter check was right; `_stricmp` was `_wcscoll`.
 - **The audio manager** (launch 27): resolved, launch 29 (a function-local static of 1 byte).

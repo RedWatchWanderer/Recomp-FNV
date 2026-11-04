@@ -31,6 +31,9 @@ What it measures (one key of the JSON each):
   data         every data symbol with a known original address (globals.obj's names, an object's names through its
                unit's map, _fnv_data_<address>): at the original address by original section, runs, the first break,
                the breaks by provider; and the kept set's data side, symbols by provider with and without an address
+               (an object's symbol also has one by link.py's places, tools/out/link_places.json: a verified place or a
+               literal kept as the original's bytes; counted apart, and not in the order measures; an alias name of
+               aliases.obj or globals.obj, which the map lists under its definition's object, is counted apart too)
   fill         the original .text's INT3 fill between pieces: alignment of the next piece (16 bytes or less) or a hole
   relocations  the base relocation sets, both ways, by section
   imports      the import address table slot by slot (DLL order, function order, slot address)
@@ -44,7 +47,8 @@ the fewest that must move). Inversions count the pairs in the opposite order (0 
 
 usage: python tools/layout_diff.py [--relink C:/fnv-toolchain/link/FalloutNV_relink.exe] [--map <relink>.map]
            [--image <plain exe>] [--islands tools/out/code_islands.json] [--globals-map tools/out/link_globals_map.json]
-           [--objs C:/fnv-toolchain/obj] [--out tools/out/layout_diff.json] [--label <name>]
+           [--places tools/out/link_places.json | none] [--objs C:/fnv-toolchain/obj] [--out tools/out/layout_diff.json]
+           [--label <name>]
 """
 import argparse
 import bisect
@@ -300,8 +304,32 @@ class Layout:
             self.scope = json.load(f)
         self.islands = self.load(args.islands)
         self.gmap = self.load(args.globals_map)
+        record = (self.load(args.places) or {}) if args.places != 'none' else {}
+        self.places = record.get('objects', {})
+        self.library_twins = {int(a, 16): n for a, n in record.get('library_twins', {}).items()}
+        self.alias_names = self.aliases_of(os.path.dirname(os.path.abspath(args.relink)))
         self.relocs_orig, self.relocs_new = base_relocations(self.orig), base_relocations(self.new)
         self.relocs_both = self.relocs_orig & self.relocs_new
+
+    @staticmethod
+    def aliases_of(folder):
+        """Names the link resolves to another definition: aliases.obj's weak externals and globals.obj's
+        /ALTERNATENAME directives (link.py's and A1.4's aliases). The map lists each at its definition's address and
+        under its definition's object, so they are names, not storage of that object."""
+        import coff_lib
+        names = set()
+        for f in ('aliases.obj', 'globals.obj'):
+            p = os.path.join(folder, f)
+            if not os.path.exists(p):
+                continue
+            with open(p, 'rb') as fh:
+                coff = coff_lib.CoffObject(fh.read(), p)
+            names |= {s.name for s in coff.symbols.values() if s.storage == 105}
+            for sec in coff.sections[1:]:
+                if sec.name == '.drectve':
+                    names |= {t.split(':', 1)[1].split('=', 1)[0] for t in sec.data.decode('latin-1').split()
+                              if t.upper().startswith('/ALTERNATENAME:')}
+        return names
 
     @staticmethod
     def load(path):
@@ -469,7 +497,7 @@ class Layout:
         for ui, u in enumerate(self.units):
             for fn in u['functions']:
                 listed[int(fn['address'], 16)].append((ui, fn['symbol'], fn['size']))
-        rows, matrix, other_name, other_object = [], collections.Counter(), 0, 0
+        rows, matrix, other_name, other_object, runtime = [], collections.Counter(), 0, 0, 0
         for a in sorted(listed):
             va, size, label = None, listed[a][0][2], listed[a][0][1]
             for other in (False, True):
@@ -481,11 +509,16 @@ class Layout:
                 if va is not None:
                     other_object += other
                     break
+            if va is None and a in self.library_twins:
+                # byte for byte the runtime's code: link.py gives the address to the library (docs/link.md, step 1),
+                # so the runtime member's copy is the function, under the library's name
+                va = next((v for v, obj, st in self.by_name.get(self.library_twins[a], ()) if ':' in obj), None)
+                runtime += va is not None
             if va is None and a in self.at:
                 other_name += 1
             rows.append((a, va, size, label))
             matrix['%s -> %s' % (self.original_group(bounds, a), self.relink_group(va) if va else 'not placed')] += 1
-        self.listed_vas = {va for a, va, n, lab in rows if va is not None}
+        self.listed_vas = {va for a, va, n, lab in rows if va is not None and a not in self.library_twins}
         out = order_measures(rows, None, self.between)
         out['breaks'] = self.breaks(rows)
         # folds: one relink address standing for two listed addresses (identical-code folding, or one copy kept for
@@ -500,6 +533,7 @@ class Layout:
                             examples=[[hx(va)] + [hx(a) for a in v[:3]] for va, v in sorted(folds.items())[:8]],
                             original_addresses_listed_by_two_units=sum(1 for v in listed.values() if len(v) > 1))
         out['placed_through_another_objects_copy_of_the_name'] = other_object
+        out['placed_by_the_runtime_member_link_py_gives_the_address_to'] = runtime
         out['not_placed_but_some_symbol_at_the_original_address'] = other_name
         out['groups'] = dict(sorted(matrix.items(), key=lambda kv: -kv[1]))
         return out
@@ -619,11 +653,13 @@ class Layout:
 
     def code_attribution(self):
         """The relink's code groups by what the map names there: a listed function's own symbol, code.obj (islands,
-        thunks, trap), a runtime member, an import thunk, or another symbol of an object (EH funclets in .text$x, and
-        code the original does not have: decomp-only functions, renamed duplicate copies). Each symbol's bytes run to
-        the next symbol of its group (alignment padding counts with the symbol before it)."""
+        thunks, trap), a runtime member, an import thunk, an object's code link.py verified at an original address
+        (an unlisted function a listed one points at, byte for byte the original's there: link.py's places), or
+        another symbol of an object (EH funclets in .text$x, and code the original does not have: decomp-only
+        functions, renamed duplicate copies). Each symbol's bytes run to the next symbol of its group (alignment
+        padding counts with the symbol before it)."""
         syms = sorted((va, name, obj) for name, va, obj, static, fn in self.syms
-                      if (self.relink_group(va) or '').startswith('.text'))
+                      if (self.relink_group(va) or '').startswith('.text') and name not in self.alias_names)
         out = collections.defaultdict(collections.Counter)
         examples = collections.defaultdict(list)
         ends = {}
@@ -648,6 +684,8 @@ class Layout:
                 cls = 'import thunk'
             elif '$fnvdup' in name:
                 cls = 'object: a renamed duplicate copy'
+            elif name in self.places.get(o, ()):
+                cls = "object: at an original address by link.py's places (verified, not listed)"
             else:
                 cls = 'object: another symbol'
             out[g][cls] += size
@@ -724,9 +762,17 @@ class Layout:
             elif ol in unit_maps and name in unit_maps[ol]:
                 a = unit_maps[ol][name]
             prov = self.provider('x (%s)' % obj)
-            known = ('with an original address' if a is not None else
+            # (an object's address from its unit's map is named as such: the map says where the unit put the name,
+            # the bytes there are not compared; link.py's places are the verified ones. A symbol inside a verified
+            # piece of its section is one of those places, so "without" means outside every verified piece)
+            known = ("with an original address: its unit's map (bytes not verified)" if a is not None and
+                     prov == 'object' and not m else 'with an original address' if a is not None else
                      'at an original address by construction (a name its map does not list)' if prov == 'globals.obj'
-                     else 'without')
+                     else "with an original address by link.py's places (a verified place, a kept literal)"
+                     if name in self.places.get(ol, ()) else
+                     "an alias (aliases.obj, globals.obj's /ALTERNATENAME): another name of the definition there"
+                     if name in self.alias_names else 'without (outside every verified piece of its section)'
+                     if prov == 'object' else 'without')
             kept['%s %s %s' % (self.section_of(self.new, va), prov, known)] += 1
             if a is None:
                 unknown[self.section_of(self.new, va)] += 1
@@ -766,7 +812,7 @@ class Layout:
         obj = label.rsplit('(', 1)[-1].rstrip(')').lower()
         if obj in ('globals.obj', 'code.obj'):
             return obj
-        if ':' in obj:
+        if ':' in obj or obj == '<common>':      # (<common>: link.exe's block of the runtime's COMMON variables)
             return 'runtime'
         return 'object'
 
@@ -939,10 +985,11 @@ def summary(r):
     lines.append('  displacement changes by cause: %s' % fn['breaks']['by_cause'])
     lines.append('  original group -> relink group: %s' % fn['groups'])
     lines.append('  folds: %d relink addresses carry %d listed addresses (the recipe lists %d addresses twice); %d placed '
-                 'through another object\'s copy of the name' % (
+                 'through another object\'s copy of the name; %d by the runtime member link.py gives the address to' % (
                      fn['folds']['relink_addresses_with_two_or_more_listed_addresses'],
                      fn['folds']['listed_addresses_folded'], fn['folds']['original_addresses_listed_by_two_units'],
-                     fn['placed_through_another_objects_copy_of_the_name']))
+                     fn['placed_through_another_objects_copy_of_the_name'],
+                     fn.get('placed_by_the_runtime_member_link_py_gives_the_address_to', 0)))
     lines.append('relink code by what the map names (bytes): %s' % r['code']['totals'])
     e = r['eh']
     lines.append('EH of listed functions: %d parents (%s), %d at the original address; %d runs, LIS %d, inversions %d'
@@ -999,6 +1046,9 @@ def main():
     ap.add_argument('--scope', default=os.path.join(ROOT, 'tools', 'out', 'out_of_scope.json'))
     ap.add_argument('--islands', default=os.path.join(ROOT, 'tools', 'out', 'code_islands.json'))
     ap.add_argument('--globals-map', default=os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'))
+    ap.add_argument('--places', default=os.path.join(ROOT, 'tools', 'out', 'link_places.json'),
+                    help="link.py's record of the kept sections' symbols at a known original address (stage 3a on); "
+                         "none: the units' maps only, as for a relink of before 3a")
     ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
     ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'layout_diff.json'))
     ap.add_argument('--label', default=None)
