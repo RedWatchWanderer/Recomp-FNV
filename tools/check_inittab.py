@@ -17,10 +17,13 @@ sys.path.insert(0, HERE)
 from launch_probe import Symbols         # noqa: E402
 from pe_info import Image                # noqa: E402
 
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--exe', default='C:/fnv-toolchain/link/FalloutNV_relink.exe')
+    ap.add_argument('--exe', default=TOOLCHAIN + '/link/FalloutNV_relink.exe')
     args = ap.parse_args()
     img = Image(args.exe)
     syms = Symbols(args.exe, relink=True)      # the map lies beside the exe

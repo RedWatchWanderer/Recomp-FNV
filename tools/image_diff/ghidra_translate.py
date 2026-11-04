@@ -20,7 +20,9 @@ import json
 import os
 import re
 
-SNAPSHOT = 'C:/fnv-toolchain/image_diff/snapshot'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+SNAPSHOT = TOOLCHAIN + '/image_diff/snapshot'
 UNITS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                      'fnv_decomp', 'build', 'units.json')
 

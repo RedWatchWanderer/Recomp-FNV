@@ -48,7 +48,8 @@ sys.path.insert(0, HERE)
 import coff_lib                                                   # noqa: E402
 from out_of_scope import Program, Libraries, LIBRARIES, hx        # noqa: E402
 
-TOOLCHAIN = 'C:/fnv-toolchain'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
 IMAGE = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
 # The static libraries a /MT link of these objects searches: the objects' own /DEFAULTLIB directives (LIBCMT,
 # OLDNAMES) plus libcpmt, which <yvals.h> asks for. Nothing else is searched by default.

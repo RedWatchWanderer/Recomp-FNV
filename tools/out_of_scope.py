@@ -48,6 +48,9 @@ sys.path.insert(0, HERE)
 import coff_lib                                    # noqa: E402
 from pe_info import Image, imports as pe_imports   # noqa: E402
 
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+
 # Static libraries a /MT release link can take code from, in tie-break order. Debug (libcmtd), /clr (msvcmrt, ptrust)
 # and DLL-runtime (msvcrt, msvcprt) libraries cannot be in this link: every unit is compiled /MT.
 LIBRARIES = [
@@ -824,10 +827,10 @@ def steam_stub(prog, oep):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--image', default='C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe')
+    ap.add_argument('--image', default=TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe')
     ap.add_argument('--units', default=os.path.join('fnv_decomp', 'build', 'units.json'))
     ap.add_argument('--ghidra', default=os.path.join('tools', 'out', 'ghidra_functions.json'))
-    ap.add_argument('--msvc-root', default=os.environ.get('FNV_MSVC9_ROOT', 'C:/fnv-toolchain/sp1'))
+    ap.add_argument('--msvc-root', default=os.environ.get('FNV_MSVC9_ROOT', TOOLCHAIN + '/sp1'))
     ap.add_argument('--eh-check', default=os.path.join('tools', 'out', 'eh_check.json'),
                     help='results of tools/eh_check.py, if run (marks EH pieces the parents\' units already compile)')
     ap.add_argument('--out', default=os.path.join('tools', 'out', 'out_of_scope.json'))

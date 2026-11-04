@@ -44,6 +44,9 @@ DECOMP = PROJECT / 'fnv_decomp'
 sys.path.insert(0, str(DECOMP / 'tools'))
 from compare import Pe  # noqa: E402  (the matcher's PE reader: same section mapping as build_and_match.py)
 
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+
 NEED = 12  # of 16 probes, as in build_and_match.py
 
 # --- Win32 ---------------------------------------------------------------------------------------------------------
@@ -188,7 +191,7 @@ def count_matches(reader, checks):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--game', default=r'E:\SteamLibrary\steamapps\common\Fallout New Vegas\FalloutNV.exe')
-    ap.add_argument('--out', default=r'C:\fnv-toolchain\image\FalloutNV_1.4.0.525_plain.exe')
+    ap.add_argument('--out', default=TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe')
     ap.add_argument('--wait', type=float, default=1800, help='seconds to wait for the game to be running')
     ap.add_argument('--decrypt-wait', type=float, default=180, help='seconds to wait for .text to be decrypted')
     ap.add_argument('--sections', default='.text', help='comma-separated sections to take from memory')

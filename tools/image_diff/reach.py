@@ -42,11 +42,13 @@ from pe_info import Image          # noqa: E402  (the repo's own PE reader)
 from x86_len import decode_one, DecodeError, PREFIXES   # noqa: E402
 
 MAIN_CHECKOUT = r'C:/Users/gamem/Downloads/fnv-spellcraft/fnv-spellcraft'
-SNAPSHOT = r'C:/fnv-toolchain/image_diff/snapshot'
-IMAGE = r'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+SNAPSHOT = TOOLCHAIN + '/image_diff/snapshot'
+IMAGE = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
 UNITS = os.path.join(ROOT, 'fnv_decomp', 'build', 'units.json')
 OUT = os.path.join(ROOT, 'tools', 'out', 'image_diff_reach.json')
-GHIDRA_EXPORT = r'C:/fnv-toolchain/ghidra_relink/export/original'    # W3's analysis of the original (VS compiler)
+GHIDRA_EXPORT = TOOLCHAIN + '/ghidra_relink/export/original'         # W3's analysis of the original (VS compiler)
 DATA_SECTIONS = ('.rdata', '.data', '.tls', 'CONST')
 DINPUT = (0x00ee6e60, 0x00ee81e0)       # dinput8.lib's c_dfDI* data formats, in the original's .text (findings 11)
 BRANCH_KINDS = {1: 'call rel32', 2: 'jmp rel32', 3: 'jmp rel8', 4: 'jcc rel32', 5: 'jcc rel8', 6: 'loop rel8'}

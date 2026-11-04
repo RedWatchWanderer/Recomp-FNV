@@ -254,9 +254,11 @@ def local_appdata_folder():
     return os.path.join(buf.value, 'FalloutNV')
 
 
-OWNER_SAVES_COPY = 'C:/fnv-toolchain/link/owner_saves'      # one verified copy of your Saves folder
-RUN_SAVES = 'C:/fnv-toolchain/link/saves'                   # each run's own save folder
-SHOTS = 'C:/fnv-toolchain/link/shots'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+OWNER_SAVES_COPY = TOOLCHAIN + '/link/owner_saves'          # one verified copy of your Saves folder
+RUN_SAVES = TOOLCHAIN + '/link/saves'                       # each run's own save folder
+SHOTS = TOOLCHAIN + '/link/shots'
 
 
 def tree(folder, skip=()):
@@ -943,11 +945,11 @@ class Point:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--exe', default='C:/fnv-toolchain/link/FalloutNV_relink.exe')
+    ap.add_argument('--exe', default=TOOLCHAIN + '/link/FalloutNV_relink.exe')
     ap.add_argument('--game', default='E:/SteamLibrary/steamapps/common/Fallout New Vegas')
     ap.add_argument('--seconds', type=float, default=90)
     ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'launch.json'))
-    ap.add_argument('--backup-dir', default='C:/fnv-toolchain/link/prefs_backup',
+    ap.add_argument('--backup-dir', default=TOOLCHAIN + '/link/prefs_backup',
                     help='where the settings are copied before the run (outside the repository)')
     ap.add_argument('--break', dest='breaks', action='append', default=[], metavar='SPEC',
                     help='stop when SPEC is reached (repeatable; always also: %s)' % ', '.join(BREAK_DEFAULT))

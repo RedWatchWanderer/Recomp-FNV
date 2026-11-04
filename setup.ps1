@@ -31,6 +31,8 @@ foreach ($d in @('patches', 'tools', 'plugin', 'data', 'docs')) {
 }
 
 # 4. Compiler roots: tell the user what is missing (we do NOT download ~1 GB ISOs automatically).
+$toolchain = if ($env:FNV_TOOLCHAIN) { "$env:FNV_TOOLCHAIN (FNV_TOOLCHAIN)" } else { 'C:\fnv-toolchain (the default: FNV_TOOLCHAIN is not set)' }
+Write-Host "`nToolchain root (compilers, your image, the objects, the link): $toolchain"
 $roots = @{
     FNV_MSVC9_ROOT     = 'VC++ 2008 Express SP1   (15.00.30729.01) — needed for 2713 units'
     FNV_MSVC9_RTM_ROOT = 'VC++ 2008 Express RTM   (15.00.21022.08) — needed for 274 units'

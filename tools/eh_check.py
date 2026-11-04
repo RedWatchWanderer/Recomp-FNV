@@ -39,6 +39,9 @@ sys.path.insert(0, str(DECOMP / 'tools'))
 import build_and_match as bam          # noqa: E402  (upstream, used read-only)
 from compare import Coff, Pe, compare  # noqa: E402
 
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+
 DIR32 = 0x06
 WIDTH = {0x06: 4, 0x07: 4, 0x14: 4, 0x0b: 4, 0x0a: 2}
 
@@ -105,9 +108,9 @@ def check(unit, pe, names, scratch):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--image', default='C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe')
+    ap.add_argument('--image', default=TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe')
     ap.add_argument('--scope', default=str(ROOT / 'tools' / 'out' / 'out_of_scope.json'))
-    ap.add_argument('--toolchain', default='C:/fnv-toolchain', help='sets FNV_MSVC9_ROOT etc. when they are not set')
+    ap.add_argument('--toolchain', default=TOOLCHAIN, help='sets FNV_MSVC9_ROOT etc. when they are not set')
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument('--out', default=str(ROOT / 'tools' / 'out' / 'eh_check.json'))
     args = ap.parse_args()

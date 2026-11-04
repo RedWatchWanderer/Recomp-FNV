@@ -28,6 +28,8 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 DECOMP = ROOT / 'fnv_decomp'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
 
 
 def object_names(units):
@@ -54,8 +56,8 @@ def compile_unit(unit, obj):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--out', default='C:/fnv-toolchain/obj')
-    ap.add_argument('--toolchain', default='C:/fnv-toolchain', help='sets FNV_MSVC9_ROOT etc. when they are not set')
+    ap.add_argument('--out', default=TOOLCHAIN + '/obj')
+    ap.add_argument('--toolchain', default=TOOLCHAIN, help='sets FNV_MSVC9_ROOT etc. when they are not set')
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument('--only', help='only units whose source path contains this text (the manifest keeps the rest)')
     args = ap.parse_args()

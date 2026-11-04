@@ -50,11 +50,13 @@ sys.path.insert(0, TOOLS)
 import coff_lib                                                                         # noqa: E402
 from x86_len import decode_one, DecodeError                                             # noqa: E402
 
-SNAPSHOT = 'C:/fnv-toolchain/image_diff/snapshot'
-IMAGE = 'C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe'
+# the toolchain root: FNV_TOOLCHAIN when set, else C:/fnv-toolchain (docs/rebuild.md, sections 3 and 8)
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+SNAPSHOT = TOOLCHAIN + '/image_diff/snapshot'
+IMAGE = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
 UNITS = os.path.join(ROOT, 'fnv_decomp', 'build', 'units.json')
 OUT = os.path.join(ROOT, 'tools', 'out', 'image_diff_linkrecords.json')
-W3_EXPORT = 'C:/fnv-toolchain/ghidra_relink/export'     # W3's Ghidra analyses of both programs (read-only)
+W3_EXPORT = TOOLCHAIN + '/ghidra_relink/export'         # W3's Ghidra analyses of both programs (read-only)
 METHOD = 'linkrecords'
 
 ISLAND = re.compile(r'^\.(rdata|data|bss|tls)\$G([0-9a-f]{8})$')

@@ -16,7 +16,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Dest = 'C:\fnv-toolchain',
+    [string]$Dest = $(if ($env:FNV_TOOLCHAIN) { $env:FNV_TOOLCHAIN } else { 'C:\fnv-toolchain' }),
     [string[]]$Compilers = @('sp1', 'rtm', 'vc8'),
     [switch]$SkipDownload,
     [switch]$SkipExtract,
