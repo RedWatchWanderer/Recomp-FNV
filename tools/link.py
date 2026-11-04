@@ -671,10 +671,32 @@ class Linker:
             elif not any(member_names[m] & in_image for m, sel in lib_defs.get(name, [])):
                 self.game_named[name] = (a, 'strict')
         stats['runtime names the game defines'] = len(self.game_named)
+        # A COMDAT name the objects define and a runtime library defines too: the original's linker read the objects
+        # first, so the first copy it saw, the one every caller got, was the game's. Given to the library, such a name
+        # pulled the member that defines it (libcmt's _bessel_.obj for __real@4000000000000000, libcpmt's wlocale.obj
+        # for "true", undname.obj for ""), whole under /OPT:NOREF, and the members those pull in turn (stage 3a: 65
+        # the original does not have). So the objects keep their copies, the kept set one of them: always for a
+        # literal or float constant (named by its bytes), and for other data or code where no member of the original
+        # defines the name either; vftables, throw infos and RTTI records of runtime classes the original took from
+        # its runtime members stay the library's (rules 2 and 3 bind them by address).
+        lib_data_names = {name for a, size, name, member in sv.lib_data if name}
+
+        def game_copy(name, ds):
+            if not all(o.coff.sections[s.section].is_comdat and o.coff.sections[s.section].comdat_selection not in
+                       (1, 5) for o, s in ds) or name in self.game_named:
+                return False
+            return bool(LITERAL.match(name)) or (name not in lib_data_names and not name.startswith('??_R')
+                                                 and not any(member_names[m] & in_image
+                                                             for m, sel in lib_defs.get(name, ())))
         for name, ds in sorted(groups.items()):
             # the runtime owns its names unless a unit lists the function at a game address
             lib_code = name in runtime and not any(
                 name in o.listed and o.listed[name][0] not in sv.lib_code_at for o, s in ds)
+            if lib_code and game_copy(name, ds):
+                stats['runtime COMDAT names the objects keep (literals; other names no original member defines)'] += 1
+                self.duplicate_report.append(dict(name=name, owner='the objects (read before the libraries)',
+                                                  killed=[]))
+                continue
             if name in self.game_named and lib_code:      # the game owns it: unlisted copies give way
                 for obj, s in ds:
                     self.kill(obj, s, name)
