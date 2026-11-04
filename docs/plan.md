@@ -88,6 +88,10 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       - 7,278 are NVAPI and DirectInput static code.
       - About 78 KB have no matching provider yet: 534 initialisers, 286 atexit destructors, 476 EH pieces of
         unlisted parents and 125 unlisted game functions.
+      - Switched 2026-11-04 to the Ghidra analysis redone with the Microsoft analyzers (`docs/ghidra_reanalysis.md`,
+        "The switch, measured"): three items re-cut into eight adjustor thunks, so 488,264 bytes of INT3 fill and
+        130 unlisted game functions (4,741 bytes). Relinked (code islands 92 functions, 4,194 bytes), booted to the
+        main menu (launch 106) and checked again (W1, W5, W8: no stop moved).
 
       The real entry point is libcmt `_WinMainCRTStartup` at 0x00ecc4db, recovered both by the library match and
       by decoding the SteamStub 2.x payload. For A2:
