@@ -3,12 +3,16 @@
 (Worker W4 of the eight static checks of `docs/image_diff/spec.md`, 2026-11-03. Tool: `tools/image_diff/linkrecords.py`;
 output `tools/out/image_diff_linkrecords.json` in the spec's format and `tools/out/image_diff_linkrecords_details.json`
 with the stage 1 table and every check's counters, both gitignored. Run on the snapshot of
-`C:/fnv-toolchain/image_diff/snapshot/` (link.py at cbecb92, relink SHA-256 `b25039b4...`), 30 s.)
+`C:/fnv-toolchain/image_diff/snapshot/` (link.py at cbecb92, relink SHA-256 `b25039b4...`), 45 s. A second column, read
+when present: W3's Ghidra analyses of both programs, `C:/fnv-toolchain/ghidra_relink/export/` (`--w3`).)
 
 ```
 python tools/image_diff/linkrecords.py              # stages 1 and 2, writes the JSON
 python tools/image_diff/linkrecords.py --stage 1    # the gate only: the records parsed, their counts
 ```
+
+Requirements: Python 3.8 (the 3.8.2 on PATH), standard library only, plus the repository's `tools/coff_lib.py` and
+`tools/x86_len.py`. Nothing was installed for this check.
 
 ## The method
 
@@ -56,11 +60,19 @@ cost most of stage 2's iterations, which is worth knowing for the other methods:
   kept out and reported as notes.
 - **An IAT slot holds what the loader writes**, not its bytes on disk; IAT slots pair by import name only.
 
+Two checks reach what no record names. **EH tables**: from every listed function's prologue (`push -1; push offset
+handler`) to its handler stub (`mov eax, offset FuncInfo`), in both images, then FuncInfo against FuncInfo: states and
+every unwind entry's target state, try blocks with their states, each catch's adjectives, caught class by name and
+catch-object displacement, IP-to-state entries. **Interior slots** (below). W3's Ghidra export is a second column for
+both, and for the slot -1 locators (`colptrs.tsv`); the records stay primary and W3 decides no finding.
+
 The universe is every record item (globals.obj names, code.obj items, listed functions, kept object items, IAT slots,
-initialiser slots, TLS variables, vftables, RTTI records, descriptors) plus every address a pointer of a translated
-storage reaches: 171,890 items, one per original address, OK items included. A finding about a pointer belongs to the
-item that owns the original target, keyed by that item's start: a slot the original's code points at inside a vftable
-(0x010c4660) is reported under its vftable (0x010c45cc), so merging on `orig` finds no W4 row at the slot itself.
+initialiser slots, TLS variables, vftables, RTTI records, descriptors, FuncInfos) plus every address a pointer of a
+translated storage reaches, plus the 10 interior slots: 176,014 items, one per original address, OK items included. A
+finding about a pointer belongs to the item that owns the original target, keyed by that item's start; two extra keys
+(the spec allows them) make slot-level findings intersectable: `offsets`, the offsets inside the item where findings
+sit (−4 is a vftable's slot -1), and `findings`, every finding of the item with its class, severity, check, offset and
+detail (the item's own `class` is the most severe of them).
 
 ## Stage 1: the records parsed (the gate)
 
@@ -84,11 +96,22 @@ locator), and the imports and reach numbers moved with later links. The snapshot
 | A1.4 aliases given the original's bytes (link.json only) | | 1,444 (final step) | 1,081 (baseline step) |
 
 Not reproducible from the records: the "244 vftable slots that no longer cut a copy" is a log line of `link.py`
-(its internal boundaries, object placements with declared sizes among them), not in `link.json`. What the records show:
-10 slots the original's code points at lie inside the runs of the placed vftables (0x010c4660 among them), every one with
-a storage, none at an island start. The spec's "8 missing imports" is 9 (`CreateFileW`, `GlobalMemoryStatus`, six user32
+(its internal boundaries, object placements with declared sizes among them), not in `link.json`; see "Interior slots"
+for this method's 10. The spec's "8 missing imports" is 9 (`CreateFileW`, `GlobalMemoryStatus`, six user32
 functions, wsock32 #12) in both the docs and the snapshot; the docs' net 8 counted `GetFullPathNameW`, which the snapshot
 no longer imports. `rtti_worklist.json` was made on another link (`pre_rtti_a`): only its original addresses are used.
+
+The two small gaps between the records, and which side is right:
+- **Listed functions in the image, 65,794 here against `link.json`'s 65,795.** `link.py` counts a code owner as "in the
+  image" when its name appears anywhere in the map, whichever object defines it. One listed function, zlib's
+  `_tr_static_init` (0x00b4ab70, `third_party/zlib-1.2.1/trees.c`, 5 bytes), is not in the relink; the map has a static of
+  that name only in `robertdavies_random.obj`, another unit's own function. This check matches a static by its
+  object, so 65,794 is right and the listed function is one of those not reached.
+- **Object-owned descriptors, 193 at the stage 1 gate against `link.json`'s 191.** The gate's translation gave kept
+  object items a relink extent to the next map symbol; two descriptors with no storage of their own fell inside a
+  neighbouring object item's span and counted as object-owned. With spans capped at the item's own size (its natural
+  size, or the original item's end), the count is 191, `link.json`'s, and those two have no storage (108 of the
+  original's 3,000 descriptors have none).
 
 ## Acceptance (spec)
 
@@ -108,21 +131,68 @@ no longer imports. `rtti_worklist.json` was made on another link (`pre_rtti_a`):
        store; a call) fits a constructor's or a destructor's entry; either way, a virtual call on the object after
        that store reaches an unrelated function at slot 4, not the original's. One breakpoint at relink 0x00b67723
        shows whether the game runs it.
-     - *D note*: slot -1 of the copy is the island's zero padding (the island starts at the vftable), not the original's
-       locator 0x011328c4, which has no storage at all.
+     - *D note* (offset −4): slot -1 of the copy is the island's zero padding (the island starts at the vftable), not
+       the original's locator 0x011328c4, which has no storage at all. Severity by evidence: the original's code names
+       hkpBvTreeStreamAgent's descriptor (0x011b4008) and locator 0 times, so no `dynamic_cast` or `typeid` of the
+       original reaches it: a note, of the kind of the classes compiled without RTTI.
 2. **The known debts**, flagged D, severity debt:
    - the 146 vftables of classes the original compiled without RTTI (slot -1 holds 0 in 73, an object's own locator in 31,
      the previous vftable's last slot or other bytes in the rest);
    - 110 relocated slots holding `_fnv_unreachable`, in 51 items: every one past its original vftable's or table's end
      (the next vftable or the end of the code pointers), none where the original has a slot;
    - the 9 imports the relink lacks;
-   - the 3 runtime initialisers of the original's table. The relink runs the same code (matched by shape) from the
-     runtime's own `.CRT$XCC` (`wferr`, `init_atexit`) and `.CRT$XCU` (`classic_locale`), in another order. The relink
-     runs 16 runtime initialisers there, the original 3: the relink links more of libcpmt's iostreams (cout, cin, wcerr).
+   - the 3 runtime initialisers of the original's table, which the relink leaves to the runtime's own `.CRT$XCC` and
+     `.CRT$XCU`, in another order. By code shape they are a stream initialiser on `stderr` (shaped like the relink's
+     `??__Ewferr`; the docs name wclog, and both members' initialisers have this shape), iosptrs' `init_atexit` and
+     locale0's `classic_locale`. The relink runs 16 runtime initialisers there, the original 3: it links more of
+     libcpmt's iostreams (cout, cin, wcerr).
+   - *Slot -1, the general rule for the compile step*: a vftable copy carries its slot -1 when the original has a
+     locator there, whichever rule made the copy. Severity, when it does not: a stop if the original's code names the
+     class's descriptor or locator (a `dynamic_cast` or `typeid` target), else a note. On the snapshot 2,182 slots -1
+     are the copies of the original's locators, 6 runtime-library vftables (std exceptions, `ios_base`) have the
+     library's own locator of the same class (4 of them also a second storage with the copy; notes), and 1 is
+     missing. The 5 vftables the decomp declares as plain data:
+
+     | vftable | class | slot -1 in the relink | the original's code names the descriptor / locator |
+     |---|---|---|---:|
+     | 0x0101ca98 | `NiTMapBase<NiTPointerAllocator<unsigned>, unsigned, TESForm*>` | the copy of 0x011073f4 | 0 / 0 |
+     | 0x01075794 | `BSSimpleArray<MessageMenu::MessageMenuEntry*, 1024>` | the copy of 0x01119c70 | 0 / 0 |
+     | 0x010cb864 | `hkaSkeletonMapper` | the copy of 0x01130d4c | 1 / 0 |
+     | 0x010ce838 | `hkpBvTreeStreamAgent` | **0** (not the copy of 0x011328c4) | 0 / 0 |
+     | 0x010e33dc | `hkxMaterial` | the copy of 0x01138a24 | 1 / 0 |
+
+   - *Second column*: W3's `colptrs.tsv` agrees with every verdict: a locator pointer at each of the 2,182 copies,
+     at the 6 runtime ones and at the 31 no-RTTI vftables whose relink slot -1 is an object's own locator; none at
+     the other 117 no-RTTI ones or at 0x010ce838's slot -1.
 3. **Calibration**: the stage 1 gate above. The original's initialiser table was also found independently (its
    `__cinit` located by the relink's libcmt bytes, its pushes read: `__xc_a` 0x00fdf4a4, `__xc_z` 0x010113c0, as in
    findings section 11), and all 17,725 entries reach the original's initialisers slot for slot.
 4. **Everything new**: below.
+
+## Interior slots
+
+This method's definition: an address strictly inside the run of code pointers that starts at a placed vftable (a run
+ends at the first slot that is not a base-relocated pointer into `.text`), which a base-relocated pointer of the
+original's `.text` holds (the code names the slot itself: `call [0x010c4660]`), and which is not itself a vftable
+start. Each is an item: every relink storage of its vftable must hold it at the same offset inside the copy, with a
+slot that reaches the original's, and the code's references must reach that slot. All 10 are OK:
+
+| slot | vftable | slot no. | code references (all reaching it) |
+|---|---|---:|---:|
+| 0x0101a8f0 | 0x0101a8e8 `BSSimpleArray<NiNode*, 1024>` | 2 | 1 |
+| 0x01071af4 | 0x01071aec `BSSimpleArray<NiAVObject*, 1024>` | 2 | 2 |
+| 0x010b0338 | 0x010b0318 (no RTTI) | 8 | 1 |
+| 0x010b7eb0 | 0x010b7ea8 (no RTTI) | 2 | 4 |
+| 0x010bab28 | 0x010baa38 (no RTTI) | 60 | 2 |
+| 0x010c4660 | 0x010c45cc `bhkCharacterProxy` | 37 | 1 |
+| 0x010c4cec | 0x010c4ce4 `BSSimpleArray<bhkRagdollController::bhkSkeletonBone*, 1024>` | 2 | 3 |
+| 0x010c7318 | 0x010c7310 `BSSimpleArray<bhkRagdollPenetrationUtil::ConstrainedSystem*, 1024>` | 2 | 4 |
+| 0x010c8d08 | 0x010c8d00 `BSSimpleArray<hkConstraintCinfo*, 1024>` | 2 | 3 |
+| 0x010c8d1c | 0x010c8d14 `BSSimpleArray<hkpConstraintData::ConstraintType, 1024>` | 2 | 3 |
+
+The three counts measure different sets: `link.py`'s 244 counts every boundary of its own copies (names and pointer
+targets, object placements with declared sizes among them) inside its runs; W2's 82 is its boundary definition; this
+one counts only what the original's code points at.
 
 ## Results
 
@@ -130,10 +200,10 @@ no longer imports. `rtti_worklist.json` was made on another link (`pre_rtti_a`):
 |---|---:|---:|---:|---|
 | A extent | 1 | | 9 | a vftable cut by an island end; code.obj items short of the next original boundary (4 NVAPI, 3 unknown); the TLS template; a TLS bool |
 | B content | 10 | | 13 | verified code reads other bytes than the original's (a float, doubles, vftables, descriptors) |
-| C identity | 15 | | 76 | another storage or a second storage for one original address |
+| C identity | 44 | | 76 | another storage or a second storage for one original address; 29 EH tables catching another class |
 | D empty/trapped | | 209 | | the debts above; plus 1 note (slot -1 of 0x010ce838) inside the B item |
 | F reach | | | 9 | vftables with no storage: all their original references are in code the relink does not place |
-| OK | | | 171,548 | |
+| OK | | | 175,643 | |
 
 Counts of the checks (`_details.json`): of 346,581 relocated fields of the relink, 290,408 reach by identity, 4,285 by
 the same content, 1 by ICF folding, 18 by another address with the same bytes; 6,398 cannot be judged (no record names
@@ -142,7 +212,10 @@ original counterpart) and 241 inside the runtime's own items. Aliases: 110,273 w
 `/ALTERNATENAME`s reach their owner, 5 reach the same runtime code under another name, 10 cannot be judged; 1,238 are
 unused and 1,708 name no address all units agree on. Bindings:
 74,321 at a name and 2,597 rel32 ones agree with the original, 4 bind inside a named neighbour (globals.obj's own
-layout, harmless). Locators: 2,182 slots -1 reach the copy of the original's locator.
+layout, harmless). Locators: 2,182 slots -1 reach the copy of the original's locator. EH: 6,271 listed functions have
+C++ EH in the original (4,116 FuncInfos: several functions share one); at the translation of each, 6,242 reach a
+FuncInfo of the same structure and 29 one that catches another class. W3's `eh.tsv` lists all 4,116 pairs on both
+sides with the same counts, and this walk reaches every FuncInfo W3 attributes to a listed function.
 
 ## The stops, by pattern, with a suggested link rule each
 
@@ -160,6 +233,7 @@ copied here); the storage findings name the copies and the verified references t
 | P6 writable variable split between two storages verified code reaches | C | 0x011c33e0, 0x0126fd98, 0x011b1bd0, 0x012024f0, 0x011b1f3c, 0x011872b4 |
 | P7 vftable split by an island end | A | 0x0104e3e8 |
 | P8 pointer to another, not identical function | C | 0x0045cec0 |
+| P9 EH tables catching a unit's own exception class instead of `std::exception` | C | 29 FuncInfos, 0x0116f688..0x011707a0 |
 
 A hypothesis for the manager, not a finding: launch 62's crash while walking, never seen again under a debugger, could
 be a P1 or P3 vftable on a path the later runs did not take (0x010ce838's second store, above).
@@ -240,6 +314,20 @@ storages in the relink: the listed function and two template instances that unit
 site's code pointer binds by image to the listed function at the original's address, never to a unit's template
 instance of the same name.
 
+**P9 (C): an EH table that catches a unit's own exception class.** In the SpeedTree units (listed functions
+0x00b02ef0..0x00b0d040) the original's try blocks catch `std::exception&` and then `...`. The relink's tables have the
+same states, try blocks and handlers, but the first catch names a class a unit declares for itself:
+`.?AVexception@std@fnv_00b044a0@@` (an `std::exception` in a unit's private namespace), `.?AUExcQ@@`,
+`.?AUCIdvException@fnv_00b06c10@@` and the like. A real `std::exception` (a `bad_alloc` from `new`, a `length_error`)
+then skips that handler and lands in `catch (...)`, another funclet; the throw infos of the same units (0x0116f904)
+throw the units' classes.
+- *Worked example*: `?FUN_00b044a0@SpdCompQ@fnv_00b044a0@@` (FuncInfo 0x0116f804): the try block (states 0..2, catch
+  high 5) catches `.?AVexception@std@@` in the original and `.?AVexception@std@fnv_00b044a0@@` in the relink.
+- *Rule*: a handler's caught type in an EH table of a listed function binds by image, to the descriptor at the
+  original's address, as `redirect_descriptors` does for descriptors placed at an original address (these units'
+  own descriptors are placed nowhere, so that rule leaves them alone); or the units declare `std::exception` itself, a
+  byte-preserving source fix.
+
 **D (debt), the rules.** The 146 classes without RTTI need nothing (the original has no locator; the relink's own
 locators are harmless as long as nothing casts them). The traps need nothing: none is where the original has a slot. The
 9 imports go with their unreached callers. For the initialiser order, `plan_code` could put the runtime's 3 initialisers
@@ -276,5 +364,30 @@ place. If that code becomes reachable, its references bind to them by address li
 - 6,398 fields whose target no record names and whose original bytes are zero (bss): identity is not visible there.
 - Relink extents are upper bounds (the map lists no data statics), so "shorter" findings are certain, "longer" ones are
   not made.
-- EH tables are covered as items of the pointer round trip (the copies in islands, the objects' kept ones by content);
-  no structural walk of `FuncInfo` state counts was done.
+- EH: only functions the records place (listed functions) are walked; the EH of code.obj's islands is the original's
+  copy by construction, and the runtime's is stock. Unwind funclets are compared by presence, not by their code.
+
+## Where the snapshot differs from docs/link.md
+
+For the compile step's correction of `docs/link.md` (the workers leave it untouched). "link.json" is the snapshot's
+own `final` step; "records" is this check's count from the raw records where it has one.
+
+| docs/link.md says | where | snapshot (link.json) | records |
+|---|---|---:|---:|
+| the original's RTTI of 2,182 placed classes: 2,182 locators, 2,015 hierarchies, 2,015 base class arrays, 2,389 base descriptors | step 2, option A, The debt | 2,187 / 2,018 / 2,018 / 2,392 | same |
+| 8,601 RTTI records | step 2, The debt | 8,615 | 8,615 |
+| 71 descriptors that had no owner; 1,850 type descriptors copied | step 2, The debt | 74; 1,853 | |
+| 1,081 A1.4 aliases at a short vftable given the original's bytes | Measured, The debt | 1,444 (final step; 1,081 is the baseline step's) | |
+| 272 imports, kernel32 adds `GetFullPathNameW` | Checks, Hazards | 271, nothing added (9 missing) | 271 / 280, 9 missing, 0 extra |
+| "the 8 missing imports" (spec) | spec, acceptance 2 | 9 | 9 |
+| 65,774 of the 68,655 listed functions reached | Checks | 65,795 (by name; one is another unit's static) | 65,794 |
+| a pointer binds inside an item only as far as its bytes are the original's (139 addresses) | step 2 | 148 | |
+| C++ initialiser table, 51,144 slots | The debt | 51,142 (`.CRT$XCT` 2 + `.CRT$XCV` 51,140) | 51,142 |
+| `bindings`: 51,897 rebound by image, 3,842 by the unit's map, 1,791 by all units | Measured | 35,653 / 3,791 / 1,472 | |
+| 86,263 references unified onto one owner | Measured | 69,116 | |
+| 353,756 bound through an alias, 133,927 by name, 30,189 inside their object | Measured | 353,223 / 142,081 / 46,806 | |
+| the prune emptied 104,192 COMDATs (200,653 relocations), gave back 97,532 sections; 6,660 stay emptied | Measured | 121,838 (228,538) / 114,585 / 7,253 | |
+| edited objects 2,277 (final row) | Measured table | 2,280 | |
+| `.reloc` 0.89 MB | Checks, Sections | 977,692 bytes (0.93 MiB) | |
+| the 3 libcpmt initialisers (wclog, iosptrs, locale0) run together after the first two game initialisers | Hazards | the relink runs 16 runtime initialisers from `.CRT$XCC`/`.CRT$XCU` (15 + 1), not 3: it links more iostream members | 16 |
+| "244" slots inside vftable runs no longer cut a copy | step 2 | a log line, not in link.json | 10 by this method's definition (Interior slots) |
