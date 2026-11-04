@@ -45,9 +45,10 @@ reports' own data.
 ## How the merge works, and why
 
 - **One row per original address, one verdict per method.** The spec's output format makes `orig` the key. A
-  method that writes several rows at one address (W3 writes one per item and kind: 143,304 rows at 130,338
-  addresses; W5 at 206 addresses) gets its most severe row as its verdict there, and the others are kept with it
-  (`also` in the JSON). Missing severities (W5's OK rows) count as notes.
+  method with several rows at one address gets its most severe row as its verdict there, and the others are kept
+  with it (`also` in the JSON). W3 writes one row per item and kind, and the slot -1 move below adds to that:
+  143,304 rows at 130,338 addresses. W5's 206 moved rows land on its own vftable rows. Missing severities (W5's OK
+  rows) count as notes.
 - **Slot -1 moves to the vftable.** W3 and W5 key a vftable's locator pointer (slot -1) as an item of its own at
   vftable − 4; W1, W2, W4 and W8 key the same finding on the vftable. So W3's 3,400 and W5's 206 rows whose
   detail is about slot -1 are moved to the vftable's address; without that the methods would never meet on the 208
@@ -180,7 +181,7 @@ The disagreements, every group with its reason; at stop and debt severity every 
 | 1 | R3 | W3 C W4 B | W1 W5 | miss | W1 its stated blind spot: T's inverse runs to the next map name, so a reference past a short island into padding reads as translated; W5 keys it on the functions whose fields run past the island | strict 1 | `0x010c92f0` ?DAT_010c92f0@@3NA |
 | 1 | R3 | W4 C | W3 | miss | W3 judges a reference by T over the original item's extent; past the island it reaches a piece T also places | strict 1 | `0x01201100` corr@01201100 |
 | 1 | R3 | W5 C W8 A | W1 W4 | miss | W1 its stated blind spot: T's inverse runs to the next map name, so a reference past a short island into padding reads as translated; W4 judges name + offset by content; zero bytes (.bss) match by accident (its P4 caveat: 6,398 fields not judged) | strict 1 | `0x00bbe020` ?SetLighting@FUN_00bbe020_cls@fnv_00bbe020@@QAE… |
-| 1 | R3,R9 | W1 C W2 C W3 C W4 C W5 C | W6 | definition | W6 compares values at five moments; equal values hide a split storage | strict 1 | `0x011b1bd0` _V4C |
+| 1 | R3,R9 | W1 C W2 C W3 C W4 C W5 C | W6 | definition | W6 compares the original's layout copy at five moments | strict 1 | `0x011b1bd0` _V4C |
 | 1 | R3,R9 | W3 C W5 C | W1 W4 W6 | miss | W1 its stated blind spot: T's inverse runs to the next map name, so a reference past a short island into padding reads as translated; W4 judges name + offset by content; zero bytes (.bss) match by accident (its P4 caveat: 6,398 fields not judged); W6 compares values at five moments; equal values hide a split storage | strict 1 | `0x011ff588` ?DAT_011ff588@@3PAMA |
 | 1 | R4 | W1 A W8 A | W3 W4 W5 | definition | W3 keys it on the vftable item; W4 keys it on the vftable item (P1-P3, P7); W5 keys it on the vftable item | strict 1 | `0x00cb7920` ?FUN_00cb7920@@YAPAUNode@@XZ |
 | 1 | R4 | W1 C W2 A W3 C W4 C W5 C | W8 | definition | W8 keys it on the vftable copy and its storing function | strict 1 | `0x0102f13c` $SG5957 |
