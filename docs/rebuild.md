@@ -280,7 +280,8 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    through steps 8 and 9 like the project's (section 0), but none of the checkpoints here holds for it, and its
    relink gives step 7's other value.
 
-7. **Link** (135 s):
+7. **Link** (about 3 minutes: 181 to 195 s measured at milestone 3's stage 3b1, link.exe 49 to 53 s of it with 75,000
+   section names; 135 s before milestone 3):
 
    ```
    python tools/link.py
