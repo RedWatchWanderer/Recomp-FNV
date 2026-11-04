@@ -59,9 +59,10 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    - **a vftable every object emits shorter than the original's** (1,839 of 2,328 placed vftables, 34,726 slots: the
      decomp declares fewer virtual functions than the class has; `PlayerCharacter`'s constructor stores a vftable of 1
      slot where the original's has 315) is replaced by the original's, complete-object locator included, and so is
-     every A1.4 alias to such a vftable (1,444 names in the current link's `link.json`; 1,081 when the rule was
-     made). A reference an object makes to its own symbol is not reached: `??_7SpawnedBase@@6B@` (1 slot of 10) is
-     still stored by `InitFromSource` (docs/image_diff/compiled.md, rule R4);
+     every A1.4 alias to such a vftable (1,446 names in the current link, 1,081 when the rule was made; `link.json`
+     counts 1,616 in that line, with the 170 aliases onto literals rule 7 adds). A reference an object made to its
+     own symbol was not reached (`??_7SpawnedBase@@6B@`, 1 slot of 10, stored by `InitFromSource`; compiled.md, R4)
+     until the vftable identity rule below;
    - image data is read only up to the end of the original's item: a decomp table longer than the original's
      (`DAT_0106cf68`) must not take the next item's pointers for its own;
    - vftable slots and table entries past the end of the original's item point at `_fnv_unreachable` (INT3):
@@ -72,8 +73,8 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      fields, so a unit may point at any literal: `GameSettingCollection`'s vftable is the string `"\x40\x4b\x40"`
      (the address of its first slot), other 3-character strings stand for vftables and function pointers, `1.1`
      stands where the original reads `0.01` and `200.0` for `256.0`, message strings differ in text. References
-     through a name that is not a literal are not reached: 11 of 24 references to 0x010231d8 (256.0) still read
-     `__real@4069000000000000` (200.0) through the alias `?DAT_010231d8@@3NA` (compiled.md, R6);
+     through a name that is not a literal were not reached (11 of 24 references to 0x010231d8, 256.0, read
+     `__real@4069000000000000`, 200.0, through the alias `?DAT_010231d8@@3NA`; compiled.md, R6) until rule 7 below;
    - **a field verified code or data holds as a number where the original has an address gets a relocation** (88
      fields in 59 functions: `BSFile::SetEndianSwap` stores function pointers as integers), and **a field it
      relocates where the original has a number gets the number back** (10: `DAT_00ffffff` for the mask 0x00ffffff,
@@ -118,9 +119,10 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      owner where it carries the original's class name; 1,779 owners carried another one and 74 descriptors had
      none, and those are the original's copies, in `.data` with the first field bound to the runtime's `type_info`
      vftable. The 146 classes the original compiled without RTTI keep what they have. `--no-original-rtti` turns
-     this off. Not covered: the 211 vftables the link copies as plain data (`?DAT_01011d68@@3HA`,
-     `?kVtbl_ExtraDataList@@3PAPAXA`, …). Their globals.obj island starts at the vftable, so slot -1 holds 0, another
-     item's pointer or another class's locator where the original has a locator (compiled.md, rule R5);
+     this off. The 211 vftables the link copies as plain data (`?DAT_01011d68@@3HA`,
+     `?kVtbl_ExtraDataList@@3PAPAXA`, …) were not covered: their globals.obj island started at the vftable, so slot -1
+     held 0, another item's pointer or another class's locator where the original has a locator (compiled.md, R5),
+     until rule 2 below began every copy at its locator slot;
    - **every reference that names a type descriptor goes to the descriptor at its original address**
      (`redirect_descriptors`, launch 47): 3,202 relocations in code, 74 in exception tables, 11,375 in RTTI records,
      for 5,113 names. A unit that spells a class `struct` where the original has `class` compiles its own
@@ -130,15 +132,17 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      stays a readability change. A name placed at several addresses, or where the original has no descriptor,
      is left alone. There are four such names, each bound at another class's descriptor by some units:
      `??_R0?AVTESObjectANIO@@@8` at TESIdleForm's, `??_R0?AVTESFaction@@@8` at TESNPC's, and
-     `??_R0?AVActorValueInfo@@@8` and `??_R0?AVBGSPerk@@@8` at each other's. link.exe resolves each to one
-     COMDAT, so 8 casts and 29 catch clauses test another class (compiled.md, rule R2). The invariant, checked and
+     `??_R0?AVActorValueInfo@@@8` and `??_R0?AVBGSPerk@@@8` at each other's. link.exe resolved each to one
+     COMDAT, so 8 casts and 29 catch clauses tested another class (compiled.md, R2), until rule 3 below bound every
+     such site by the original's pointer. The invariant, checked and
      logged by the link, is that for each of the 1,970 original descriptor addresses the references reach, exactly
      one storage is the target of all of them, it carries the original's class name, and it is writable
      (type_info writes its spare field). It holds for references that name a descriptor. Fields compared through
-     the image find 17 descriptor addresses reached at two storages (14 with other bytes; TESFaction's
-     0x01184704: 9 fields at globals.obj's copy, 5 at the decomp object's `??_R0?AVTESFaction@@@8`). 191 are an
-     owner that already has the original's name (an object's `.data$r` descriptor, kept); 1,779 are the
-     original's copy in globals.obj's `.data`;
+     the image found 17 descriptor addresses reached at two storages (14 with other bytes; TESFaction's
+     0x01184704: 9 fields at globals.obj's copy, 5 at the decomp object's `??_R0?AVTESFaction@@@8`); since rule 3,
+     none. 191 are an owner that already has the original's name (an object's `.data$r` descriptor, kept); 1,763
+     are the original's copy in globals.obj's `.data`; 16, of a runtime class (`std::exception`, `length_error`,
+     ...), are the runtime's own (rule 3);
    - **an external variable in a COMDAT section gets the original's layout too** (launch 54): the static of an
      inline function (18), its guard flag (17), a template's static member (2). The static of an inline function is
      one storage shared by every unit that inlines it, so it needs the original's layout as any global does. Every
@@ -161,16 +165,108 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      | 0x010ce838 | `_g_vtblAgent` (`hkpBvTreeStreamAgent`, whose slot 4 a collision dispatch called as 0) | 16 | 56 |
      | 0x010e33dc | `?DAT_010e33dc@@3IA` | 4 | 12 |
 
-     The rule works on names. A static is resolved inside its own object, so `hkpBvTreeStreamAgent`'s deleting
-     destructor (FUN_00d2eae0) still stores the unit's 4-slot `_g_vtblAgent` (relink 0x00fba400). And the 14-slot
-     copy has 0 at slot -1, where the original has a locator (compiled.md, rules R4 and R5; the destructor runs 73
-     times in one play, `runtime.md`);
+     The rule worked on names. A static is resolved inside its own object, so `hkpBvTreeStreamAgent`'s deleting
+     destructor (FUN_00d2eae0) still stored the unit's 4-slot `_g_vtblAgent`, 73 times in one play (`runtime.md`),
+     and the 14-slot copy had 0 at slot -1; both are fixed by the vftable identity rule below (launch 76);
    - **a vftable run is one item** (launch 63): a slot the original's code points at does not start a new item.
      An address inside a run that the original's code points at (it calls some slots directly, `call
      [0x010c4660]`) no longer ends a copy. link.py's log counts 244 of its own boundaries inside runs; the image has
      16 such interior slots (relocated code fields strictly inside a vftable run), all inside their copies
      (compiled.md, "The interior slots"). Cut there, the slots after it were dropped, and the decomp's reference to
      the same slot, written as vftable + 0x94, landed in the next island.
+
+   The eight static checks (`docs/image_diff/`, compiled in `compiled.md`) found every remaining place of these kinds
+   at once; seven rules followed, in the compile step's order of attack, each measured by the checks before and
+   after and, where it changes behaviour, by a play (launches 74-93):
+   - **one storage per original thread-local variable, in the original's template** (rule 1, compiled.md R1;
+     launches 74-75). A `__declspec(thread)` variable lives in every thread's own copy of the executable's TLS
+     template: the loader allocates the copy for each thread, and code reaches a variable through `fs:[2Ch]` (the
+     thread's array of blocks), indexed by `_tls_index`, plus the variable's offset in `.tls` (a SECREL fixup: a
+     plain number in the linked code, which no base relocation marks). The units declare the original's 708-byte
+     block their own way, one struct or variable per function, and link.exe gave every name its own storage: a
+     template of 106,560 bytes in which 21 of the 30 variables the code uses had 2 to 104 copies. A setter in one
+     unit wrote a copy its getter in another never read: the "record no change while loading" flag (+0x294) set by
+     `SetThreadAllowChanges` never reached `GetThreadAllowChanges`, so every relink save recorded placed references
+     as changed that the original refuses. Now the template is the original's, read from its TLS directory: byte 0
+     is tlssup.obj's 1-byte `_tls_start`, bytes 1-7 are zeros, the game's first variable is at +8, the end at
+     +0x2c4. globals.obj holds the 707 bytes after `_tls_start` as one island aligned 1, so it lands at `.tls`
+     offset 1 and every variable keeps the original's offset (code.obj's copies of the original's code read some as
+     plain numbers), initial values included (0x3b at +0x2b4, -1 at +0x274 and +0x280). W1's independent first
+     version of the rule put the island at +8, the first variable; the template is the same either way, since the
+     original's bytes 1-7 are zeros. Every thread-local definition an object makes at a known address becomes a
+     reference to a name the island provides there (at the template's first byte: `_tls_start` itself). Every SECREL
+     relocation binds by original address: 2,966, the total W1's version bound too, of which 2,931 by a name that now
+     resolves there, 24 by the image's offset at a verified site, 8 by the unit's own map where the name means
+     another variable for that unit (blk_00cc0000_o2.cpp binds `g_tlsBlock` 4 bytes further than twelve other
+     units), 3 by name at sites with neither (the address every unit agrees on is the fallback). The objects' own
+     `.tls$` sections leave the image (`IMAGE_SCN_LNK_REMOVE`, 62 sections, 105,060 bytes), renamed `.tls$Z` and
+     aligned 1: a first link with them 8-aligned gave a template of 712 bytes, because an emptied group still
+     aligns. The runtime's TLS variables own their addresses by the TLS directory, so `__tls_index` is one storage
+     (the units' `DAT_0126fd98` names had become a decomp TLS variable nothing writes, read as 0). `check_exe`
+     compares the template with the original's, byte for byte (708 bytes, the gate), and every name in it at its
+     offset (596);
+   - **one storage per original vftable, with the original's extent, and every copy from its locator slot**
+     (rule 2, R4 and R5; launch 76). Every vftable start of the original (the 3,269 classes with RTTI, every `??_7`
+     address, the short vftables: 3,415) has one owner, measured from the image (relocated code pointers up to the
+     next vftable start, never cut at a slot a unit names): an object's definition that holds the whole run (490),
+     else globals.obj's copy of the original's. Every reference whose original target is such a start binds to the
+     owner unless it already names a complete copy there: a unit's own static too (`_g_vtblAgent`, three one-slot
+     `_g_vtbl*` of bhkMultiSphereShape's constructor), a name no longer "trusted" when it stands for another class
+     (`??_7SpawnedBase@@6B@`, which units give four classes), an A1.4 alias onto a literal that spells the first
+     slot's address or onto a short copy (1,085). Every copy begins at slot -1, where RTTI reads the
+     complete-object locator (210 copies had 0 or another item's dword there), and no island ends inside a
+     vftable's run (TrapEntry's second slot);
+   - **a type descriptor reference binds by the site's original pointer** (rule 3, R2). Where a verified piece (a
+     listed function, an EH table, a throw info, an RTTI record) points at one of the original's descriptors, that
+     descriptor is the target, whatever name the reference carries: names units bind to two classes' descriptors
+     (`TESObjectANIO` at TESIdleForm's, `TESFaction` at TESNPC's), testopicinfo.cpp's swapped pair (BGSPerk,
+     ActorValueInfo), and the SpeedTree catch clauses and throws that named classes of their own where the original
+     catches `std::exception` (611 sites in code, 41 in EH tables and throw infos, 65 in RTTI records). A piece that
+     relocates exactly the original's fields binds the same way even where a plain byte differs, and the descriptor
+     of a runtime class (`std::exception`, `length_error`, ...) is the runtime's own, one storage for game and
+     library as in the original (16). The two pieces that still differ are a source residual, not a link rule:
+     SpeedTree's FUN_00b08ec0 and FUN_00b0ab20 catch `const std::exception&` where the original's catch has no
+     `const` (the same exceptions caught, one adjective in the handler array), an upstream readability candidate;
+   - **an island covers the original item's whole extent, and name + offset past its storage binds by address**
+     (rule 4, R3; launch 85). At a verified site a reference written as a name plus a positive offset that runs past
+     the storage the name has (`shaderConstants + 16`, `DAT_010cb440 + 8`) binds by the original address it stands
+     for: at once where the extent is exact (an object's definition: 91), else once globals.obj's islands are built
+     (a target outside the name's island: 10). A compare exactly one past the end is a loop's bound and stays
+     (RayMask's `cmp ecx, offset components+0x10`), and so does a negative offset (a base biased by an index).
+     Islands the original keeps 1 to 16 bytes apart with nothing placed between them become one (the water shader's
+     light array), and an island ending inside a table of records that point at one function runs to the table's
+     zero terminator: the NVAPI table is 360 pairs its loader walks to the zero pair (only the first pair was bound
+     before; launch 85 reads the original's state). The trap on the way: a first version measured a name's extent
+     by the next name of the image and rebound 2,248 references; islands then began in the middle of items, and
+     1,101 listed functions only their first bytes reached fell out of the image. Only exact extents decide;
+   - **a call or code pointer of verified code binds to the original's target where it has a storage** (rule 5,
+     R7). Not to a name trusted to resolve elsewhere: HashString called `_tolower` where the original calls
+     `tolower` (a source error, masked here), 119 calls went to libcmt's `_sprintf_s` where the original calls the
+     game's wrapper, 71 to a decomp memset; 470 relocations in all;
+   - **one storage per writable address** (rule 6, R9): statics the decomp declares const at an address the
+     original writes get the original's layout too (6: `_sweepBias` had an island cut at the declaration's 16 bytes
+     of 32), A1.4 aliases onto a moved COMDAT variable follow it (7), and `canon()` answers the moved name for its
+     address (magicQuad, kNull);
+   - **literals, statics, constants and aliases keep the original's read-only bytes** (rule 7, R6): an A1.4 alias
+     onto a literal names the original's copy unless the literal holds the original's bytes there (172: the double
+     the original reads as 256.0 had been an alias onto `__real@...` 200.0; the writable "CELL:" buffer an alias onto
+     the string "CELL:"); a static or COMDAT at a read-only address stays only with the original's bytes (5 statics
+     given the original's). kNegMax is the case the compile step named: blk_00680000_od.cpp's `static const float
+     NEG_INFINITY_69B = -NI_INFINITY_69B;` is initialised at run time by the object's own `.CRT$XCU` entry, which
+     the link drops (it runs the original's initialiser table), so the static stayed 0.0 where the original's
+     constant is -FLT_MAX.
+
+   The eighth, a library object with an initialiser never replaced by an image stub (R8, `codecvt<char>::id`), is
+   left as analysed (Hazards, "Copies of data").
+
+   What the checks still report on the final relink, so nobody chases it again: W4's `linkrecords.py` reads every
+   globals.obj island from a 16-aligned base, so it puts 28 thread-local items of rule 1's template one byte off (a
+   tool defect; the offsets are the original's by `check_exe`, W1, W5 and W7); RayMask's three `cmp` against
+   `components+0x10` (0x010c92f0, in W4's and W5's columns) are a loop's end bound, one past the item, and false
+   positives; the two `const` handler arrays above; the codecvt id (R8); W2 reads 0x010cb448 by a literal's 8 bytes
+   where the indexed read reaches globals.obj's copy of the original's 16; one RTTI hierarchy record (W1); a funclet
+   that calls a decomp-only destructor (W7: both run `DeleteCriticalSection(this)`); an `/OPT:ICF` fold at
+   0x0045cec0 (W4).
 
    Runtime code is named through the A1.3 inventory (`tools/out/out_of_scope.json`): a game call bound by address
    to 0x00ec68e4 takes the name the inventory gives that address. Several runtime functions compile to the same
@@ -238,9 +334,17 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | data no object defines (A1.4) | `globals.obj` | 36,715 names | 0.5 MB in all |
 | data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
 | writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | 6,881 names | |
-| A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,444 names | |
+| A1.4 aliases at a short vftable, now the original's bytes | `globals.obj` | 1,446 names | |
 | external COMDAT variables given the original's layout (milestone 2 part 2: statics of inline functions, guard flags, template static members): 36 in `.bss` (zeros) and 1 in `.data` (`magicQuad`, your bytes); and the 5 vftables the decomp declares as plain data, as the original's | `globals.obj` | 37 + 5 names | 16 (`magicQuad`) + 124 (the 5 vftables' runs, all relocated slots) |
-| the original's RTTI of every placed class (option A): 2,187 locators, 2,018 hierarchies, 2,018 base class arrays and 2,392 base descriptors; 1,853 type descriptors (1,779 owners of another class name renamed to the original's, 74 that had no owner); 361 A1.4 aliases moved to the copies; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` (2,154 declarations) | `globals.obj` | 8,615 records, 1,853 descriptors, 361 names | about 180 KB |
+| the original's RTTI of every placed class (option A): 2,187 locators, 2,018 hierarchies, 2,018 base class arrays and 2,392 base descriptors; 1,837 type descriptors (1,763 owners of another class name renamed to the original's, 74 that had no owner; since rule 3 the 16 of runtime classes are the runtime's own); 361 A1.4 aliases moved to the copies; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` (2,154 declarations) | `globals.obj` | 8,615 records, 1,837 descriptors, 361 names | about 180 KB |
+| the original's TLS template (rule 1): the 707 bytes after `_tls_start`, 24 of them nonzero (the six initial values); it replaces the 106,560 bytes of the objects' own copies | `globals.obj` | 1 island | 707 |
+| vftables from their locator slot, whole (rule 2): slot -1 of the 210 copies that lacked it, with the locators and records behind them, and runs no longer cut at a slot a unit names | `globals.obj` | 210 slots | +12,096 (rule 2's link against rule 1's) |
+| an owner longer than the original's vftable (rule 2): an object's complete `??_7hkpEntityListener@@6B@`, now the owner, declares two slots past the original's six; they hold the trap (`_fnv_unreachable`), which byte-identical code never reaches | the object | 2 slots | |
+| whole items (rule 4): the gaps of 1 to 16 bytes between islands of one item, and tables to their terminator (the NVAPI table, 360 pairs: 2,888 bytes) | `globals.obj` | 3,184 -> 2,029 islands | +4,904 |
+| writable and read-only bytes (rules 6 and 7): 6 statics the decomp declares const at an address the original writes; 5 statics of other bytes at a read-only address (kNegMax among them) and 172 A1.4 aliases onto literals of other bytes, now the original's | `globals.obj` | 183 names | +183 |
+
+After the seven rules globals.obj holds 737,610 bytes of your image in 2,033 islands (`tools/out/link.json`,
+`globals`).
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
 every data island. Each is a place where source should replace the original's bytes.
@@ -259,10 +363,10 @@ every data island. Each is a place where source should replace the original's by
   functions, wsock32 #12, and nothing is imported in addition (the current link no longer imports
   `GetFullPathNameW`). Their callers are among the functions the relink does not place, and every one of them is
   dead in the original too (`docs/image_diff/reach.md`, `pe.md`).
-- **Sections**: `.text` 11.2 MB (original 11.9), `.rdata` 1.80 MB (1.64), `.data` 1.01 MB of which 266 KB in the file
-  (0.93 MB, 257 KB), `.tls` 106,561 bytes (709), `.rsrc` 834,208 bytes (834,184: the same 17 resources, rebuilt),
-  `.reloc` 977,692 bytes, 0.93 MiB (821,732). No `CONST` (31 bytes in the original) and no `.bind` (the Steam
-  wrapper's).
+- **Sections**: `.text` 11.2 MB (original 11.9), `.rdata` 1.79 MB (1.64), `.data` 1.01 MB of which 266 KB in the file
+  (0.93 MB, 257 KB), `.tls` 709 bytes as in the original (106,561 before rule 1), `.rsrc` 834,208 bytes (834,184:
+  the same 17 resources, rebuilt), `.reloc` 981,522 bytes, 0.94 MiB (821,732). No `CONST` (31 bytes in the
+  original) and no `.bind` (the Steam wrapper's).
 - **Directories**: TLS present without callbacks, resources, base relocations; no load-config or debug directory.
 - **Initialiser tables** (`tools/check_inittab.py`): `__xc_a..__xc_z` has 61,684 slots holding 17,741 entries
   (the 17,725 game initialisers, the rest the runtime libraries'), `__xi_a..__xi_z` 8; every entry is the start of a
@@ -270,10 +374,11 @@ every data island. Each is a place where source should replace the original's by
 - **Pruned COMDATs in the image**: 10 code sections the prune emptied are in the executable anyway, identical to a
   kept copy (`/OPT:ICF` folds them; `operator delete` forwarders) and 1 data section; all inert.
 - **Reached**: 65,794 of the 68,657 listed addresses are placed in the image by their own object's symbol (10.80 of
-  11.46 MB). link.py counts 65,795 of 68,655, leaving out the 2 it gives to libcmt; its extra one is zlib's
-  `_tr_static_init`, matched by a static of that name in another unit's object. 11 more are at their address
-  under another name (`docs/image_diff/reloc.md`). Of the 2,860 link.py does not place, 2,799 the original cannot
-  reach either (its linker kept code nothing reaches); the two programs' reach differs on 61
+  11.46 MB). link.py counts 65,795 of 68,655 (65,797 since rule 2, TrapEntry's second slot's function among the
+  two), leaving out the 2 it gives to libcmt; its extra one is zlib's `_tr_static_init`, matched by a static of that
+  name in another unit's object. 11 more are at their address under another name (`docs/image_diff/reloc.md`). Of
+  the 2,860 link.py does not place, 2,799 the original cannot reach either (its linker kept code nothing reaches);
+  the two programs' reach differs on 61
   (`docs/image_diff/compiled.md`, "The listed functions the relink does not place").
 - One-off checks against the image (scratch scripts, not in `tools/`): every field `plan_fields` changed holds the
   original's number or a base-relocated pointer to the intended target (94 of 94 in placed functions); every pointer a
@@ -286,7 +391,8 @@ directory (the game finds `Data\` and its DLLs there; nothing is copied) and `St
 debugger, and records the first unhandled exception with registers and the call chain read off the stack, each address
 named from the link map and, where known, the original address it stands for. Steam was running for every launch.
 Launches 1-11 are milestone 1's; 12 on are milestone 2's; 42 on are its second part's (plays: no debugger, a game, a
-save), where the probe also runs the game with no debugger and drives it (below the table).
+save), where the probe also runs the game with no debugger and drives it (below the table). 74-93 measure the link
+rules of the static checks.
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -331,12 +437,20 @@ save), where the probe also runs the game with no debugger and drives it (below 
 | 55-57 | + those variables | no hang: 2 s after `coc` a call to address 0 from `hkpCachingShapePhantomEx::DispatchCollisionAgents` (0x00d4c920), slot 4 of a collision agent's vftable | the vftable at 0x010ce838 is `static void* g_vtblAgent[4]` in its unit: 4 slots of the original's 14, and the copy ended there | vftables under other names (5) |
 | 58 | + those vftables | **in Goodsprings without a debugger**: the exterior, with the Tribal Pack's box, as in the original | | |
 | 59-61 | same, `goodsprings_save.txt` | the boxes (4 packs, 4 DLCs, later Gun Runners' Arsenal's) are modal: Down highlights the OK, Enter takes it (launch 60); the game puts off a save until they are gone | | play script |
-| 62 | same, no debugger | an access violation about 21 s into the walk (exit code 0xC0000005) | | open: not seen again in launches 65-73 |
+| 62 | same, no debugger | an access violation about 21 s into the walk (exit code 0xC0000005) | | not seen again in launches 65-73, 77-83 and 87-93 (Hazards) |
 | 63-64 | same, under the debugger (64 with `--no-debug-heap`) | the walk passes and **the save is written** (1.59 MB, in the run's folder); after `qqq` the exit executes data (0x0112cb24) called from the destructor `FUN_00cabf50` | its `call [0x010c4660]` (slot 37 of a vftable of 49) is bound as vftable + 0x94; the copy ended at 0x010c4660, a slot the original's own code points at, and the next island followed | a vftable run is one item: no slot the original's code points at cuts a copy any more (link.py's log: 244 of its boundaries; the image: 16 interior slots, `docs/image_diff/compiled.md`) |
 | 65 | as 62, no debugger | the walk passes and the save is written without a debugger; the same exit stop (0x4000001F) | | |
 | 66 | + whole vftable runs | **no debugger, from end to end**: new game, the boxes, 60 s of walking, `save fnvrelink01` (1,599,227 bytes, in the run's folder; your Saves folder's digest unchanged), `qqq`, exit code 0 | | |
 | 67-68 | same, `load_save.txt`, that save placed in the run's folder | **the save loads after a relaunch, through the Load menu**: "#0001 fnvrelink01", its details as the relink wrote them (level 1, Drifter, 3 min 3 s, its screenshot), "Load this game?" Yes (67 waited there), the saved view, 30 s of walking, exit code 0 | | milestone 2 part 2 |
 | 72-73 | as 66, the debugger attached at 60 s (`--attach 60`) | the whole sequence again, twice (saves of 1,597,574 and 1,598,562 bytes); `qqq` reaches the runtime's exit (`___crtExitProcess`); no crash | | the hunt for 62, bounded at two runs |
+| 74 | + rule 1 (TLS) | W6's Goodsprings play (`coc`, the boxes, a save, no walking), no debugger: save 1,544,852 bytes; placed references recorded as changed: 0 added against both of the original's saves (before: 2,072, 2,070 of them with change flag 0x1 alone); type 0 has 200 records against the original's 205 and 203 | | |
+| 75 | same | W6's round trip of your `autosave.fos` (loaded through the Load menu, saved at once), no debugger: every change-form type record for record the original's, 3,893 = 3,893, form ID array 7,545 = 7,545 (before: 4,283, 390 added, 7,935) | | rule 1 accepted |
+| 76 | + rule 2 (vftables) | `goodsprings_save.txt`, the debugger attached at 60 s, trace points at FUN_00d2eae0+0x3 and +0x9 reading `[esi]`: 59 destructions on 2 threads from the load to the quit, every one stores the 14-slot copy (0x0105e548); the save (1,549,882 bytes), `qqq` to `___crtExitProcess` | | rule 2 accepted |
+| 77-83 | same | milestone 2's sequence (77: new game, 60 s walk, save; 78: relaunch, the Load menu, 30 s) and five walks (79-83), no debugger: all exit code 0, every save written | | |
+| 84 | + rule 3 (descriptors) | W6's Goodsprings play, no debugger: `coc`, the boxes, the save (1,546,679 bytes), the script's end | | |
+| 85 | + rule 4 (islands) | `InitStartMenu`, the debugger from the start, the NVAPI table read: 341 entries bound to NVIDIA's functions, 19 at the stub, the zero pair, as in the original at the same moment (before: the first pair only) | | rule 4 accepted |
+| 86 | same | W6's Goodsprings play: the late Gun Runners' Arsenal box was still up when the script typed `save`, so the game refused the save (W6 saw this once for each image); it ran on normally to the time limit | script timing, not the build | the final sequence's script (`goodsprings_save.txt`, a new game) left as it is: every save of 87-93 was written |
+| 87-93 | + rules 5-7 | the final sequence: 87 new game, walk, save (1,551,364 bytes); 88 relaunch, load; 89-93 five walks with their saves; no debugger: all exit code 0 | | |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
@@ -354,7 +468,8 @@ refuses (390 on the round trip, all REFRs of FalloutNV.esm with change flag 0x1;
 because of the TLS split ("Hazards", TLS; `docs/image_diff/runtime.md`). The original loads the relink's save to
 the same view, so the format is the original's; the extra records are content.
 
-**Where it stands**: the relink plays on your installed data with no debugger attached (launches 66-68): from the
+**Where it stands**: the relink plays on your installed data with no debugger attached (launches 66-68; 77-83 and
+87-93 after the static checks' rules): from the
 main menu a new game in Goodsprings, 60 s of walking among the town's actors, a save, the game's own quit, and that
 save loaded through the Load menu after a relaunch. Getting there took the C runtime's start-up, all 17,725 game
 initialisers, Steam and Direct3D, the hardware check, the interface atlas, Havok's class registration, the audio
@@ -362,7 +477,8 @@ manager, the data files, the intro, and since launch 42 the worldspace lookup, t
 and the exit. Each stop since launch 12 was a binding the matcher cannot see, and each fix is a rule that changed
 many places at once (9 runtime functions, 21 constants, 139 pointers, 1,467 RTTI records, 486 statics, the
 original's hierarchy for 2,182 classes, 361 aliases; then 14,651 descriptor references, 37 COMDAT variables, 5
-vftables under other names, whole vftable runs). Open: one crash while walking without a debugger (launch 62).
+vftables under other names, whole vftable runs; then the seven rules of the static checks). Launch 62's crash has
+not come back in 12 debugger-free walks since (Hazards).
 
 The probe (`tools/launch_probe.py`) names points by what they are in the original, so one command line runs both
 images: `--break`/`--trace`/`--trace-ret SPEC` (a recipe or map name, or an original address, `+0x<offset>`),
@@ -448,8 +564,17 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   descriptor reached by address carries the original's class name (below, "RTTI hierarchies"). What was left, code
   that names a descriptor itself and got the decomp's (523 references by `tools/rtti_split.py`, 558 counted over
   the objects as linked), now goes to the descriptor at its address (`redirect_descriptors`, launch 47).
-- **Open: a crash while walking without a debugger** (launch 62). Exit code 0xC0000005 at 137.93 s, about 21 s
-  into the walk of `goodsprings_save.txt`, while strafing (`hold a 3`, then `hold d 3`, during which the window
+- **Launch 62's crash**: not seen in 12 debugger-free walks (77, 79-83, 87, 89-93) plus 2 loads (78, 88), against 1
+  in 5 debugger-free walks before (61-68). Both suspects were fixed before the first of these walks, so the runs
+  cannot say which one it was:
+  - the TLS split (rule 1): the per-thread allocation context +0x2b4 now has one storage starting at 0x3b, where 44
+    of its 51 copies started at 0;
+  - the Havok agent destructor's 4-slot store (rule 2): now the 14-slot copy, 59 of 59 stores.
+
+  At the old 1-in-5 rate, 12 clean walks in a row would have a probability of about 7% (0.8^12). That points to the
+  crash being gone; it does not prove it. What it was, a crash while walking without a debugger: exit code
+  0xC0000005 at 137.93 s, about 21 s into the walk of `goodsprings_save.txt`, while strafing (`hold a 3`, then
+  `hold d 3`, during which the window
   went); on the build before the vftable-run rule; no dialog or other window (crash dialogs are off for runs), no
   Windows Error Reporting record, no sample (it was not a hang), so no faulting address. One crash in the five
   debugger-free runs that walked (61, 62, 65, 66, 68); none under the debugger, with or without the debug heap
@@ -476,7 +601,8 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   initialisers instead: 15 in `.CRT$XCC` before every game initialiser (cout ×4, cin ×4, xlock, wcerr ×4, iosptrs ×2),
   and `locale0`'s after the first two game ones, in `.CRT$XCU`. It links more of libcpmt's iostreams, and `wclog.obj`
   not at all, so the original's slot-3 initialiser has no counterpart (`docs/image_diff/pe.md`).
-- **TLS**: the TLS template is 106,560 bytes (the original's: 708; 709 is the `.tls` section's size). Every object
+- **TLS**: resolved by rule 1 (launches 74-75): the template is the original's 708 bytes, one storage per variable.
+  What it was: the TLS template was 106,560 bytes (the original's: 708; 709 is the `.tls` section's size). Every object
   that defines the decomp's TLS block structure adds its own copy, and each field binds by name to its own object's
   copy (`link.json`: 1,980 "TLS bound by name"). So this is **not harmless**. Of the original's 30 per-thread
   variables that placed code uses, 21 are split into 2 to 104 storages each: 1,994 fields reach 32 original
@@ -493,13 +619,18 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   storage: `plan_layout` provides both from `globals.obj`.) Statics at a known writable address now get the
   original's layout too (launch 29). The C and C++ runtime's state at the original's addresses is such a copy too.
   The relink never writes it, while the libraries keep the live state in their own variables, equal to the
-  original's at run time. A copied initialiser even builds a second `std::wcout` at the original's address
+  original's at run time. R8 (`compiled.md`) is left as analysed: the game's initialiser of `codecvt<char>::id`
+  builds a dead copy at the original's address while every read and the one write reach libcpmt's own id, and one
+  storage would let that initialiser re-zero an id libcpmt may have assigned already (libcpmt's initialisers run
+  in `.CRT$XCC` in the relink, before every game initialiser, where the original runs them later); `wflog` with it,
+  since forcing `wclog.obj` into the link is a later item (Initialiser order, above). A copied initialiser even
+  builds a second `std::wcout` at the original's address
   (`runtime.md`).
 - **Traps**: 110 fields of the image point at `_fnv_unreachable` (INT3), all past the end of the item they belong
   to (the rest of the 146 vftable slots and 2 table entries are in pruned pieces). A crash there means the decomp's
-  class or table is longer than the original's and something calls into the extra part. One is reachable that way:
-  `hkpBvTreeStreamAgent`'s destructor stores a 4-slot static whose slots 6-7 are the trap, where the original's
-  vftable has code (`reach.md`; rule R4).
+  class or table is longer than the original's and something calls into the extra part. One was reachable that way
+  until rule 2: `hkpBvTreeStreamAgent`'s destructor stored a 4-slot static whose slots 6-7 were the trap, where the
+  original's vftable has code (`reach.md`; R4); it stores the original's 14-slot copy now (launch 76).
 - **Imports**: 271 against the original's 280, all from the same DLLs. Not imported: `CreateFileW`,
   `GlobalMemoryStatus`, user32's window hook and window-text functions, wsock32 #12: their callers are among the
   functions not placed, and every one of them is dead in the original too. Nothing is imported in addition.
@@ -543,14 +674,15 @@ placed vftables whose original has a locator (the 18 equal and the 10 unreadable
 measurement; the 146 without RTTI untouched): 2,182 locators, 2,015 hierarchies, 2,015 base class arrays and 2,389
 base descriptors come from your image, and 4,022 relocations that named an object's locator point at the copy. (The
 current link's `link.json`: 2,187, 2,018, 2,018 and 2,392, with the 5 vftables launch 57 added. The 211 vftables the
-link copies as plain data still lack their locator at slot -1: `docs/image_diff/compiled.md`, R5.)
+link copies as plain data lacked their locator at slot -1, `docs/image_diff/compiled.md`, R5, until rule 2.)
 Afterwards 2,173 classes read as the original's; the other 9 are template classes whose vftable the classifier
 cannot find (the units bind their names to several addresses), and the link treats them like the rest. The checks:
 
 1. *Descriptors with no owner*: 71, copied (74 in the current link). Every descriptor the copied hierarchies reach (2,011) sits in `.data` and
    starts with the runtime's `type_info` vftable, which now owns the original's address of it.
 2. *Owners of another class name*: 1,779 (the decomp's `FUN_0060c4b0` for `TESQuest`, and `struct` for `class`
-   throughout), replaced by the original's descriptor; A1.4 aliases at those addresses follow (361, launch 35).
+   throughout), replaced by the original's descriptor (1,763 in the current link: since rule 3 the 16 descriptors of
+   runtime classes are the runtime's own); A1.4 aliases at those addresses follow (361, launch 35).
    `tools/rtti_split.py`, before and after, references by name to a descriptor at an address several names share:
 
    | from | before: original name | before: another name | after: original name | after: another name | + descriptor rule: original name | + descriptor rule: another name |

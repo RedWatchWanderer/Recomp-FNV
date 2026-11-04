@@ -462,7 +462,8 @@ Goodsprings, plays, saves, quits, and loads that save through the Load menu afte
   What a debugger does change is the heap Windows gives a process it creates (the NT debug heap, unless
   `_NO_DEBUG_HEAP=1`), the timing (every thread and DLL event stops the process), and invalid handles raising
   exceptions. The relink went through the menu, a game, a save and its load without a debugger as it did under
-  one; one crash was seen only without a debugger, once (launch 62).
+  one; one crash was seen only without a debugger, once (launch 62), and not again in 12 debugger-free walks after
+  the link rules of the static checks (`docs/link.md`, Hazards).
 - **A player's saves are shared data.** On this machine Documents is in OneDrive, Steam Auto-Cloud syncs the
   Saves folder (its `steam_autocloud.vdf` says so), and `Fallout.ini` is kept read-only, all common. A test run must
   not write there. The game builds every save path as the My Games folder + `sLocalSavePath` + the name (plain
@@ -480,25 +481,65 @@ Goodsprings, plays, saves, quits, and loads that save through the Load menu afte
   - *RTTI identity is the address.* A descriptor spelled `struct` where the original has `class` is another
     descriptor, so `dynamic_cast` against the original's hierarchy failed and `coc` found no world. Every
     reference that names a descriptor now reaches the one descriptor at its original address (191 owners, 1,779
-    copies). The exceptions are four names that units bind at two addresses: 8 casts and 29 catch clauses still test
-    another class (`docs/image_diff/compiled.md`, R2).
+    copies). Four names that units bind at two addresses still left 8 casts and 29 catch clauses testing another
+    class (`docs/image_diff/compiled.md`, R2), until every descriptor site was bound by the original's own pointer
+    (link rule 3).
   - *The static of an inline function is one storage shared by every unit that inlines it*, an external COMDAT
     variable, and it needs the original's layout like any global. No layout rule took it: 0x44 bytes for an object
     of 0x878, so its neighbours overwrote the job semaphore, and a cell load waited forever for tasks no job thread
     woke for.
   - *A vftable the decomp declares as an array is a vftable*: 4 slots of 14, and a call through slot 4 went to
-    address 0. (The rule works on names. The unit's own destructor still stores its static, 73 times in one
-    play: `compiled.md`, R4.)
+    address 0. (The rule worked on names: the unit's own destructor still stored its static, 73 times in one
+    play, until link rule 2 gave every vftable of the original one owner with the original's extent.)
   - *A slot the original's code points at does not start a new item*: a vftable copy cut there lost its last slots,
     and the decomp's reference to the same slot, written as vftable + offset, landed in the next item.
 
   Each became one rule for every place (14,651 descriptor references, 37 variables, 5 vftables, whole vftable
   runs). A static check of every item against the original's extent would find the rest without launches. It was
   done by eight independent methods (`docs/image_diff/`), compiled with the rules they lead to in
-  `docs/image_diff/compiled.md`.
+  `docs/image_diff/compiled.md`, and the rules followed (below, "The static checks and the link rules").
 - **A hang is found by sampling.** A frozen window stops answering `PrintWindow`. Stopping every thread for a moment
   and reading its stack (no debugger needed) put the main thread in a wait loop, and a watchpoint in the original
   named the job threads that should have ended it. A waiter and a signaller that disagree about one object (two
   copies of it, or a copy too small for its neighbours) look like this.
 - **The save format is the original's.** The relink's save has the original's header (version 48, form version
   27) and plugin list, and the original loads it to the same view the relink shows.
+
+### The static checks and the link rules
+
+From the eight static checks (`docs/image_diff/`, compiled in `compiled.md`) and the seven link rules that followed
+(`docs/link.md`, "What link.py does"; launches 74-93).
+
+- **An identity is an address and an extent, never a name.** The matcher masks relocated fields and checks each one
+  through the unit's own name for it, so what a field reaches is unverified wherever a name stands for another item
+  or for part of one. Each rule binds such fields by the original's address: thread-local variables (a SECREL
+  offset is a plain number in the code), vftables (a unit's own 4-slot static for a vftable of 14, a copy without
+  its locator at slot -1), type descriptors (one name for two classes), name + offset (COFF adds the offset to
+  wherever the name lands, so `name + 16` may leave a 12-byte storage), calls (a name trusted to resolve elsewhere),
+  statics the decomp declares const at an address the original writes, and literals that only start alike.
+- **Per-thread data has an identity too: its offset in the template.** The units declared the original's 708-byte
+  TLS block one struct per function, and link.exe gave each name its own storage, 106,560 bytes in all, so a setter
+  and its getter in two units used two copies. Nothing crashed: the saves recorded placed references as changed
+  that the original refuses (390 on a round trip of one save). After the rule the round trip equals the original's
+  record for record. A save compared record by record with the original's is a test of hidden state.
+- **A static check finds a kind of bug at once; a launch finds one instance.** Milestone 2's launches found these
+  kinds one stop at a time; eight independent methods over the whole image found every place of each kind in one
+  pass (W1 alone: 1,088 stops), and each rule was measured by their counts before and after (W1 1,088 -> 4, W5
+  307 -> 6, W8 32 -> 0) before any play. What the checks still report is explained item by item (`docs/link.md`),
+  so a false positive (a loop's end bound one past an item, a tool's assumption that every island starts on 16
+  bytes) is recorded once and not chased again.
+- **Measure an extent; never guess it.** A first version of the island rule took a name's extent to run to the next
+  name of the image: 2,248 references moved, islands began inside items, and 1,101 listed functions fell out of
+  the image. Only exact extents decide (an object's definition, the original's records, a table to its terminator).
+- **The link can mask a source error; it should say so.** HashString calls `_tolower` where the original calls
+  `tolower` (which changes only A..Z): the bytes match but for the relocated call, so every hash of a string with a
+  lowercase letter, a digit or punctuation differed. Binding the site to the original's target fixes the relink;
+  the source fix is an upstream item. Two SpeedTree catch clauses that add a `const` the original lacks are the
+  same kind, left as a residual.
+- **A dropped initialiser registration leaves zeros.** The link runs the original's initialiser table, so an
+  object's own `.CRT$XCU` entry never runs: `static const float NEG_INFINITY_69B = -NI_INFINITY_69B;`, which the
+  compiler initialises at run time, stayed 0.0 where the original has the constant -FLT_MAX. A decomp item at a
+  read-only address keeps its bytes only when they are the original's.
+- **Where it stands**: launch 62's crash, the one stop milestone 2 left open, was not seen in 12 debugger-free walks
+  and 2 loads after the rules (against 1 in 5 walks before); its two suspects were both fixed by then, so the runs
+  do not say which it was.
