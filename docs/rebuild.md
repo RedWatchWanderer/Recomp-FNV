@@ -32,18 +32,20 @@ sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runt
 
 **You do not get** any byte of the game. There is no executable, no object file built from the decomp, no game
 data, and no `globals.obj`, `code.obj` or `.res`. You make every one of those yourself, from your own copy. They are
-written outside the repository (under `C:\fnv-toolchain\`, section 8) and must never be shared. `tools/link.py`
+written outside the repository (under the toolchain root, `C:\fnv-toolchain\` unless you set `FNV_TOOLCHAIN`,
+section 3) and must never be shared. `tools/link.py`
 refuses an output folder inside the repository, and `tools/dump_image.py` refuses to write inside it.
 
 **What your link copies from your own executable.** The decomp does not yet provide everything a whole program needs.
 At link time `tools/link.py` takes the rest from your plain image and writes it into two generated objects:
 `code.obj` and `globals.obj`. It also writes a resource file rebuilt from your image's 17 resources. This is "the
-debt"; each row is a place where source should one day replace your bytes [unverified: `docs/link.md`, "The debt"
-and the link options]:
+debt"; each row is a place where source should one day replace your bytes. The `code.obj` rows were counted by the
+kit trial in its own link's `tools/out/code_islands.json` (the two exception-handling rows by their sum, 1,080 items
+and 17,164 bytes); the other rows are [unverified: `docs/link.md`, "The debt" and the link options]:
 
 | what | where | count | bytes |
 |---|---|---:|---:|
-| unlisted game functions | `code.obj` | 89 | 4,250 |
+| unlisted game functions (89 and 4,250 before the switch to the redone Ghidra analysis, which cut three islands into single thunks) | `code.obj` | 92 | 4,194 |
 | NVAPI stubs and loader | `code.obj` | 4 | 172 |
 | dynamic initialisers no unit lists | `code.obj` | 534 | 51,682 |
 | atexit destructors they register | `code.obj` | 286 | 14,709 |
@@ -64,7 +66,9 @@ RTTI records (2,187 locators, 2,018 hierarchies, 2,018 base class arrays, 2,392 
 descriptors, 1,444 aliases at a short vftable and 51,142 initialiser slots [unverified:
 `docs/image_diff/linkrecords.md`, "Where the snapshot differs"]. On that snapshot `code.obj` places 1,384 islands,
 87,977 bytes of code, and `globals.obj` 3,454 islands, 1.85 MB [unverified: `docs/image_diff/bytes.md`, stages 1 and
-2]; the two files are 1,829,516 and 7,470,381 bytes, symbol tables included. Link rules 1-7, merged since, move
+2]. The relink this document makes today (link rules 1-7 on the redone analysis's inventory) places 1,387 islands of
+1,996 items, 87,921 bytes, in a `code.obj` of 1,829,703 bytes beside a `globals.obj` of 7,474,978 bytes, symbol
+tables included (the kit trial's link, identical to the project's). Link rules 1-7 move
 some of these counts again: rule 1 puts the original's 708-byte thread-local template in `globals.obj`, rule 2 makes
 `globals.obj`'s copies the single owners of 2,925 vftables (most of them copies already), each beginning at its
 locator slot, and rules 4, 6 and 7 add whole items and the original's read-only bytes. After them `globals.obj`
