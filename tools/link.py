@@ -301,9 +301,20 @@ class Globals(Generator):
         return self.extra[a]
 
     def build(self):
+        L = self.linker
+        if L.level >= 2:
+            # Rule 2 (slot -1): a copy of a vftable begins at its locator slot. RTTI reads vftable[-1] for typeid and
+            # dynamic_cast, and an island that began at the vftable itself left 0 there, or the last dword of the
+            # island before it (210 vftables the decomp declares as plain data: ?DAT_01011d68@@3HA,
+            # ?kVtbl_ExtraDataList@@3PAPAXA, ...). The locator comes with the copy: the original's (data_target gives
+            # no owner for option A's records), or an object's only where it has the original's bytes.
+            for r in list(self.storage):
+                a = int(r['address'], 16)
+                if L.locator_before(a):
+                    self.add_storage(a - 4)
         self._boundaries()
         self._attribution()
-        if self.linker.level == 0:      # the baseline links tools/gen_globals.py's own globals.obj
+        if L.level == 0:                # the baseline links tools/gen_globals.py's own globals.obj
             return super().build()
         # A vftable every object emits too short ends early in the placements, which would cut the original's copy;
         # so does a literal a unit places where the original has other data (bind_literal), and any placement whose
@@ -315,10 +326,20 @@ class Globals(Generator):
             if a in short and size:
                 bogus.add(a + size)
         bogus -= self.linker.data_starts
-        self.bounds = [b for b in self.bounds if b not in bogus]
+        # Rule 2: no copy of a vftable ends inside the original's run, wherever a unit names a slot or declares a
+        # shorter array (TrapEntry's 2 slots at 0x0104e3e8 were cut after the first by a 4-byte stub's end); only the
+        # start of another vftable ends one
+        inner = set()
+        for a, n in self.linker.vft_extent_at.items():
+            i = bisect.bisect_right(self.bounds, a)
+            while i < len(self.bounds) and self.bounds[i] < a + n:
+                if self.bounds[i] not in self.linker.vft_starts:
+                    inner.add(self.bounds[i])
+                i += 1
+        self.bounds = [b for b in self.bounds if b not in bogus and b not in inner]
         # A copy made for a pointer stops at the next address anything points at, code included: an EH table of
         # generated code must not run on into the next function's tables (which code, not data, points at).
-        fine = set(self.fine_bounds) - bogus
+        fine = set(self.fine_bounds) - bogus - inner
         for s in self.prog.sites:
             v = self.prog.u32(s)
             if v is not None and self.sv.region(v) in DATA_REGIONS:
@@ -330,9 +351,18 @@ class Globals(Generator):
         inside = {v for v in fine if self.linker.inside_vft_run(v)}
         self.linker.log('vftable slots pointed at, not cutting the copy: %d' % len(inside))
         self.fine_bounds = sorted(fine - inside)
-        super().build()
-        if self.linker.tls_island:
-            self.one_tls_island()
+        for _ in range(3):
+            super().build()
+            if self.linker.tls_island:
+                self.one_tls_island()
+            # (rule 2: an island a pointer started at a vftable gets its locator slot as well; then once more)
+            late = [i['start'] for i in self.islands if L.level >= 2 and L.locator_before(i['start'])
+                    and self.island_containing(i['start'] - 4) is None]
+            L.vft_islands_without_locator = len(late)
+            if not late:
+                break
+            for a in late:
+                self.add_storage(a - 4)
         return self.islands
 
     def one_tls_island(self):
@@ -445,6 +475,7 @@ class Linker:
             if name and external:
                 self.placed_names_at[a].append(name)
         self.rtti_other = {}             # RTTI records whose placement is not the original's -> the one used instead
+        self.vft_starts, self.vft_extent_at, self.vft_whole, self.vft_owner = set(), {}, {}, {}   # rule 2
         self.tls_template = None         # the original's TLS template [start, end), from its TLS directory
         self.tls_island = None           # ... the part globals.obj provides (plan_tls)
         self.tls_names = {}              # names that resolve into the template -> original address
@@ -737,6 +768,8 @@ class Linker:
         self.vft_runs = sorted((a, a + n) for a, n in extent.items() if n > 4)
         self.vft_run_starts = [r[0] for r in self.vft_runs]
         self.plan_original_rtti(longest)
+        self.vft_stats = self.vft_identity() if self.level >= 2 else {}
+        self.log('vftable identity: %s' % dict(self.vft_stats))
         # A1.4 aliases a name to the object's definition at its address (?DAT_010c1604 -> ??_7FUN_00c3db60, a vftable
         # of 1 slot where the original's has 23: the constructor that stores it by that name made the game call a
         # string). There, as canon() does, the name is the original's bytes instead. The same where the owner is now
@@ -755,13 +788,20 @@ class Linker:
             a = int(r['address'], 16)
             copied = self.rtti_vftables and (a in self.rtti_copy or (
                 a in td_owner and self.descriptor_name_differs(td_owner[a], a)))
-            if a in self.short_vft or self.inside_vft_run(a) or copied:
+            # (rule 2: an alias onto something at a vftable's address that is not a complete copy of it, a literal
+            # whose bytes spell the first slot's address among them, follows the vftable's one storage)
+            stray = a in self.vft_owner and g.aliases[r['name']] not in self.vft_whole[a]
+            if a in self.short_vft or self.inside_vft_run(a) or copied or stray:
                 del g.aliases[r['name']]
-                g.add_named(r['name'], a)
+                if stray and self.vft_owner[a] and a not in self.short_vft:
+                    g.aliases[r['name']] = self.vft_owner[a]
+                else:
+                    g.add_named(r['name'], a)
                 if a in self.short_vft:
                     g.add_storage(a - 4)        # its complete-object locator pointer: RTTI reads vftable[-1]
                 self.realiased += 1
                 self.realiased_rtti += bool(copied)
+                self.realiased_vft = getattr(self, 'realiased_vft', 0) + bool(stray)
         self.false_ends = self.placement_false_ends()
         self.moved_ends = set()          # declared ends of variables plan_layout gives the original's layout
         self.provided_by_globals = {r['name'] for r in self.rows if r['kind'] == 'data' and r['resolution'] in (
@@ -1057,6 +1097,10 @@ class Linker:
         g = self.generator
         if self.tls_island and self.tls_island[0] <= a < self.tls_island[1]:
             # a per-thread variable: its one storage in the original's template (plan_tls)
+            return ('_fnv_data_%08x' % a, 0) if dry else (g.add_storage(a), 0)
+        if a in getattr(self, 'vft_owner', ()):     # a vftable: its one storage with the original's extent
+            if self.vft_owner[a]:
+                return self.vft_owner[a], 0
             return ('_fnv_data_%08x' % a, 0) if dry else (g.add_storage(a), 0)
         if a in self.short_vft:         # every object's copy of this vftable is shorter than the original's
             if dry:
@@ -1450,6 +1494,59 @@ class Linker:
             n += 4
         return n
 
+    def locator_before(self, a):
+        """The complete-object locator the original keeps at slot -1 of a vftable starting at a (a relocated pointer
+        to a record in .rdata whose signature is 0 and whose descriptor and hierarchy fields are relocated, before a
+        pointer into code), or None: a class the original compiled without RTTI, or no vftable."""
+        prog, sv = self.prog, self.sv
+        if (a - 4) not in prog.site_set or a not in prog.site_set:
+            return None
+        col = prog.u32(a - 4)
+        if sv.region(prog.u32(a)) != 'text' or sv.region(col) != 'rdata' or prog.u32(col) != 0:
+            return None
+        return col if (col + 12) in prog.site_set and (col + 16) in prog.site_set else None
+
+    def vft_identity(self):
+        """Rule 2 (vftable identity): one storage per original vftable, with the original's extent.
+
+        The matcher masks relocated fields, so a unit may store anything at a vftable's address: its own static
+        (hkpBvTreeStreamAgent's deleting destructor stores `static void* g_vtblAgent[4]`, 4 of 14 slots, 73 times in
+        one play, W6), a 1-slot vftable of a class the decomp invents (??_7Iface3@@6B@ for hkpEntityListener's 6
+        slots), one name units give four classes (??_7SpawnedBase@@6B@), an alias onto a literal whose bytes spell the
+        first slot's address ("@\\nT"). The launch-57 rule replaced a vftable only where every object's copy was
+        short, and reached references by name, not a unit's references to its own static. Now every vftable start of
+        the original (a class with RTTI: a locator at slot -1; a ??_7 name; a short vftable) has one owner: an object's
+        definition placed there that holds the whole run, else globals.obj's copy of the original's (its locator slot
+        included, Globals.build). The run is measured from the image: relocated pointers into code, up to the next
+        vftable start, never cut at a slot a unit names. Every reference whose original target is such a start binds
+        to the owner unless it already names a complete copy there (canon, unify, bind_static_vftable)."""
+        sv, prog = self.sv, self.prog
+        rtti = {s + 4 for s in prog.sites if sv.region(s) == 'rdata' and self.locator_before(s + 4)}
+        placements = sv.data_placements()
+        named = {a for a, size, name, external, where in placements if name and name.startswith('??_7')}
+        starts = rtti | named | set(self.short_vft)
+        placed = collections.defaultdict(list)
+        for a, size, name, external, where in placements:
+            if a in starts and external and name and not LITERAL.match(name):
+                placed[a].append((size, name))
+        self.vft_starts, self.vft_extent_at, self.vft_whole, self.vft_owner = starts, {}, {}, {}
+        stats = collections.Counter()
+        for a in sorted(starts):
+            n = 0
+            while (a + n) in prog.site_set and sv.region(prog.u32(a + n)) == 'text' and (not n or a + n not in starts):
+                n += 4
+            if n < 4:
+                continue
+            self.vft_extent_at[a] = n
+            whole = sorted((size, name) for size, name in placed[a] if size >= n)
+            owner = whole[-1][1] if whole else self.storage_at.get(a)
+            self.vft_owner[a] = owner
+            self.vft_whole[a] = {name for size, name in whole} | ({owner} if owner else set()) | {'_fnv_data_%08x' % a}
+            stats['vftables of the original'] += 1
+            stats['owned by an object\'s complete copy' if whole else 'owned by the original\'s copy'] += 1
+        stats['of them with RTTI (a locator at slot -1)'] = len(rtti & set(self.vft_owner))
+        return stats
+
     def piece_matches(self, sec, start, end, a):
         if end <= start or end - start > 1 << 20:
             return False
@@ -1562,7 +1659,8 @@ class Linker:
                         self.bind_literal(obj, sec, n, off, typ, si, stats)
                         continue
                     if obj.storage_of(si) not in (2, WEAK_EXTERNAL):     # (a weak external: ??_E, bound like
-                        if obj.storage_of(si) == 3 and self.islands is not None:   # an undefined name)
+                        if obj.storage_of(si) == 3 and not self.bind_static_vftable(obj, sec, n, off, typ, si, stats) \
+                                and self.islands is not None:      # an undefined name)
                             self.bind_static(obj, sec, n, off, typ, si, stats)
                         continue
                     name = obj.name_of(si)
@@ -1613,7 +1711,7 @@ class Linker:
                         if res == a and not self.unify(name, a):
                             stats['bound by name'] += 1
                             continue
-                        if res is None and self.trusted(name, a):
+                        if res is None and self.trusted(name, a) and not self.vft_stray(name, a):
                             stats['trusted by name'] += 1
                             continue
                     c = self.canon(a, code_only=sec.is_code and typ == REL32, dry=True)
@@ -1626,7 +1724,7 @@ class Linker:
                         stats['bound by alias'] += 1
                         continue
                     if (not here and k == 0 and name not in self.defs and name not in self.sv.libdefs
-                            and self.global_addr.get(name) == a):
+                            and self.global_addr.get(name) == a and not self.vft_stray(name, a)):
                         stats['bound by alias'] += 1      # every unit means a by this name: aliases.obj binds it
                         continue
                     obj.redirect[(sec.index, n)] = (obj.ext(target), k)
@@ -1644,10 +1742,37 @@ class Linker:
             return False
         c = self.canon(a, dry=True)
         if c is not None and c[1] == 0 and c[0] != name and (not GENERATED.match(c[0]) or a in self.short_vft
-                                                             or self.inside_vft_run(a)):
+                                                             or self.inside_vft_run(a) or a in self.vft_owner):
             self.unified += 1
             return True
         return False
+
+    def vft_stray(self, name, a):
+        """True when a is the start of an original vftable and name does not name a complete copy of it (rule 2)."""
+        return a in self.vft_owner and name not in self.vft_whole[a]
+
+    def bind_static_vftable(self, obj, sec, n, off, typ, si, stats):
+        """A static of the object standing for an original vftable (rule 2): hkpbvtreestreamagent.obj's
+        `static void* g_vtblAgent[4]`, bstreenode_o2_variant.obj's one-slot _g_vtblShape, _g_vtblSphereRep and
+        _g_vtblMultiSphere. The reference goes to the vftable's one storage, by the image's address at a verified
+        site, else by the unit's map. True when the relocation is taken care of."""
+        t = obj.sym(si)
+        if typ != DIR32 or t is None or t.section <= 0 or t.name == obj.coff.sections[t.section].name \
+                or self.generated_piece(obj, si) or kind_of_section(obj.coff.sections[t.section]) == 'code':
+            return False
+        p, ok = obj.site(sec.index, off)
+        field, = struct.unpack_from('<I', sec.data, off)
+        if ok and p in self.prog.site_set:
+            a, how = (self.prog.u32(p) - field) & 0xffffffff, 'image'
+        else:
+            a, how = obj.umap.get(t.name), 'unit'
+        if a is None or a not in self.vft_owner:
+            return False
+        c = self.canon(a, dry=True)
+        obj.redirect[(sec.index, n)] = (obj.ext(c[0]), c[1])
+        stats['rebound (%s, a static standing for a vftable)' % how] += 1
+        self.rebound[(t.name, c[0])] += 1
+        return True
 
     def bind_secrel(self, obj, sec, n, off, stats):
         """A thread-local access (SECREL: the variable's offset in .tls), by original address. At a verified site the
@@ -2668,6 +2793,9 @@ def main():
         'another placement there' if v else "the original's copy" for v in L.rtti_other.values())
     result['placement ends that are not the original\'s'] = len(L.false_ends)
     result['A1.4 aliases at a short vftable, given the original\'s bytes'] = L.realiased
+    result['vftable identity (rule 2)'] = dict(L.vft_stats, aliases_moved_to_the_one_storage=getattr(L, 'realiased_vft', 0),
+                                               copies_still_without_their_locator=getattr(
+                                                   L, 'vft_islands_without_locator', None))
     if not args.no_link:
         L.log('linking %d objects (%d edited) + %d generated ...' % (len(paths), edited, len(generated) + 1))
         t1 = time.time()
