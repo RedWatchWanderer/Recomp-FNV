@@ -27,6 +27,9 @@ map, globals.obj, code.obj, aliases.obj and the four tools_out records), the ori
 build/units.json (through the fnv_decomp junction). Output: tools/out/image_diff_linkrecords.json in the spec's format
 (addresses, sizes and names only; gitignored) and a short summary on the terminal. Nothing of the game is written.
 
+Requires: Python 3.8 (the 3.8.2 on PATH), standard library only; it imports the repository's tools/coff_lib.py (COFF
+objects) and tools/x86_len.py (instruction lengths). No third-party library is used or needed.
+
 usage: python tools/image_diff/linkrecords.py [--stage 1|2] [--snapshot DIR] [--image EXE] [--units JSON] [--out JSON]
 """
 import argparse

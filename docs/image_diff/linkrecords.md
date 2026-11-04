@@ -10,6 +10,9 @@ python tools/image_diff/linkrecords.py              # stages 1 and 2, writes the
 python tools/image_diff/linkrecords.py --stage 1    # the gate only: the records parsed, their counts
 ```
 
+Requirements: Python 3.8 (the 3.8.2 on PATH), standard library only, plus the repository's `tools/coff_lib.py` and
+`tools/x86_len.py`. Nothing was installed for this check.
+
 ## The method
 
 `tools/link.py` writes down what it believes: where every `globals.obj` island and `code.obj` island came from
