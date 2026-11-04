@@ -20,11 +20,17 @@ What it measures (one key of the JSON each):
                at the original address; the displacement; runs of one displacement (blocks laid out right relative to
                each other); the longest subsequence already in the original's order and the inversions of the order;
                the first function whose displacement differs from its predecessor's and what the relink places in
-               between; the original group against the relink's
+               between; every such break by its cause; the folds; the original group against the relink's
+  eh           the EH pieces of listed functions, per parent: the original's first piece against the relink's
+               (code.obj's island there, else the parent's own funclets in its unit's object)
+  code         the kept set's code side: the relink's code bytes by what the map names there (a listed function,
+               code.obj, a runtime member, an import thunk, another object symbol: what the original does not have)
   islands      code.obj's islands (their _fnv_code_<address> exports) at their original addresses
-  runtime      the runtime library members, the original's against the relink's, and each section's place
+  runtime      the runtime library members, the original's against the relink's (from the libraries, or linked as
+               objects), and each placed section's place
   data         every data symbol with a known original address (globals.obj's names, an object's names through its
-               unit's map, _fnv_data_<address>): at the original address by original section, runs, the first break
+               unit's map, _fnv_data_<address>): at the original address by original section, runs, the first break,
+               the breaks by provider; and the kept set's data side, symbols by provider with and without an address
   fill         the original .text's INT3 fill between pieces: alignment of the next piece (16 bytes or less) or a hole
   relocations  the base relocation sets, both ways, by section
   imports      the import address table slot by slot (DLL order, function order, slot address)
@@ -560,6 +566,57 @@ class Layout:
         return dict(total=sum(causes.values()), by_cause=dict(causes.most_common()), shift_bytes=dict(shift),
                     examples=dict(examples))
 
+    EH_PREFIXES = ('__unwindfunclet$', '__catch$', '__ehhandler$')
+    EH_PARENT = re.compile(r'\.text\$x of (0x[0-9a-f]{8})')
+
+    def eh(self):
+        """The EH pieces of listed functions (the recipe's EH tails and the inventory's other EH pieces), per parent:
+        the original's first piece against the relink's first: code.obj's island at that address when there is one,
+        else the lowest of the parent's own funclets in its unit's object (__unwindfunclet$<parent>$n, __catch$...,
+        __ehhandler$<parent>)."""
+        parent_of = {}
+        for ui, u in enumerate(self.units):
+            for fn in u['functions']:
+                parent_of.setdefault(int(fn['address'], 16), (fn['symbol'], self.unit_object.get(ui, '')))
+        starts = collections.defaultdict(list)
+        for u in self.units:
+            for t in u.get('eh_tails', []):
+                starts[int(t['parent'], 16)].append(int(t['address'], 16))
+        unlisted = 0
+        for it in self.scope['items']:
+            if it['cls'] == 'eh':
+                m = self.EH_PARENT.search(it['provider'])
+                if m:
+                    starts[int(m.group(1), 16)].append(int(it['start'], 16))
+                else:
+                    unlisted += 1
+        funclets = collections.defaultdict(list)
+        for name, va, obj, static, fn in self.syms:
+            for pre in self.EH_PREFIXES:
+                if name.startswith(pre):
+                    parent = re.sub(r'\$\d+$', '', name[len(pre):]) if pre != '__ehhandler$' else name[len(pre):]
+                    funclets[parent].append((va, obj.lower()))
+        rows, how = [], collections.Counter()
+        for p, ss in starts.items():
+            if p not in parent_of:
+                how['parent not listed'] += 1
+                continue
+            sym, objn = parent_of[p]
+            first = min(ss)
+            isl = next((va for va, obj, st in self.by_name.get('_fnv_code_%08x' % first, ())), None)
+            if isl is not None:
+                va = isl
+                how['from code.obj'] += 1
+            else:
+                vas = [va for va, obj in funclets.get(sym, ()) if obj == objn]
+                va = min(vas) if vas else None
+                how['from the parent\'s object' if vas else 'not found'] += 1
+            rows.append((first, va, 0, sym))
+        rows.sort()
+        out = order_measures(rows, None, self.between)
+        out.update(parents=dict(how), eh_pieces_of_unlisted_parents=unlisted)
+        return out
+
     def code_attribution(self):
         """The relink's code groups by what the map names there: a listed function's own symbol, code.obj (islands,
         thunks, trap), a runtime member, an import thunk, or another symbol of an object (EH funclets in .text$x, and
@@ -652,6 +709,7 @@ class Layout:
         data_sections = {s['name'] for s in self.orig.sections if not s['characteristics'] & 0x20}
         rows = collections.defaultdict(list)
         unknown = collections.Counter()
+        kept = collections.Counter()        # the kept set's data side: (relink section, provider, known address?)
         seen = set()
         for name, va, obj, static, fn in self.syms:
             if fn or self.section_of(self.new, va) in (None, '.text'):
@@ -665,6 +723,11 @@ class Layout:
                 a = int(gsyms[name]['address'], 16)
             elif ol in unit_maps and name in unit_maps[ol]:
                 a = unit_maps[ol][name]
+            prov = self.provider('x (%s)' % obj)
+            known = ('with an original address' if a is not None else
+                     'at an original address by construction (a name its map does not list)' if prov == 'globals.obj'
+                     else 'without')
+            kept['%s %s %s' % (self.section_of(self.new, va), prov, known)] += 1
             if a is None:
                 unknown[self.section_of(self.new, va)] += 1
                 continue
@@ -685,14 +748,50 @@ class Layout:
             sized = [(a, va, (one[i + 1][0] - a) if i + 1 < len(one) else 0, lab) for i, (a, va, _, lab) in enumerate(one)]
             m = order_measures(sized, None, self.between)
             m.pop('at_original_bytes')
+            m['breaks_by_provider'] = self.data_breaks(sized)
             out[sec] = m
         out['symbols_without_a_known_original_address'] = dict(unknown)
+        out['kept_data_symbols'] = dict(sorted(kept.items()))
         if self.gmap:
             spans = collections.Counter()
             for isl in self.gmap['islands']:
                 spans[isl['kind']] += int(isl['end'], 16) - int(isl['start'], 16)
             out['globals_obj_islands'] = dict(islands=len(self.gmap['islands']), bytes_by_kind=dict(spans))
         return out
+
+    @staticmethod
+    def provider(label):
+        """globals.obj, code.obj, a runtime member (lib:member or a member linked as an object is not told apart from
+        an object here), or an object, from a data row's label 'name (object)'."""
+        obj = label.rsplit('(', 1)[-1].rstrip(')').lower()
+        if obj in ('globals.obj', 'code.obj'):
+            return obj
+        if ':' in obj:
+            return 'runtime'
+        return 'object'
+
+    def data_breaks(self, rows):
+        """Every change of displacement between two data neighbours (original order), by the providers of the two:
+        out of order, a change of provider (globals.obj's islands against an object's data, say), or the same
+        provider with another gap."""
+        causes = collections.Counter()
+        examples = collections.defaultdict(list)
+        placed = [r for r in rows if r[1] is not None]
+        for (a0, r0, n0, l0), (a1, r1, n1, l1) in zip(placed, placed[1:]):
+            if r1 - a1 == r0 - a0:
+                continue
+            p0, p1 = self.provider(l0), self.provider(l1)
+            if r1 < r0:
+                cause = 'out of order (%s, %s)' % (p0, p1)
+            elif p0 != p1:
+                cause = 'provider change: %s -> %s' % (p0, p1)
+            else:
+                cause = 'same provider (%s), another gap' % p0
+            causes[cause] += 1
+            if len(examples[cause]) < 3:
+                examples[cause].append('%s %s -> %s %s, change %d' % (hx(a0), l0[:60], hx(a1), l1[:60],
+                                                                      (r1 - a1) - (r0 - a0)))
+        return dict(by_cause=dict(causes.most_common()), examples=dict(examples))
 
     # -- fill -------------------------------------------------------------------------------------------------------
     def fill(self, pieces):
@@ -792,7 +891,7 @@ class Layout:
                                      bytes=v['bytes']) for k, v in groups.items()],
                         original_text=[dict(name=n, start=hx(lo), end=hx(hi), bytes=hi - lo) for n, lo, hi in bounds],
                         original_anchors_outside_their_group=stray),
-            functions=self.functions(bounds), code=self.code_attribution(), islands=self.islands_measure(),
+            functions=self.functions(bounds), eh=self.eh(), code=self.code_attribution(), islands=self.islands_measure(),
             runtime=self.runtime(),
             data=self.data(), fill=self.fill(pieces), relocations=self.relocations(), imports=self.imports(),
             resources=self.resources(),
@@ -845,6 +944,9 @@ def summary(r):
                      fn['folds']['listed_addresses_folded'], fn['folds']['original_addresses_listed_by_two_units'],
                      fn['placed_through_another_objects_copy_of_the_name']))
     lines.append('relink code by what the map names (bytes): %s' % r['code']['totals'])
+    e = r['eh']
+    lines.append('EH of listed functions: %d parents (%s), %d at the original address; %d runs, LIS %d, inversions %d'
+                 % (e['listed'], e['parents'], e['at_original_address'], e['runs'], e['lis'], e['inversions']))
     i = r['islands']
     if i:
         lines.append('code islands: %d, %d placed, %d at the original address' % (i['listed'], i['placed'],
@@ -859,6 +961,9 @@ def summary(r):
             lines.append('data %-7s %6d addresses with a known name, %6d at the original address, %5d runs, LIS %d, '
                          'inversions %d' % (sec, d['listed'], d['at_original_address'], d['runs'], d['lis'],
                                             d['inversions']))
+            lines.append('  breaks by provider: %s' % d['breaks_by_provider']['by_cause'])
+    lines.append('kept data symbols (relink section, provider, original address known): %s'
+                 % r['data']['kept_data_symbols'])
     fl = r['fill']
     lines.append('fill: %d bytes between pieces of the original .text (inventory INT3 fill %d): %s; %d holes, %d bytes'
                  % (fl['fill_bytes'], fl['inventory_int3_fill'], fl['by_class'], fl['holes'], fl['hole_bytes']))
