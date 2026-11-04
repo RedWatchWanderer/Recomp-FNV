@@ -61,7 +61,10 @@ note = everything else. Addresses as hex strings, sizes in bytes, nothing copied
 ## Acceptance, the same for every method (on the snapshot)
 1. The four fixed stops report OK at the right extents: `s_TaskletManager` 0x878 bytes; hkpBvTreeStreamAgent's
    vftable 14 slots; one storage at 0x01183fd0 that every descriptor reference reaches; the vftable slots the
-   original's code points at lie inside their vftables (244 of them).
+   original's code points at lie inside their vftables, an interior slot being a distinct address of a relocated
+   field of the original's code strictly inside a vftable run (one that a locator or a `??_7` name starts and that a
+   store of another vftable does not end), with sites counted apart: 16 on the cbecb92 snapshot (`compiled.md`;
+   the earlier "244" was link.py's count of its own boundaries).
 2. The known remaining debts are flagged, which proves the granularity: the 146 vftables with no RTTI locator at
    slot -1 (D), every `_fnv_unreachable` trap where the original has code (D), the 8 missing imports (D).
 3. A calibration that proves the method reads both images right: for a method that can compare code, 0
