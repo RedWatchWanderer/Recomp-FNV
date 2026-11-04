@@ -635,6 +635,17 @@ is sent. Scripts live in `tools/play/`.
 
 Things the link resolves but a boot may still trip on, in rough order of likely impact:
 
+- **A removed section still defines its names to link.exe** (milestone 3, stage 3a's first link, k1). link.exe
+  resolves a name to the first definition it reads, also when that definition sits in an `IMAGE_SCN_LNK_REMOVE`
+  section; it then drops the section, binds every reference to the name to RVA 0 (the image base, 0x00400000) and
+  reports nothing: no unresolved external, no warning. In k1, 17 listed functions another object's removed copy came
+  first for were missing from the map, 14,259 calls and jumps went to the image base and 1,412 base relocations
+  pointed into the headers. `link.py` renames every definition of a removed section (step 5), and since the stage
+  every link passes a gate in `check_exe` (`tools/out/link.json`, `checks`, `rva0`): no base relocation whose target
+  lies in the header page outside the runtime's own (`___ImageBase` in `___tmainCRTStartup`, `_check_managed_app` and
+  `__IsNonwritableInCurrentImage`: 16 in the relink, 10 in the original), and no rel32 call or jump to the image
+  base. A link that fails it exits with status 3; its image must not be run.
+
 - **The hardware check** (launch 11): resolved, launch 14. The adapter check was right; `_stricmp` was `_wcscoll`.
 - **The audio manager** (launch 27): resolved, launch 29 (a function-local static of 1 byte).
 - **Loading the data files** (launches 29-35): resolved, launch 36 (the original's class hierarchies; aliases at

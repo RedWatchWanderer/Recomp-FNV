@@ -3424,6 +3424,7 @@ def check_exe(exe, mapfile, original, removed, tls_names=None):
             placed = {n: a for n, a in tls_names.items() if n in symbols}
             off = sorted(n for n, a in placed.items() if symbols[n][0] - lo != a - olo)
             out['tls'].update(names_checked=len(placed), names_at_another_offset=len(off), examples=off[:5])
+    out['rva0'] = rva0_references(new, symbols)
     for d in ('LOAD_CONFIG', 'RESOURCE', 'BASERELOC', 'TLS', 'DEBUG'):
         out['directory_' + d.lower()] = bool(new.dir(d)[0])
     # A section the kept set removed (IMAGE_SCN_LNK_REMOVE, relocations deleted) must not be in the image: under
@@ -3439,6 +3440,46 @@ def check_exe(exe, mapfile, original, removed, tls_names=None):
     out['removed_code_in_image'] = len(leaked.get('code', []))
     out['removed_sections_checked'] = dict(sections=len(removed), with_symbols=sum(1 for r in removed if r[2]))
     return out
+
+
+def rva0_references(img, symbols):
+    """The gate against stage 3a's first finding: link.exe resolves a name to the first definition it reads, one in an
+    IMAGE_SCN_LNK_REMOVE section too, and binds its references to RVA 0 without a word (k1: 1,428 fixups into the
+    header page, call sites to the image base). Counted in the image: base relocations whose target lies in the
+    header page, apart from the runtime's own (__ImageBase: ___tmainCRTStartup's check of the managed header,
+    __IsNonwritableInCurrentImage; the original has 10), and rel32 calls and jumps whose target is the image base."""
+    base = img.base
+    hdr = int(img.optional_header['size_of_headers'], 16)
+    rva, size = img.dir('BASERELOC')
+    end, sites = rva + size, []
+    while rva < end:
+        page, block = struct.unpack_from('<II', img.data, img.off(rva))
+        if block < 8:
+            break
+        o = img.off(rva) + 8
+        sites += [base + page + (e & 0xfff) for e in struct.unpack_from('<%dH' % ((block - 8) // 2), img.data, o)
+                  if e >> 12 == 3]
+        rva += block
+    where = sorted((a, o) for a, o in symbols.values())
+    starts = [a for a, o in where]
+    runtime, other = [], []
+    for s in sites:
+        v, = struct.unpack_from('<I', img.data, img.off(s - base))
+        if base <= v < base + hdr:
+            i = bisect.bisect_right(starts, s) - 1
+            obj = where[i][1] if i >= 0 else ''
+            (runtime if ':' in obj else other).append('0x%08x -> 0x%08x (%s)' % (s, v, obj))
+    text = next(s for s in img.sections if s['name'] == '.text')
+    lo = base + text['rva']
+    raw = img.data[text['rawptr']:text['rawptr'] + min(text['vsize'], text['rawsize'])]
+    rel = []
+    for pat, n in ((b'[\xe8\xe9]', 1), (b'\x0f[\x80-\x8f]', 2)):
+        for m in re.finditer(pat, raw):
+            i = m.start()
+            if i + n + 4 <= len(raw) and struct.unpack_from('<i', raw, i + n)[0] == base - (lo + i + n + 4):
+                rel.append('0x%08x' % (lo + i))
+    return dict(fixups_into_the_headers_from_runtime_code=len(runtime), fixups_into_the_headers_elsewhere=len(other),
+                rel32_to_the_image_base=len(rel), examples=(other + rel)[:8], ok=not other and not rel)
 
 
 def write_aliases(pairs, path):
@@ -3746,6 +3787,7 @@ def main():
     result['vftable identity (rule 2)'] = dict(L.vft_stats, aliases_moved_to_the_one_storage=getattr(L, 'realiased_vft', 0),
                                                copies_still_without_their_locator=getattr(
                                                    L, 'vft_islands_without_locator', None))
+    gate_failed = False
     if not args.no_link:
         L.log('linking %d objects (%d edited) + %d generated ...' % (len(paths), edited, len(generated) + 1))
         t1 = time.time()
@@ -3758,6 +3800,10 @@ def main():
             result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image,
                                          [L.removed_info[n] for n in sorted(getattr(L, 'removed_nodes', ()))],
                                          L.tls_names)
+            if not result['checks']['rva0']['ok']:      # a gate: the image must not be run
+                gate_failed = True
+                L.log('link.py: GATE FAILED: references to RVA 0 outside the runtime\'s own (a name bound to a removed '
+                      'definition?): %s' % json.dumps(result['checks']['rva0']))
             listed = [(obj.name_of(si), size, os.path.basename(obj.rel).lower())
                       for a, (obj, si, size) in L.code_owner.items()]
             with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:
@@ -3798,7 +3844,7 @@ def main():
     with open(args.report, 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=1)
     L.log(json.dumps(result, indent=1))
-    return 0
+    return 3 if gate_failed else 0
 
 
 if __name__ == '__main__':
