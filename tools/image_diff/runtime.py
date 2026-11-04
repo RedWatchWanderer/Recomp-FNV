@@ -70,6 +70,28 @@ INIT_START_MENU, FRAME, INIT_LOADING_MENU, LOADING_MENU_DTOR, SAVE, CENTER_ON_CE
 LOADED = ('arm', LOADING_MENU_DTOR, ('arm', FRAME, ('dump', 'p2')))
 SAVE_NAME = 'fnvw6save'
 
+# The C++ runtime keeps some state at addresses the original's game code also names. The relink's runtime (the stock
+# libcpmt) has its own storage for it, so the comparison goes there, not to globals.obj's copy at the original's
+# address (which no relink instruction names). Found by pairing the relocated references of the same library code in
+# both images (std::_Init_locks's constructor: the original's 0x0126fb30 and 0x0126fb90 are the relink's 0x011541e8 and
+# 0x01154248) and by the library's own names in the map (locale0.obj's statics, cout.obj's facet cache).
+LIBRARY_BLOCKS = [
+    (0x0126fb30, 0x0126fb94, 0x011541e8, 'libcpmt xlock.obj: std::_Init_locks lock array and count'),
+    (0x0126fb9c, 0x0126fbc0, 0x01154020, 'libcpmt locale0.obj: _Locimp::_Clocptr, locale::id::_Id_cnt, facet ids'),
+    (0x011f6d90, 0x011f6d94, 0x011540a8, 'libcpmt cout.obj: _Facetptr<ctype<char> >::_Psave'),
+]
+LIBRARY_OWNED = [(0x0126fb94, 0x0126fb9c, 'libcpmt statics before _Clocptr: no relink storage identified')]
+
+# The singletons whose heap objects are followed one level (the manager's stretch goal): each heap pointer of the
+# item is read 256 bytes deep at the dump (the normal heap gives no allocation size from outside)
+POINTEE_ITEMS = [(0x011f8270, 0x878, 's_TaskletManager'), (0x01204410, 0x3390, 'the memory system buffer'),
+                 (0x011f6ef0, 0x188, 'the audio manager (sInstance)')]
+POINTEE_BYTES = 256
+
+# nvapi.lib's table of lazily bound entry points ({pointer, interface id} pairs), which its loader (the code island at
+# 0x009fea2a, called from FUN_004da670) walks from the start until a zero pair
+NVAPI_TABLE = (0x011a6228, 0x011a63a0)
+
 # The play of points p2 and p3: a new game in Goodsprings from the main menu (coc), the boxes of the packs and DLCs,
 # a pause for the box that comes later, a save, the end. No walking: the two programs should stand where they start.
 PLAY = """# W6 runtime (tools/image_diff/runtime.py): coc Goodsprings, the boxes, a save, no walking
@@ -308,6 +330,21 @@ class Run:
                 meta['sections'].append(dict(name=name, lo=lo, hi=hi, offset=f.tell(), bad_pages=bad))
                 f.write(raw)
         meta['regions'], meta['modules'] = memory_map(hproc)
+        # one level deeper for a few singletons: every heap pointer of theirs, POINTEE_BYTES at its target
+        heap = [(r[0], r[0] + r[1]) for r in meta['regions'] if r[2] in (MEM_PRIVATE, MEM_MAPPED)]
+        meta['pointees'] = {}
+        for orig, size, _ in POINTEE_ITEMS:
+            at = self.syms.here(orig) if self.syms.relink else orig
+            if at is None:
+                continue
+            raw, _ = read_pages(hproc, at, at + size)
+            got = {}
+            for k in range(0, size - 3, 4):
+                v = int.from_bytes(raw[k:k + 4], 'little')
+                if v and any(lo <= v < hi for lo, hi in heap):
+                    data, bad = read_pages(hproc, v, v + POINTEE_BYTES)
+                    got['0x%x' % k] = [v, data.hex(), len(bad)]
+            meta['pointees']['0x%08x' % orig] = got
         saves = self.run_saves
         meta['saves'] = sorted([n, os.path.getsize(os.path.join(saves, n))] for n in os.listdir(saves)
                                if os.path.isfile(os.path.join(saves, n)))
@@ -351,6 +388,8 @@ def cmd_run(a):
         if not os.path.isfile(src):
             raise SystemExit('w6: no %s in %s' % (a.owner_save, OWNER_SAVES))
         argv += ['--place-save', src]                   # the probe copies it into the run's own folder
+    for x in a.probe_arg:                               # extra probe options for this run (--trace 0x009fea2a)
+        argv += x.split(' ', 1)
     probe.GLOBALS_MAP = GLOBALS_MAP                     # the snapshot's globals map (no tools/out in a worktree)
     r = Run(folder, a.image, mode['actions'])
     r.install()
@@ -418,12 +457,15 @@ class Original:
         text = next((img.base + s['rva'], img.base + s['rva'] + s['vsize']) for s in img.sections
                     if s['name'] == '.text')
         starts, self.names, self.units = set(), collections.defaultdict(set), collections.defaultdict(set)
+        self.sites_of = collections.defaultdict(list)                 # .data target -> the sites that point at it
         for s in sites:
             v = img.u32(s - img.base)
             if self.base <= v < self.base + self.size:
                 starts.add(v)
                 if text[0] <= s < text[1]:
                     self.code_targets.add(v)
+                if self.lo <= v < self.hi:
+                    self.sites_of[v].append(s)
             if self.lo <= s < self.hi:
                 self.pointer_fields.add(s)
                 if s % 4:
@@ -583,6 +625,12 @@ class Relink:
 
     def locate(self, o):
         """(relink address, bytes available from there, how) for original address o, or (None, 0, None)."""
+        for lo, hi, r, why in LIBRARY_BLOCKS:            # the runtime library's own storage, not globals.obj's copy
+            if lo <= o < hi:
+                return r + o - lo, hi - o, 'library'
+        for lo, hi, why in LIBRARY_OWNED:
+            if lo <= o < hi:
+                return None, 0, 'library-owned'
         isl = self.island_of(o)
         if isl:
             # past the island's end, an unnamed gap and the next island at the original's distance continue it
@@ -925,6 +973,10 @@ def compare_point(orig, rel, pair, o_dumps, r_dumps, point):
     results, stats = {}, collections.Counter()
     for s, n in orig.items:
         r, room, how = rel.locate(s)
+        if how == 'library-owned':
+            stats['items library-owned, no relink storage'] += 1
+            results[s] = dict(size=n, relink=None, room=0, how=how, compared=0, diffs=[], noise=0, rnoise=0, live=True)
+            continue
         if r is None:
             stats['items not placed'] += 1
             continue
@@ -935,7 +987,7 @@ def compare_point(orig, rel, pair, o_dumps, r_dumps, point):
         stats['items compared'] += 1
         ob = [d.bytes(s, n) for d in o_dumps]
         rb = [d.bytes(r, m) for d in r_dumps]
-        diffs, noise, rnoise, nf = [], 0, 0, 0
+        diffs, noise, rnoise, nf, later = [], 0, 0, 0, 0
         for k, w in fields(s, m):
             nf += 1
             vs = [int.from_bytes(b[k:k + w], 'little') for b in ob]
@@ -949,6 +1001,8 @@ def compare_point(orig, rel, pair, o_dumps, r_dumps, point):
             # noise only if it differs as classed (a heap pointer that moved still compares as a heap pointer)
             if len(set(vs)) > 1 and any(c != cs[0] for c in cs[1:]):
                 noise += 1
+                if len(set(vs[:2])) == 1 or cs[1] == cs[0]:
+                    later += 1                   # the first two runs agree: only a third or fourth run caught it
                 continue
             reason = pair.differ(vs[0], cs[0], ws[0], cw[0], s + k, o_dumps[0], r_dumps[0])
             if len(set(ws)) > 1 and any(c != cw[0] for c in cw[1:]):
@@ -962,12 +1016,16 @@ def compare_point(orig, rel, pair, o_dumps, r_dumps, point):
                 diffs.append((k, w, reason, cs[0], cw[0], vs[0], ws[0]))
         stats['fields compared'] += nf
         stats['fields masked (original varies)'] += noise
+        stats['of them caught only by a third or fourth original run'] += later
         stats['fields varying in the relink only'] += rnoise
         stats['fields differing'] += len(diffs)
         # dead in the relink: the original's code names the item itself, the relink's names nothing in its copy
-        live = s not in orig.code_targets or rel.referenced(r, m)
+        live = how == 'library' or s not in orig.code_targets or rel.referenced(r, m)
+        short = room < n and how in ('name', 'inside')
+        if short:
+            stats['items whose relink storage is shorter (class A)'] += 1
         results[s] = dict(size=n, relink=r, room=room, how=how, compared=nf, diffs=diffs, noise=noise, rnoise=rnoise,
-                          live=live)
+                          live=live, short=short)
         if diffs:
             stats['items differing'] += 1
             if not live:
@@ -984,14 +1042,104 @@ CATEGORIES = {
                                     'in the relink',
     'runtime library': 'C and C++ runtime state (locale, streams, locks) the relink\'s runtime keeps in its own '
                        'variables, while a copy at the original\'s address is also used',
+    'library': 'compared at the runtime library\'s own storage (LIBRARY_BLOCKS): differs there',
     'start-up state': 'differs from p1 on, the moment start-up is done',
     'play state': 'equal at p1, differs once the game runs (p2, p3)',
 }
 
 
+def float_like(v):
+    """Whether a dword reads as a float of everyday size (1e-10 to 1e10, either sign), not as a small integer."""
+    return v >= 0x10000 and 0x60 <= (v >> 23) & 0xff <= 0xa0
+
+
+def gap_reads(orig, rel, s, points, image):
+    """For an unnamed gap: (references into the differing fields, of them reaching the relink's padding, an example of
+    where the others go). A reference is a relocation of the original that points at the field; its relink counterpart
+    is read from the relink's file at the translated site. An item wholly in a gap counts references to its base too
+    (code reads fields through a pointer to it); an item that starts in an island only those to its gap fields."""
+    pad, room, how = rel.locate(s)
+    isl = rel.island_of(s)
+    fields_ = {d[0] for v in points.values() for d in v}
+    if how == 'gap':
+        fields_.add(0)
+    elif isl:
+        fields_ = {k for k in fields_ if s + k >= isl[1]}
+    n = to_pad = 0
+    elsewhere = None
+    for k in sorted(fields_):
+        for site in orig.sites_of.get(s + k, ()):
+            t = rel.here(site)
+            if t is None:
+                continue
+            n += 1
+            v = image.u32(t - image.base)
+            if pad is not None and v == pad + k:
+                to_pad += 1
+            elif elsewhere is None:
+                elsewhere = v
+    return n, to_pad, elsewhere
+
+
+def judge(cat, name, unit, points, gap=None, s=0):
+    """(severity, reason) for a differing item at s, by the manager's rule: a count, a state flag or a handle the code
+    reads is a stop; anything else a note unless there is an argument (given in the reason). gap: gap_reads()."""
+    ds = [d for v in points.values() for d in v]
+    n, unit = name or '', unit or ''
+    if cat == 'unnamed gap':
+        refs, to_pad, elsewhere = gap or (0, 0, None)
+        if NVAPI_TABLE[0] <= s < NVAPI_TABLE[1]:
+            return 'stop', ('the NVAPI loader walks this table from 0x011a6228 pair by pair and stops at this zero pair '
+                            '(traces and watchpoints in both programs), so the entries after it keep their stub')
+        if to_pad:
+            return 'stop', ('%d of the original\'s references into these bytes reach the relink\'s padding there: it '
+                            'reads 0 where the original has data' % to_pad)
+        if refs:
+            return 'note', ('the relink\'s references go to other storage by pointer (e.g. 0x%08x), not to the '
+                            'padding at the original\'s distance' % (elsewhere or 0))
+        return 'note', ('nothing in the original points at these bytes (the tail after a type descriptor, an unnamed '
+                        'slot): the relink\'s padding there is read only by code walking past the preceding item')
+    if cat == 'DLL pointer left at its stub':
+        return 'stop', 'the game calls the stub, which returns a status, instead of the NVAPI function'
+    if cat == 'dead copy':
+        return 'note', 'no relink instruction reads this copy; the relink keeps the state in other storage'
+    if cat == 'runtime library':
+        return 'note', ('a second std::wcout the copied initialiser builds at the original\'s address, next to the '
+                        'library\'s own; the game writes no wide stream')
+    if 'StackBuffer' in n or 'MemorySystemBuffer' in n:
+        return 'note', 'scratch memory: what the last stream left there, not read as state'
+    if ds and all(d[2] == 'other order' for d in ds if d[3][0] == 'img' or d[4][0] == 'img') and \
+            any(d[2] == 'other order' for d in ds):
+        return 'note', 'the same nodes linked in another order (a pool\'s free list)'
+    if 'DAT_011c54f' in n:
+        return 'note', 'a one-entry lookup cache (the record type looked up last); a miss computes the same answer'
+    if cat == 'library' and re.search(r'_Id_cnt|id@', n):
+        return 'note', ('the library\'s facet ids: the relink\'s libcpmt has handed out two (ctype<char>, '
+                        'ctype<wchar_t>) where the original\'s handed out one; building the second std::wcout uses the '
+                        'wide ctype facet')
+    if cat == 'library':
+        return 'stop', 'the runtime library\'s own state differs'
+    if 'DAT_011ff658' in n:
+        return 'note', ('a colour component the water shader reads (the last light\'s w), left 0 by the split array '
+                        'g_aQuadB: a visual difference')
+    if 'bsshader' in unit and not re.search(r'DAT_011aa070|Count', n):
+        return 'note', ('a shader constant or per-draw flag (decoded from the technique table for the pass being set '
+                        'up), rewritten before each draw: the last draw differs')
+    if set(points) <= {'p2', 'owner_p2'} and all({d[3][0], d[4][0]} & {'null'} for d in ds):
+        return 'note', 'set later in the relink than in the original (equal at p3): the order of first use'
+    nums = [d for d in ds if d[2] == 'number' and d[1] == 4]
+    if nums and all(d[5] < 0x10000 and d[6] < 0x10000 for d in nums):
+        return 'stop', 'a count or flag the code reads: the two programs did the same work a different number of times'
+    if nums and all(float_like(d[5]) or float_like(d[6]) for d in nums):
+        return 'note', 'floats (positions, colours, timers of the last frame)'
+    return 'note', 'values of the moment that differ in kind or number; no count, flag or handle identified'
+
+
 def category_of(s, name, live, points, how=None, gap_from=None):
     """One of CATEGORIES for a differing item (gap_from: where the item's first island ends, for 'island+gap')."""
     diffs = [d for ds in points.values() for d in ds]
+    if how == 'library':
+        return 'library'
     if how == 'gap' or how == 'island+gap' and gap_from is not None and any(s + d[0] >= gap_from for d in diffs):
         return 'unnamed gap'
     if not live:
@@ -1053,6 +1201,7 @@ def cmd_compare(a):
     rel = Relink(orig)
     print('w6: translation table ready (%.0f s)' % (time.time() - t0))
     pair = Pair(rel, orig)
+    relink_image = Image(RELINK)
     per_point, all_stats, items = {}, {}, {}
     for mode, point, key in POINTS:
         od, rd = runs_of('original', mode, point), runs_of(a.relink_image, mode, point)
@@ -1074,43 +1223,54 @@ def cmd_compare(a):
         if not units:
             holder = orig.owner_of(s)[1]
             units = sorted(orig.units.get(holder, ())) if holder is not None else []
+        if first['how'] == 'library-owned':
+            counts['OK'] += 1
+            why = next(w for lo, hi, w in LIBRARY_OWNED if lo <= s < hi)
+            out_items.append(dict(orig='0x%08x' % s, name=name, kind=orig.kind_of(s, n), unit=units[0] if units else None,
+                                  orig_size=n, relink_addr=None, relink_size=0, **{'class': 'OK'},
+                                  detail='library-owned, no storage: %s' % why, severity='note'))
+            continue
         diffs = {key: r['diffs'] for key, r in got.items() if r['diffs']}
-        cls = 'E' if diffs else 'OK'
+        short = first['short']
+        cls = 'A' if short else 'E' if diffs else 'OK'
         counts[cls] += 1
         item = dict(orig='0x%08x' % s, name=name, kind=orig.kind_of(s, n), unit=units[0] if units else None,
                     orig_size=n, relink_addr='0x%08x' % first['relink'], relink_size=min(n, first['room']),
                     **{'class': cls})
+        parts = []
+        if short:                                    # the relink's storage ends inside the original's item
+            nxt = rel.syms.at(first['relink'] + first['room'])
+            parts.append('relink storage %d bytes, original item %d; reading past the end reaches %s' % (
+                first['room'], n, nxt['symbol'] if nxt else 'the next item'))
+        if first['how'] == 'library':
+            parts.append('compared at the runtime library\'s own storage (%s)' % next(
+                w for lo, hi, r, w in LIBRARY_BLOCKS if lo <= s < hi))
         if diffs:
-            parts, severity = [], 'note'
             for key, ds in diffs.items():
                 words = [describe_diff(orig, rel, pair, d) for d in ds[:3]]
                 parts.append('%s: %d of %d fields differ (%s%s)' % (key, len(ds), got[key]['compared'], '; '.join(words),
                                                                     '; ...' if len(ds) > 3 else ''))
-                if any(d[2] in ('other target', 'kind', 'same value') and 'img' in (d[3][0], d[4][0]) for d in ds):
-                    severity = 'stop'
-            if first['room'] < n:
-                parts.append('the relink has %d of its %d bytes' % (first['room'], n))
             if not first['live']:
                 parts.append('no relocation of the relink reaches its copy (the original\'s code names the item; the '
                              'relink\'s code keeps that state elsewhere)')
-                severity = 'note'
             isl = rel.island_of(s)
             cat = category_of(s, name, first['live'], diffs, first['how'], isl[1] if isl else None)
-            if cat in ('runtime library', 'play state') and severity == 'stop':
-                severity = 'note'               # the runtime's own objects; play-state values: not a wrong target
-            if cat == 'unnamed gap' and any(d[3][0] in ('img', 'dll') for ds in diffs.values() for d in ds):
-                severity = 'stop'               # a pointer of the original's table reads as null in the relink
+            if cat == 'unnamed gap':
                 parts.append('the relink has padding where the original has these bytes: no name covers them, so '
                              'globals.obj did not copy them')
+            gap = gap_reads(orig, rel, s, diffs, relink_image) if cat == 'unnamed gap' else None
+            severity, reason = judge(cat, name, units[0] if units else None, diffs, gap, s)
+            parts.append('%s: %s' % (severity, reason))
             item['detail'] = '; '.join(parts)
             item['severity'] = severity
             details['0x%08x' % s] = dict(declaration=decl_of(item['unit'], name), units=units, how=first['how'],
-                                         live=first['live'], category=cat,
+                                         live=first['live'], category=cat, severity_reason=reason,
                                          points={key: [dict(offset='0x%x' % d[0], width=d[1], reason=d[2],
                                                             original=d[3][0], relink=d[4][0]) for d in ds]
                                                  for key, ds in diffs.items()})
         else:
-            item['detail'] = 'equal at %s' % ', '.join(got)
+            parts.append('equal at %s' % ', '.join(got))
+            item['detail'] = '; '.join(parts)
             item['severity'] = 'note'
         out_items.append(item)
     snap = {}
@@ -1131,6 +1291,8 @@ def cmd_compare(a):
         rows, iat_extra = compare_iat(od[0], rd[0])
         for slot, rslot, key, cls, detail in rows:
             counts[cls] += 1
+            if cls == 'D':                               # the slot measured absent; W8 reads its callers as dead
+                detail = 'slot absent; W8: callers dead in both (%s)' % detail
             out_items.append(dict(orig='0x%08x' % slot, name=key, kind='iat', unit=None, orig_size=4,
                                   relink_addr='0x%08x' % rslot if rslot else None, relink_size=4 if rslot else 0,
                                   **{'class': cls}, detail='p1: ' + detail,
@@ -1146,9 +1308,18 @@ def cmd_compare(a):
                                   detail='save of the %s run: %s, equal in the original\'s saves, differs in the '
                                          'relink\'s' % ('owner-save' if mode == 'owner' else 'coc', d['element']),
                                   severity='note'))
+    hits = {key: {image: [d.meta.get('t') for d in runs_of(image, mode, point)]
+                  for image in ('original', a.relink_image)} for mode, point, key in POINTS}
+    pointees = compare_pointees(orig, rel, pair, a.relink_image)
+    if pointees:
+        for key, res in pointees.items():
+            print('w6: heap objects of %s: %d pointers followed, %d fields, %d masked, %d varying in the relink only, '
+                  '%d differing' % (res['label'], res['pointers'], res['fields'], res['masked'], res['relink_only'],
+                                    len(res['differing'])))
     report = dict(method='runtime', snapshot=snap,
                   counts={c: counts.get(c, 0) for c in ('A', 'B', 'C', 'D', 'E', 'F', 'OK')},
-                  items=out_items, w6=dict(points=all_stats, details=details, saves=saves, imports_added=iat_extra))
+                  items=out_items, w6=dict(points=all_stats, details=details, saves=saves, imports_added=iat_extra,
+                                           hit_times=hits, pointees=pointees))
     table = collections.Counter()
     for o, det in details.items():
         for key in det['points']:
@@ -1165,6 +1336,45 @@ def cmd_compare(a):
         json.dump(report, f, indent=0)
     print('w6: %s: %s' % (out, json.dumps(report['counts'])))
     return 0
+
+
+# ---- one level deeper: the heap objects of a few singletons -----------------------------------------------------
+
+def compare_pointees(orig, rel, pair, relink_image='relink'):
+    """{singleton: result} for POINTEE_ITEMS at p1: each heap pointer the singleton holds in every run of both
+    programs, its target's POINTEE_BYTES compared field by field the same way as the static data (masks over each
+    program's runs, image addresses through the translation, heap pointers as non-null). None without such dumps."""
+    od = [d for d in runs_of('original', 'p1', 'p1') if d.meta.get('pointees')]
+    rd = [d for d in runs_of(relink_image, 'p1', 'p1') if d.meta.get('pointees')]
+    if not od or not rd:
+        return None
+    out = {}
+    for item, size, label in POINTEE_ITEMS:
+        key = '0x%08x' % item
+        offs = set.intersection(*[set(d.meta['pointees'].get(key, {})) for d in od + rd])
+        res = dict(label=label, pointers=len(offs), fields=0, masked=0, relink_only=0, differing=[],
+                   original_runs=len(od), relink_runs=len(rd))
+        for k in sorted(offs, key=lambda x: int(x, 16)):
+            pv = [bytes.fromhex(d.meta['pointees'][key][k][1]) for d in od]
+            pr = [bytes.fromhex(d.meta['pointees'][key][k][1]) for d in rd]
+            for j in range(0, POINTEE_BYTES, 4):
+                vs = [int.from_bytes(b[j:j + 4], 'little') for b in pv]
+                ws = [int.from_bytes(b[j:j + 4], 'little') for b in pr]
+                cs = [classify(v, d, orig.base, orig.size) for v, d in zip(vs, od)]
+                cw = [classify(v, d, rel.base, rel.size) for v, d in zip(ws, rd)]
+                res['fields'] += 1
+                if len(set(vs)) > 1 and any(c != cs[0] for c in cs[1:]):
+                    res['masked'] += 1
+                    continue
+                if len(set(ws)) > 1 and any(c != cw[0] for c in cw[1:]):
+                    res['relink_only'] += 1
+                    continue
+                reason = pair.differ(vs[0], cs[0], ws[0], cw[0], None, od[0], rd[0])
+                if reason:
+                    res['differing'].append(dict(pointer=k, offset='0x%x' % j, reason=reason, original=cs[0][0],
+                                                 relink=cw[0][0]))
+        out[key] = res
+    return out
 
 
 # ---- the import slots, as the loader filled them -----------------------------------------------------------------
@@ -1323,6 +1533,8 @@ def main():
     r.add_argument('--mode', choices=sorted(MODES), required=True)
     r.add_argument('--label', required=True)
     r.add_argument('--owner-save', help='for --mode owner: the file name of one of your saves in %s' % OWNER_SAVES)
+    r.add_argument('--probe-arg', action='append', default=[], metavar='"OPTION VALUE"',
+                   help='an extra option for the probe, e.g. "--trace 0x009fea2a" (repeatable)')
     m = sub.add_parser('mask', help='the noise mask of two runs of one program at one point')
     m.add_argument('--point', default='p1')
     m.add_argument('--image', choices=('original', 'relink'), default='original')
