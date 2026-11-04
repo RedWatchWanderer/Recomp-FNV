@@ -21,6 +21,7 @@ must not use lose their relocations. The edits:
   set_flags(sec, flags)            the section header's characteristics
   set_section_name(sec, name)      the section's name (8 bytes at most) and its section symbol's
   set_weak_default(i, symbol)      a weak external's default (the symbol its aux record names: ??_E's ??_G)
+  set_value(i, value)              a symbol's value (its offset in its section)
 
 Section contents and relocation tables stay where they are (a deleted relocation shortens the table in place; a
 table that grows is copied, with its additions, to just before the symbol table); the symbol table is rewritten with
@@ -264,6 +265,11 @@ class CoffEdit:
         if storage != 105 or not naux:
             raise ValueError('%s: symbol %d is not a weak external' % (self.name, i))
         struct.pack_into('<I', self.data, self.symptr + (i + 1) * SYM_SIZE, symbol)
+        self.changed = True
+
+    def set_value(self, i, value):
+        """A symbol's value: for a definition, its offset in its section."""
+        struct.pack_into('<I', self.data, self.symptr + i * SYM_SIZE + 8, value & 0xffffffff)
         self.changed = True
 
     def set_section_name(self, sec, name):

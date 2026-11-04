@@ -90,6 +90,7 @@ WEAK_EXTERNAL, SEARCH_ALIAS = 105, 3
 SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
 SCN_MEM_WRITE = 0x80000000                      # IMAGE_SCN_MEM_WRITE: a writable section
 SCN_ALIGN_MASK, SCN_ALIGN_1 = 0x00F00000, 0x00100000    # IMAGE_SCN_ALIGN_*: the field, and 1-byte alignment
+REMOVED_VALUE = 0x7fff0000      # a removed section's symbols' value: the map lists them past the image (Obj.write)
 WINMAIN = '_WinMain@16'
 # The original's /OPT: it was linked with /DEBUG and no /OPT (its CodeView record), so link.exe's defaults for /DEBUG,
 # /OPT:NOREF,NOICF: it pruned nothing (every listed function is in it, 2,799 that nothing reaches) and folded nothing
@@ -294,6 +295,15 @@ class Obj:
             # discarded they pad nothing (an emptied 8-aligned group moved _tls_end from 0x2c4 to 0x2c8)
             flags = self.coff.sections[sec].flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1
             ed.set_flags(sec, flags | (coff_lib.IMAGE_SCN_LNK_REMOVE if sec in self.remove else 0))
+        # link.exe lists a removed section's symbols in the map at section 0 with their offsets for addresses, so
+        # that a tool reading the map finds them on the image's first page (0x00400000 + offset: the image base,
+        # which start-up code addresses, became "__unwindfunclet$?xlen@Value31@@SAXXZ$0" for the static checks);
+        # their values go past the image (the section is not in it: nothing reads them). Only definitions: a symbol
+        # step 1 made a reference keeps value 0 (an undefined external with a value is a COMMON definition)
+        for s in self.coff.symbols.values():
+            if s.storage in (2, 3) and s.index not in self.undefine and self.section_of(s.index) in self.remove \
+                    and s.name != self.coff.sections[s.section].name:
+                ed.set_value(s.index, REMOVED_VALUE)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         ed.write(path)
 
@@ -675,19 +685,22 @@ class Linker:
         # first, so the first copy it saw, the one every caller got, was the game's. Given to the library, such a name
         # pulled the member that defines it (libcmt's _bessel_.obj for __real@4000000000000000, libcpmt's wlocale.obj
         # for "true", undname.obj for ""), whole under /OPT:NOREF, and the members those pull in turn (stage 3a: 65
-        # the original does not have). So the objects keep their copies, the kept set one of them: always for a
-        # literal or float constant (named by its bytes), and for other data or code where no member of the original
-        # defines the name either; vftables, throw infos and RTTI records of runtime classes the original took from
-        # its runtime members stay the library's (rules 2 and 3 bind them by address).
+        # the original does not have). So the objects keep their copies, the kept set one of them: a literal or float
+        # constant (named by its bytes) unless the original's runtime code reads it, or reads at an address the units
+        # bind it to (one item for both: the units' __real@00000000 at 0x01011d78 is where __crtLCMapStringA_stat
+        # reads L"", the same four zero bytes), and other data or code where no member of the original defines the
+        # name either; vftables, throw infos and RTTI records of runtime classes the original took from its runtime
+        # members stay the library's (rules 2 and 3 bind them by address).
         lib_data_names = {name for a, size, name, member in sv.lib_data if name}
+        lib_data_addrs = {a for a, size, name, member in sv.lib_data}
 
         def game_copy(name, ds):
             if not all(o.coff.sections[s.section].is_comdat and o.coff.sections[s.section].comdat_selection not in
-                       (1, 5) for o, s in ds) or name in self.game_named:
+                       (1, 5) for o, s in ds) or name in self.game_named or name in lib_data_names or \
+                    any(x in lib_data_addrs for x in sv.raddr.get(name, ())):
                 return False
-            return bool(LITERAL.match(name)) or (name not in lib_data_names and not name.startswith('??_R')
-                                                 and not any(member_names[m] & in_image
-                                                             for m, sel in lib_defs.get(name, ())))
+            return bool(LITERAL.match(name)) or (not name.startswith('??_R') and not any(
+                member_names[m] & in_image for m, sel in lib_defs.get(name, ())))
         for name, ds in sorted(groups.items()):
             # the runtime owns its names unless a unit lists the function at a game address
             lib_code = name in runtime and not any(
@@ -830,6 +843,23 @@ class Linker:
             if name and name in sv.libdefs:
                 self.lib_data_at.setdefault(a, name)
                 self.addr_of_name.setdefault(name, a)
+        # ... and a runtime variable of its own (no COMDAT) that a unit's map places at an original address: the game's
+        # inline code reaches it there, not through runtime code A1.3 placed (locale0.obj's .bss counter
+        # std::locale::id::_Id_cnt at 0x0126fba0, which use_facet's inline copies in blk_00ac0000_od_ob1_variant.obj
+        # increment under another name: two counters of facet ids once that unit's listed functions were all kept)
+        if self.level >= 1:
+            strict = {n for n, ds in runtime_definitions(self.args.msvc_root)[0].items()
+                      if ds and all(sel == 0 for m, sel in ds)}
+            owned = set()
+            for u in self.units:
+                for name, v in u['symbols'].items():
+                    a = int(v, 16)
+                    if name in strict and sv.libdefs.get(name) in ('libcmt.lib', 'libcpmt.lib') and \
+                            sv.region(a) in ('data', 'bss') and a not in self.lib_data_at:
+                        self.lib_data_at[a] = name
+                        self.addr_of_name.setdefault(name, a)
+                        owned.add('%s %s' % (hx(a), name))
+            self.log('runtime variables a unit places, the runtime\'s own: %s' % sorted(owned))
         # ... and the runtime's thread-local storage, placed by the original's TLS directory (plan_tls). libcmt's
         # tlssup.obj defines the template's first byte (_tls_start: .tls offset 0), the byte after its end (_tls_end)
         # and the index the loader writes for the executable (_tls_index). No runtime code addresses them, so A1.3 did
@@ -2019,11 +2049,24 @@ class Linker:
                         at = self.def_address(obj, si)
                         if self.generated_piece(obj, si) and name not in obj.listed:
                             # code or EH/throw data of this object: kept only where it is what the original has
-                            # there; else the original's (the throw info of a type whose bases the decomp omits)
+                            # there; else the original's (the throw info of a type whose bases the decomp omits).
+                            # Code verified at an address a listed function owns is a copy: one storage per address,
+                            # the listed function's (stage 3a: tesobject_ob1_variant.obj's inline copy constructors
+                            # of ios_base::failure and runtime_error, byte for byte the listed 0x00aca390 and
+                            # 0x00aca270, came in with its throw info once every listed function was kept)
+                            own = self.code_owner.get(a)
+                            copy = obj.coff.sections[obj.section_of(si)].is_code and own is not None and \
+                                (own[0] is not obj or own[1] != si)
                             if obj.site(obj.section_of(si), obj.sym(si).value) == (a, True) and not self.unify(name, a):
-                                stats['bound here'] += 1
-                                continue
+                                if not copy:
+                                    stats['bound here'] += 1
+                                    continue
+                                stats['a copy of a listed function: bound to the listed function'] += 1
                         elif at == a and not self.unify(name, a):
+                            if how == 'image' and self.short_of_item(name, a):
+                                obj.redirect[(sec.index, n)] = (obj.ext('_fnv_data_%08x' % a), 0)
+                                stats["rebound (image, read-only data shorter than the original's item)"] += 1
+                                continue
                             stats['bound here'] += 1
                             continue
                         elif at is None and kind_of_section(coff.sections[obj.section_of(si)]) != 'code':
@@ -2032,6 +2075,10 @@ class Linker:
                     else:
                         res = self.addr_of_name.get(name)
                         if res == a and not self.unify(name, a):
+                            if how == 'image' and self.short_of_item(name, a):
+                                obj.redirect[(sec.index, n)] = (obj.ext('_fnv_data_%08x' % a), 0)
+                                stats["rebound (image, read-only data shorter than the original's item)"] += 1
+                                continue
                             stats['bound by name'] += 1
                             continue
                         if res is None and self.trusted(name, a) and not self.vft_stray(name, a) and \
@@ -2058,6 +2105,30 @@ class Linker:
                     self.rebound[(name, target)] += 1
         stats['of which one variable under two names'] = self.unified
         return stats
+
+    def short_of_item(self, name, a):
+        """True when name's one definition is read-only data of an object, at original address a, shorter than the
+        original's item there (to the next item the original's data starts), and nothing else of that item is placed:
+        a reference bound there reads past it (blk_00e40000_o2_rtm_variant.obj's `const float DAT_010ec990`, 4 bytes
+        of the original's 0x50 its listed functions index, reached once every listed function was kept). The
+        reference takes the original's copy of the whole item instead, and the definition's end is no end of it."""
+        ds = self.defs.get(name) or ()
+        if len(ds) != 1 or self.sv.region(a) not in ('rdata', 'const') or a in self.vft_owner:
+            return False
+        obj, si = ds[0]
+        s = obj.sym(si)
+        if s is None or s.section <= 0 or LITERAL.match(name) or name.startswith('??_'):
+            return False
+        sec = obj.coff.sections[s.section]
+        if kind_of_section(sec) == 'code':
+            return False
+        nxt = min([t.value for t in sec.symbols if t.value > s.value] or [len(sec.data or b'')])
+        i = bisect.bisect_right(self.item_starts, a)
+        item_end = self.item_starts[i] if i < len(self.item_starts) else None
+        if item_end is None or item_end - a <= nxt - s.value:
+            return False
+        self.moved_ends.add(a + nxt - s.value)
+        return True
 
     def unify(self, name, a):
         """True when data address a has another owner than name: two objects define one variable of the original
