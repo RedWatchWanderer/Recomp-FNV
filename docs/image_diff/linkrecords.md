@@ -58,7 +58,9 @@ cost most of stage 2's iterations, which is worth knowing for the other methods:
 
 The universe is every record item (globals.obj names, code.obj items, listed functions, kept object items, IAT slots,
 initialiser slots, TLS variables, vftables, RTTI records, descriptors) plus every address a pointer of a translated
-storage reaches: 171,890 items, one per original address, OK items included.
+storage reaches: 171,890 items, one per original address, OK items included. A finding about a pointer belongs to the
+item that owns the original target, keyed by that item's start: a slot the original's code points at inside a vftable
+(0x010c4660) is reported under its vftable (0x010c45cc), so merging on `orig` finds no W4 row at the slot itself.
 
 ## Stage 1: the records parsed (the gate)
 
@@ -97,11 +99,15 @@ no longer imports. `rtti_worklist.json` was made on another link (`pre_rtti_a`):
      code points at inside vftable runs are covered, none cut.
    - **hkpBvTreeStreamAgent's vftable (0x010ce838) is not OK.** Its copy is right (island 0x010ce838..0x010ce9f4, 56 bytes =
      the original's 14 slots), but the item is flagged twice:
-     - *B stop*: of the two listed functions that store this vftable, `FUN_00d2def0` stores the copy, while
-       `FUN_00d2eae0` (0x00d2eae5) still stores the decomp's `static void* g_vtblAgent[4]`, kept in its object: 4 slots,
-       then an unrelated function pointer, then 0. Launch 57's rule fixed the references bound by address; a static that
-       an object defines at an address of the original's read-only data keeps its own definition (pattern P1 below).
-       Agents built through `FUN_00d2eae0` would now call an unrelated function at slot 4, not address 0.
+     - *B stop*: two listed functions store this vftable into `this`. `FUN_00d2def0` (original 0x00d2df13, relink
+       0x00b672a3) stores the copy (relink 0x0105d468). `FUN_00d2eae0` (original 0x00d2eae3 `mov dword ptr [esi],
+       0x010ce838`, relink 0x00b67723 `mov dword ptr [esi], 0x00fba400`) still stores, by its bytes, the decomp's
+       `static void* g_vtblAgent[4]` kept in its object: 4 slots, then an unrelated function pointer, then 0. Launch 57's
+       rule fixed the references bound by address; a static an object defines at an address of the original's
+       read-only data keeps its own definition (pattern P1 below). The function's start (`push esi; mov esi, ecx;` the
+       store; a call) fits a constructor's or a destructor's entry; either way, a virtual call on the object after
+       that store reaches an unrelated function at slot 4, not the original's. One breakpoint at relink 0x00b67723
+       shows whether the game runs it.
      - *D note*: slot -1 of the copy is the island's zero padding (the island starts at the vftable), not the original's
        locator 0x011328c4, which has no storage at all.
 2. **The known debts**, flagged D, severity debt:
@@ -146,8 +152,8 @@ copied here); the storage findings name the copies and the verified references t
 
 | pattern | class | items (original address) |
 |---|---|---|
-| P1 static or COMDAT variable at a read-only address keeps the decomp's bytes | B, C | 0x01015f5c, 0x010231d8, 0x010ce838 |
-| P2 vftable reached as a literal or a scalar | C | 0x0102e46c, 0x010701c4 |
+| P1 static variable at a read-only address keeps the decomp's bytes | B | 0x01015f5c, 0x010ce838 |
+| P2 a literal or a scalar standing for other data | C | 0x0102e46c, 0x010701c4, 0x010231d8 |
 | P3 vftable several objects emit, some with other slots | B, C | 0x0102f13c, 0x004534f0, 0x010d7bb8, 0x01030b0c, 0x01030bf4, 0x01066c5c |
 | P4 pointer bound inside a neighbour's storage | B, C | 0x010c92f0, 0x010cb448, 0x01201100 |
 | P5 another class's type descriptor | B, C | 0x01183a1c, 0x01186a18, 0x011861dc, 0x011a11fc |
@@ -156,30 +162,31 @@ copied here); the storage findings name the copies and the verified references t
 | P8 pointer to another, not identical function | C | 0x0045cec0 |
 
 A hypothesis for the manager, not a finding: launch 62's crash while walking, never seen again under a debugger, could
-be a P1 or P3 vftable on a path the later runs did not take (0x010ce838's second constructor now calls an unrelated
-function at slot 4 instead of address 0).
+be a P1 or P3 vftable on a path the later runs did not take (0x010ce838's second store, above).
 
-**P1 (B): a static or COMDAT variable at the original's read-only address keeps the decomp's bytes.** `plan_layout`
-gives the original's bytes to *external* definitions at read-only addresses only; a static of the object, or a COMDAT
-variable there, keeps what the decomp declares.
-- *Worked example (class B)*: 0x01015f5c holds −FLT_MAX (`?DAT_01015f5c@@3MA`). Three fields of the listed
-  `PathBounds69B` function at 0x0069be00 reach a zero item an object keeps after `?DAT_01014458@fnv_00411ea0@@3HA` (by
-  its place, a static of that object); the other 147 fields reach the island copy.
-- Also 0x010231d8, the double 256.0 (class C in the JSON: the storage check outranks the pointer check). Eleven fields in
-  listed functions (`EngageProc::UpdateEngagement`, `xActor`) reach a storage holding 200.0, which a unit's
-  `?DAT_010231d8@@3NA` places at the original's address and which shares the literal `__real@4069000000000000`. This is
-  the docs' "200.0 for 256.0" case, at sites the literal rule does not reach. And 0x010ce838 (acceptance 1): by its
-  bytes, the decomp's `static void* g_vtblAgent[4]`.
-- *Rule*: a static or COMDAT variable an object defines at an original read-only address keeps its definition only with
+**P1 (B): a static variable at the original's read-only address keeps the decomp's bytes.** `plan_layout` gives the
+original's bytes to *external* definitions at read-only addresses; its static and external-COMDAT loops take only
+addresses of the original's `.data` and `.bss`, so a static there keeps what the decomp declares.
+- *Worked example*: 0x01015f5c holds −FLT_MAX (`?DAT_01015f5c@@3MA`). Three fields of the listed `PathBounds69B`
+  function at 0x0069be00 reach a zero item an object keeps after `?DAT_01014458@fnv_00411ea0@@3HA` (by its place, a
+  static of that object); the other 147 fields reach the island copy.
+- Also 0x010ce838 (acceptance 1): by its bytes, the decomp's `static void* g_vtblAgent[4]`.
+- *Rule*: a static (or COMDAT variable) an object defines at an original read-only address keeps its definition only with
   the original's bytes over the original's item; otherwise its references go to the original's copy, as for externals.
 
-**P2 (C): a vftable reached as a literal or a scalar.** The launch 1-4 pattern, through names the literal rule does not
+**P2 (C): a literal or a scalar standing for other data.** The launch 1-4 class, through names the literal rule does not
 match.
 - *Worked example*: `??0FUN_00540b00_Class@@QAE@GG@Z` stores the 3-character string `"@\nT"` (the original's slot 0
   address as text, from a decomp name `?$SG6448@@3HA`) where the original stores the vftable at 0x0102e46c.
 - Also 0x010701c4, 18 slots, stored as `int ?DAT_010701c4@@3HA` (`"@\nr"`).
-- *Rule*: treat `?$SG<n>@...` like `$SG<n>` in `LITERAL`; and any placement at an address where the original has a
-  vftable (a locator before it, code pointers in it) is a vftable, whatever its name or declared type.
+- Also 0x010231d8, the double 256.0: eleven fields in listed functions (`EngageProc::UpdateEngagement`, `xActor`) read
+  200.0 (the docs' "200.0 for 256.0" case). `?DAT_010231d8@@3NA` is a globals.obj `/ALTERNATENAME` onto the literal
+  `__real@4069000000000000` (200.0), which a unit's map places at 0x010231d8. The literal rule binds references that
+  name a literal; these name the alias. The other 13 fields reach the island copy.
+- *Rule*: treat `?$SG<n>@...` like `$SG<n>` in `LITERAL`. An alias (`/ALTERNATENAME`, weak external) whose target is a
+  literal names the original's copy unless the literal holds the original's bytes at the alias's address, as A1.4
+  aliases at short vftables and copied RTTI already do. Any placement at an address where the original has a vftable
+  (a locator before it, code pointers in it) is a vftable, whatever its name or declared type.
 
 **P3 (B/C): a vftable several objects emit, all referenced, some with other slots.** The short-vftable rule replaces a
 vftable only when *every* object's copy is shorter than the original's, and `unify()` does not unify references onto a
