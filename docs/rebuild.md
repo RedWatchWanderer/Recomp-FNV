@@ -2,20 +2,22 @@
 
 > **Draft for milestone 4 ("shareable"), not yet reviewed by the owner.** It describes how someone with their own
 > legal copy of the game repeats this project's rebuild: from the decompilation's sources, through the project's link
-> recipe, to an executable that boots and plays. It is written for a reader who has never seen this repository.
+> recipe, to an executable that boots and plays. It is written for a reader who has never seen this repository. It
+> was followed once from scratch, by the kit trial of 2026-11-04 (`docs/kit_trial_2026-11-04.md`), and corrected from
+> what that trial found.
 
 **How to read the marks.** A statement with no mark was checked for this revision: read in the code, the `--help` or
-the files named, measured in the project's snapshot, or seen in a tool's version banner. `[unverified: <where>]` marks
-a statement taken from that document, or from the first draft's own runs, and not re-checked; most results of earlier
-runs are of this kind, because writing this revision ran no link and no game. `[not measured]` marks something its
-source says nobody measured.
+the files named, measured in the project's snapshot, seen in a tool's version banner, or measured by the kit trial,
+which ran every step of section 3 from a fresh clone, in another folder and on another drive of the project's
+machine. `[unverified: <where>]` marks a statement taken from that document, or from earlier runs, and not re-checked.
+`[not measured]` marks something its source says nobody measured.
 
 ## 0. Where this stands
 
 | | |
 |---|---|
 | Works | The rebuild links with no unresolved symbol [unverified: `docs/link.md`]. It boots to the main menu, starts a new game in Goodsprings, walks among the town's actors, saves, quits with exit code 0, and loads that save after a relaunch, all without a debugger [unverified: `docs/plan.md`; `docs/link.md`, launches 42-73]; after link rules 1-7 the same
-sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. |
+sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. The kit trial, following this document from a fresh clone, rebuilt the project's current relink byte for byte apart from the link's time stamp, and booted it, played the Goodsprings test, saved, and loaded that save, each run ending with exit code 0 and your files as they were; without Ghidra it rebuilt another relink, which booted, played and saved the same way (section 3, step 6). |
 | Does not work yet | Not byte-identical to your executable (milestone 3), so nothing is at its original address. One crash while walking in five runs without a debugger (launch 62), not seen in 12 walks since link rules 1 and 2 (section 7). The snapshot's relink wrote extra change records into every save and had seven casts testing the wrong class; link rules 1 and 3 fixed both (section 7). Part of the program still comes from your own executable at link time (the debt, section 1). |
 | For whom | Someone with Fallout: New Vegas 1.4.0.525 on Windows who wants the plain game rebuilt from source, to study the engine or to build changes on. Not for playing. Nothing here changes the game yet: spellcasting (Track B) comes later, as patches on top of this. |
 
