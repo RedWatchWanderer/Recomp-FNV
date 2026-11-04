@@ -150,6 +150,11 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       wrong is `tools/out/rtti_worklist.json`), aliases at copied descriptors. `docs/link.md` has the launches, the
       debt and the hazards, findings §14 the lessons. Not yet: loading a save and starting a game (the milestone list
       above names a save too), and runs outside the debugger (the game asks `IsDebuggerPresent`).
+- [ ] **Milestone 2, part 2 (plays)**: the milestone list defines milestone 2 as the menu plus a save, and the item
+      above covered the menu only. Done when the relink runs with no debugger attached, starts a new game, reaches an
+      exterior cell with actors and physics (Goodsprings) and plays there, writes a save, and loads that save after a
+      relaunch through the Load menu; the same sequence on your original image, compared; all on your installed data,
+      nothing copied, nothing shipped, your settings and saves exactly as they were.
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.

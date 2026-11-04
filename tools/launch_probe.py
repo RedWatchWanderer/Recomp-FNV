@@ -39,10 +39,21 @@ over: no Direct3D, no steam_api, nothing of the game runs (45 s measured). So fo
 outside `.text` the probe runs a copy that differs only in the header's entry point, set to the real one (--entry,
 default 0x00ecc4db, findings section 11): <image>_oep.exe next to the image, outside the repository, made once.
 
-The game writes your settings (Documents\\My Games\\FalloutNV\\*.ini) and can start other programs (its launcher). A
-relink with a bug could write wrong settings, so every .ini there is copied to --backup-dir/<time>/ (by default under
-C:/fnv-toolchain/link/prefs_backup) before the run and the report names any that changed; a game program (an .exe of
-the game folder) that the run started is closed at the end and named in the report.
+Without a debugger (--no-debugger) the game starts as a double-click starts it, with nothing armed: the run records
+whether the process is alive at the end, its exit code, and the class and title of its windows. --play SCRIPT drives
+the game with keys and mouse moves to its window and takes pictures of it, in either mode (tools/game_input.py has the
+steps; a key is sent only while the game's window is the foreground window).
+
+Your files. The game writes your settings (Documents\\My Games\\FalloutNV\\*.ini, RendererInfo.txt), its saves, and can
+start other programs (its launcher); a relink with a bug could write anything there. So every run backs up that folder
+and %LOCALAPPDATA%\\FalloutNV (plugins.txt) to --backup-dir/<time>/ (by default under C:/fnv-toolchain/link/prefs_backup),
+keeps one verified copy of your Saves folder in C:/fnv-toolchain/link/owner_saves (copying only what changed since), and
+points the game's saves at a folder of the run's own: sLocalSavePath in Fallout.ini and FalloutPrefs.ini becomes a
+relative path to C:/fnv-toolchain/link/saves/<time>/ (or --saves) for the run. The game then never opens your Saves
+folder, which OneDrive and Steam Cloud may sync. After the run everything it changed in those folders is put back from
+the copies (the changed versions are kept in --backup-dir/<time>/after/) and checked against the digests taken before;
+a game program (an .exe of the game folder) the run started is closed and named in the report. A probe killed before
+that leaves --backup-dir/pending.json, and the next run refuses to start until --restore has put things back.
 
 usage: python tools/launch_probe.py [--exe C:/fnv-toolchain/link/FalloutNV_relink.exe]
            [--game "E:/SteamLibrary/steamapps/common/Fallout New Vegas"] [--seconds 90]
@@ -188,6 +199,8 @@ k32.FlushInstructionCache.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_
 k32.CloseHandle.argtypes = [wt.HANDLE]
 BREAK_DEFAULT = ['__invoke_watson', '__amsg_exit', '_abort', '___crtExitProcess']
 k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
 k32.CreateProcessW.argtypes = [wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wt.BOOL, wt.DWORD,
                                ctypes.c_void_p, wt.LPCWSTR, ctypes.POINTER(STARTUPINFO),
                                ctypes.POINTER(PROCESS_INFORMATION)]
@@ -201,14 +214,170 @@ def prefs_folder():
     return os.path.join(buf.value, 'My Games', 'FalloutNV')
 
 
-def prefs_digest(folder):
-    out = {}
+def local_appdata_folder():
+    """%LOCALAPPDATA%\\FalloutNV (plugins.txt), where Windows says it is."""
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x1c, None, 0, buf) != 0:     # CSIDL_LOCAL_APPDATA
+        return None
+    return os.path.join(buf.value, 'FalloutNV')
+
+
+OWNER_SAVES_COPY = 'C:/fnv-toolchain/link/owner_saves'      # one verified copy of your Saves folder
+RUN_SAVES = 'C:/fnv-toolchain/link/saves'                   # each run's own save folder
+SHOTS = 'C:/fnv-toolchain/link/shots'
+
+
+def tree(folder, skip=()):
+    """[{path under folder: [size, modification time in ns, read-only/hidden/system bits, sha256]}, [its folders]],
+    top-level folders in skip left out (lists, so that it reads back from JSON as it was). The attribute bits count:
+    a Fallout.ini kept read-only (to stop the launcher rewriting it) must come back read-only."""
+    files, dirs = {}, []
     if folder and os.path.isdir(folder):
-        for name in sorted(os.listdir(folder)):
-            if name.lower().endswith('.ini'):
-                with open(os.path.join(folder, name), 'rb') as f:
-                    out[name] = hashlib.sha256(f.read()).hexdigest()
-    return out
+        for d, sub, names in os.walk(folder):
+            rel = os.path.relpath(d, folder)
+            if rel == '.':
+                sub[:] = [s for s in sub if s not in skip]
+            else:
+                dirs.append(rel)
+            for n in names:
+                p = os.path.join(d, n)
+                st = os.stat(p)
+                with open(p, 'rb') as f:
+                    files[os.path.normpath(os.path.join(rel, n))] = [
+                        st.st_size, st.st_mtime_ns, getattr(st, 'st_file_attributes', 0) & 0x7,
+                        hashlib.sha256(f.read()).hexdigest()]
+    return [files, sorted(dirs)]
+
+
+def remove_file(path):
+    """Delete a file even when it is read-only."""
+    os.chmod(path, 0o666)
+    os.remove(path)
+
+
+def copy_checked(folder, files, to, only_changed=False):
+    """files (of tree(folder)) copied under to with their times, the copies checked against the digests; only_changed
+    leaves a copy that already matches alone (your Saves folder: 515 MB, copied once)."""
+    have = tree(to)[0] if only_changed else {}
+    todo = [rel for rel in files if have.get(rel) != files[rel]]
+    for rel in todo:
+        dst = os.path.join(to, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.exists(dst):
+            remove_file(dst)
+        shutil.copy2(os.path.join(folder, rel), dst)
+    got = tree(to)[0] if todo or not only_changed else have
+    bad = [rel for rel in files if got.get(rel) != files[rel]]
+    if bad:
+        raise SystemExit('the copy of %s in %s does not match: %s' % (folder, to, ', '.join(bad[:5])))
+    return len(todo)
+
+
+def put_back(folder, before, source, keep, skip=()):
+    """folder as it was before the run: a file the run changed or deleted comes back from source (the copy made before
+    it), a file it made or changed goes to keep (for a look; outside the repository), a folder it made is removed.
+    Returns (restored, moved, equal): equal when folder now matches the digests of before."""
+    files0, dirs0 = before
+    files1, dirs1 = tree(folder, skip)
+    restored, moved = [], []
+    for rel in sorted(set(files0) | set(files1)):
+        if files0.get(rel) == files1.get(rel):
+            continue
+        p = os.path.join(folder, rel)
+        if rel in files1:
+            dst = os.path.join(keep, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.exists(dst):
+                remove_file(dst)
+            shutil.move(p, dst)                     # a read-only file moves too
+            moved.append(rel)
+        if rel in files0:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            shutil.copy2(os.path.join(source, rel), p)    # with its times and its read-only bit
+            restored.append(rel)
+    for d in sorted(set(dirs1) - set(dirs0), key=len, reverse=True):
+        try:
+            os.rmdir(os.path.join(folder, d))
+        except OSError:
+            pass
+    return restored, moved, tree(folder, skip) == [files0, sorted(dirs0)]
+
+
+class OwnerFiles:
+    """Your settings and saves before a run, and putting them back after it (or after an interrupted run, from
+    pending.json). Three folders: Documents\\My Games\\FalloutNV without its Saves folder (the INIs, RendererInfo.txt),
+    backed up per run; its Saves folder, copied once to OWNER_SAVES_COPY and kept in step; %LOCALAPPDATA%\\FalloutNV."""
+
+    def __init__(self, backup_dir, stamp, run_saves):
+        prefs = prefs_folder()
+        self.pending = os.path.join(backup_dir, 'pending.json')
+        self.backup = os.path.join(backup_dir, stamp)
+        self.areas = []
+        for name, folder, skip, source, keep in (
+                ('My Games', prefs, ['Saves'], os.path.join(self.backup, 'My Games'), os.path.join(self.backup, 'after', 'My Games')),
+                ('Saves', prefs and os.path.join(prefs, 'Saves'), [], OWNER_SAVES_COPY,
+                 os.path.join(run_saves, 'from_your_saves_folder')),
+                ('LocalAppData', local_appdata_folder(), [], os.path.join(self.backup, 'LocalAppData'),
+                 os.path.join(self.backup, 'after', 'LocalAppData'))):
+            if folder:
+                self.areas.append(dict(name=name, folder=folder, skip=skip, source=source, keep=keep,
+                                       existed=os.path.isdir(folder)))
+
+    def protect(self):
+        for a in self.areas:
+            a['before'] = tree(a['folder'], a['skip'])
+            a['copied'] = copy_checked(a['folder'], a['before'][0], a['source'], only_changed=a['name'] == 'Saves')
+        with open(self.pending, 'w', encoding='utf-8') as f:
+            json.dump(dict(backup=self.backup, areas=self.areas), f)
+
+    def restore(self):
+        """{area: {restored, moved, kept_in, equal}}; pending.json goes once every area is as it was."""
+        out = {}
+        for a in self.areas:
+            restored, moved, equal = put_back(a['folder'], a['before'], a['source'], a['keep'], a['skip'])
+            if not a['existed'] and os.path.isdir(a['folder']) and not os.listdir(a['folder']):
+                os.rmdir(a['folder'])
+            out[a['name']] = dict(restored=restored, moved=moved, kept_in=a['keep'] if moved else None,
+                                  equal=equal and os.path.isdir(a['folder']) == a['existed'])
+        if all(v['equal'] for v in out.values()):
+            os.remove(self.pending)
+        return out
+
+    @classmethod
+    def interrupted(cls, backup_dir):
+        """The OwnerFiles of a run that ended before putting things back, or None."""
+        path = os.path.join(backup_dir, 'pending.json')
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding='utf-8') as f:
+            p = json.load(f)
+        o = cls.__new__(cls)
+        o.pending, o.backup, o.areas = path, p['backup'], p['areas']
+        return o
+
+
+def override_settings(prefs, overrides):
+    """key=value lines of Fallout.ini and FalloutPrefs.ini set to overrides for the run (keys a file has; the run's
+    backup puts the files back). {file: [keys changed]}."""
+    done = {}
+    for name in ('Fallout.ini', 'FalloutPrefs.ini'):
+        path = os.path.join(prefs, name)
+        if not os.path.exists(path):
+            continue
+        with open(path, 'rb') as f:
+            text = f.read()
+        new, keys = text, []
+        for key, value in overrides.items():
+            pat = re.compile(rb'(?im)^(' + re.escape(key.encode()) + rb'[ \t]*=)[^\r\n]*')
+            if pat.search(new):
+                new = pat.sub(lambda m: m.group(1) + value.encode('latin-1'), new)
+                keys.append(key)
+        if new != text:
+            os.chmod(path, 0o666)       # a read-only file (yours is, to keep the launcher off it) gets its bit back
+            with open(path, 'wb') as f:
+                f.write(new)
+            done[name] = keys
+    return done
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -534,8 +703,8 @@ def snapshot(hproc, ctx, syms, text, dumps, chain=8):
     return out
 
 
-def game_window(pid):
-    """The largest visible top-level window of process pid, or None."""
+def windows_of(pid):
+    """[(area, hwnd)] of the visible top-level windows of process pid, the largest first."""
     u32 = ctypes.windll.user32
     found = []
     proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -549,7 +718,24 @@ def game_window(pid):
             found.append(((r.right - r.left) * (r.bottom - r.top), hwnd))
         return True
     u32.EnumWindows(proc(each), 0)
-    return max(found)[1] if found else None
+    return sorted(found, reverse=True)
+
+
+def game_window(pid):
+    """The largest visible top-level window of process pid, or None."""
+    w = windows_of(pid)
+    return w[0][1] if w else None
+
+
+def window_info(hwnd):
+    """Class, title, client size of a window, and whether it is the foreground window."""
+    u32 = ctypes.windll.user32
+    cls, title, r = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256), wt.RECT()
+    u32.GetClassNameW(hwnd, cls, 256)
+    u32.GetWindowTextW(hwnd, title, 256)
+    u32.GetClientRect(hwnd, ctypes.byref(r))
+    return {'class': cls.value, 'title': title.value, 'client': [r.right, r.bottom],
+            'foreground': u32.GetForegroundWindow() == hwnd}
 
 
 def screenshot(path, scale=6, hwnd=None):
@@ -656,7 +842,36 @@ def main():
                     help='a picture of the screen this many seconds into the run (C:/fnv-toolchain/link/shots)')
     ap.add_argument('--entry', type=lambda s: int(s, 0), default=STEAM_REAL_ENTRY,
                     help='real entry point of an image whose header entry is outside .text (the Steam stub)')
+    ap.add_argument('--no-debugger', action='store_true',
+                    help='start the game as a double-click does: no debugger, nothing armed (so no --break, --trace, '
+                         '--trace-ret, --dump, --watch, --watch-arm)')
+    ap.add_argument('--no-debug-heap', action='store_true',
+                    help="_NO_DEBUG_HEAP=1: a process Windows starts under a debugger gets the debug heap (checks, fill "
+                         "patterns) unless this is set; an A/B for a difference between runs with and without one")
+    ap.add_argument('--play', metavar='SCRIPT', help='drive the game with the steps of a play script (keys, mouse '
+                    'moves, pictures; tools/game_input.py)')
+    ap.add_argument('--saves', metavar='DIR', help="the run's save folder (default C:/fnv-toolchain/link/saves/<time>)")
+    ap.add_argument('--place-save', action='append', default=[], metavar='FILE',
+                    help="copy this save into the run's save folder first (to load a save another run wrote)")
+    ap.add_argument('--restore', action='store_true',
+                    help='put back what an interrupted run left changed in your settings and saves, and exit')
     args = ap.parse_args()
+    if args.no_debugger and (args.breaks or args.trace or args.trace_ret or args.dump or args.watch or args.watch_arm):
+        ap.error('--no-debugger arms nothing: --break, --trace, --trace-ret, --dump, --watch and --watch-arm need the '
+                 'debugger')
+    left = OwnerFiles.interrupted(args.backup_dir)
+    if left:
+        if not args.restore:
+            raise SystemExit('an earlier run did not put your files back (%s); run with --restore first' % left.pending)
+        for name, r in left.restore().items():
+            print('%s: restored %s, moved %s%s' % (name, r['restored'] or 'nothing', r['moved'] or 'nothing',
+                                                   '' if r['equal'] else '; STILL DIFFERENT'))
+    if args.restore:
+        if not left:
+            print('nothing to restore')
+        return 0
+    if processes({'falloutnv.exe', os.path.basename(args.exe).lower(), 'falloutnv_1.4.0.525_plain_oep.exe'}):
+        raise SystemExit('a game process is already running; close it first')
     exe = os.path.abspath(args.exe)
     relink = os.path.exists(os.path.splitext(exe)[0] + '.map')
     syms = Symbols(exe, relink)
@@ -698,36 +913,76 @@ def main():
             dumps[spec] = (a, int(n, 0) if n else 16)
     for spec, how in unresolved.items():
         print('not placed: %s (%s)' % (spec, how))
+    stamp = time.strftime('%Y%m%d-%H%M%S')
     prefs = prefs_folder()
-    before = prefs_digest(prefs)
-    backup = None
-    if before:
-        backup = os.path.join(args.backup_dir, time.strftime('%Y%m%d-%H%M%S'))
-        os.makedirs(backup, exist_ok=True)
-        for name in before:
-            shutil.copy2(os.path.join(prefs, name), backup)
-    windowed = None
-    if args.windowed and backup and 'FalloutPrefs.ini' in before:
-        windowed = os.path.join(prefs, 'FalloutPrefs.ini')
-        import atexit
-        atexit.register(shutil.copy2, os.path.join(backup, 'FalloutPrefs.ini'), windowed)   # also if the run fails
-        with open(windowed, 'rb') as f:
-            text = f.read()
-        with open(windowed, 'wb') as f:
-            f.write(re.sub(rb'(?im)^(bFull Screen\s*=\s*)1', rb'\g<1>0', text))
-    game_exes = {n.lower() for n in os.listdir(args.game) if n.lower().endswith('.exe')}
-    running_before = set(processes(game_exes))
-    k32.SetErrorMode(0x0001 | 0x0002 | 0x8000)       # no critical-error, GP-fault or open-file dialogs (inherited)
-    env = dict(os.environ, SteamAppId='22380', SteamGameId='22380')
-    block = ''.join('%s=%s\0' % kv for kv in sorted(env.items())) + '\0'
-    si = STARTUPINFO()
-    si.cb = ctypes.sizeof(si)
-    pi = PROCESS_INFORMATION()
-    cmd = ctypes.create_unicode_buffer('"%s"' % exe)
-    if not k32.CreateProcessW(exe, cmd, None, None, False, DEBUG_ONLY_THIS_PROCESS | CREATE_UNICODE_ENVIRONMENT,
-                              ctypes.create_unicode_buffer(block), args.game, ctypes.byref(si), ctypes.byref(pi)):
-        raise SystemExit('CreateProcess failed: %d' % ctypes.get_last_error())
-    t0 = time.time()
+    run_saves = os.path.abspath(args.saves or os.path.join(RUN_SAVES, stamp))
+    made_saves = not os.path.isdir(run_saves)
+    os.makedirs(run_saves, exist_ok=True)
+    for p in args.place_save:
+        shutil.copy2(p, run_saves)
+    overrides = {}
+    if args.windowed:
+        overrides['bFull Screen'] = '0'
+    if prefs:                           # the game's save folder for the run: <My Games\FalloutNV\> + this
+        overrides['SLocalSavePath'] = os.path.relpath(run_saves, prefs).rstrip('\\/').replace('/', '\\') + '\\'
+        if len(prefs) + len(overrides['SLocalSavePath']) > 180:
+            raise SystemExit('the save folder path is too long for the game (260 characters with a name): %s' % run_saves)
+    owner = OwnerFiles(args.backup_dir, stamp, run_saves)
+    owner.protect()                     # from here on, the finally below puts your files back
+    player = None
+    try:
+        overridden = override_settings(prefs, overrides) if prefs else {}
+        game_exes = {n.lower() for n in os.listdir(args.game) if n.lower().endswith('.exe')}
+        running_before = set(processes(game_exes))
+        k32.SetErrorMode(0x0001 | 0x0002 | 0x8000)       # no critical-error, GP-fault or open-file dialogs (inherited)
+        env = dict(os.environ, SteamAppId='22380', SteamGameId='22380')
+        if args.no_debug_heap:
+            env['_NO_DEBUG_HEAP'] = '1'
+        block = ''.join('%s=%s\0' % kv for kv in sorted(env.items())) + '\0'
+        si = STARTUPINFO()
+        si.cb = ctypes.sizeof(si)
+        pi = PROCESS_INFORMATION()
+        cmd = ctypes.create_unicode_buffer('"%s"' % exe)
+        flags = CREATE_UNICODE_ENVIRONMENT | (0 if args.no_debugger else DEBUG_ONLY_THIS_PROCESS)
+        if not k32.CreateProcessW(exe, cmd, None, None, False, flags, ctypes.create_unicode_buffer(block), args.game,
+                                  ctypes.byref(si), ctypes.byref(pi)):
+            raise SystemExit('CreateProcess failed: %d' % ctypes.get_last_error())
+        t0 = time.time()
+        if args.play:
+            import game_input
+
+            def shoot(label, scale, hwnd):
+                return screenshot(os.path.join(SHOTS, '%s_%03ds_%s.png' % (stamp, time.time() - t0, label)), scale,
+                                  hwnd)
+            player = game_input.Player(args.play, pi.dwProcessId, t0, game_window, shoot, run_saves)
+            player.start()
+        report = run(args, exe, img, syms, text, points, unresolved, dumps, pi, t0, player, run_saves, stamp,
+                     overridden, game_exes, running_before)
+    finally:
+        if player:
+            player.cancel.set()
+        restored = owner.restore()
+        bad = [n for n, r in restored.items() if not r['equal']]
+        print('your files: %s' % ('as they were' if not bad else 'NOT as they were in %s; see %s' % (
+            ', '.join(bad), owner.pending)))
+        for n, r in restored.items():
+            if r['restored'] or r['moved']:
+                print('  %s: put back %s; the run\'s versions in %s' % (n, ', '.join(r['restored']) or 'nothing',
+                                                                       r['kept_in']))
+        if made_saves and not os.listdir(run_saves):
+            os.rmdir(run_saves)
+    report.update(your_files=restored, backup=owner.backup)
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(report, f, indent=1)
+    summary(report, args.out)
+    return 0
+
+
+def run(args, exe, img, syms, text, points, unresolved, dumps, pi, t0, player, run_saves, stamp, overridden, game_exes,
+        running_before):
+    """The run itself, from the process's start to the report (main puts your files back after it)."""
+    windowed = args.windowed
     events, dlls, strings, records = [], [], [], []
     outcome = None
     loader_breaks = set(BREAKPOINTS)
@@ -774,12 +1029,34 @@ def main():
 
     ev = DEBUG_EVENT()
     shots, shots_due = [], sorted(args.shot)
+    seen, looked = {}, 0.0                       # the game's windows over the run (class, title), when first seen
+    alive, final_windows = None, []
     try:
         while time.time() - t0 < args.seconds:
-            if shots_due and time.time() - t0 >= shots_due[0]:
+            now = time.time() - t0
+            if shots_due and now >= shots_due[0]:
                 when = shots_due.pop(0)
-                shots.append(screenshot(os.path.join('C:/fnv-toolchain/link/shots', '%s_%03ds.png' % (
-                    time.strftime('%Y%m%d-%H%M%S'), when)), hwnd=game_window(pi.dwProcessId) if windowed else None))
+                hwnd = game_window(pi.dwProcessId)
+                if hwnd or not windowed:            # by its window handle; a window that is not there yet gives none
+                    shots.append(screenshot(os.path.join(SHOTS, '%s_%03ds.png' % (stamp, when)),
+                                            hwnd=hwnd if windowed else None))
+            if now - looked >= 1:
+                looked = now
+                for _, h in windows_of(pi.dwProcessId):
+                    w = window_info(h)
+                    seen.setdefault((w['class'], w['title']), dict(t=round(now, 2), **w))
+            if player and player.end_run.is_set():
+                outcome = dict(kind='play script: %s' % ('stop' if not player.failed else 'failed, ' + player.failed),
+                               t=round(now, 2))
+                break
+            if args.no_debugger:                    # nothing to handle: watch the process
+                if k32.WaitForSingleObject(pi.hProcess, 250) == 0:
+                    code = wt.DWORD()
+                    k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+                    outcome = dict(kind='process exited', exit_code='0x%08x' % code.value,
+                                   name=NAMES.get(code.value, ''), t=round(time.time() - t0, 2))
+                    break
+                continue
             if not k32.WaitForDebugEvent(ctypes.byref(ev), 500):
                 continue
             status = DBG_CONTINUE
@@ -917,7 +1194,19 @@ def main():
         else:
             outcome = dict(kind='still running at the time limit', t=round(time.time() - t0, 2))
     finally:
+        alive = k32.WaitForSingleObject(pi.hProcess, 0) == 0x102     # WAIT_TIMEOUT: it was still running
+        final_windows = [window_info(h) for _, h in windows_of(pi.dwProcessId)]
+        if player:
+            player.cancel.set()
         k32.TerminateProcess(pi.hProcess, 1)
+        if not args.no_debugger:            # a debuggee ends once its last events are continued
+            k32.ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE)
+            end = time.time() + 10
+            while time.time() < end and k32.WaitForDebugEvent(ctypes.byref(ev), 500):
+                k32.ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE)
+                if ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT:
+                    break
+        k32.WaitForSingleObject(pi.hProcess, 10000)        # its files closed before anything is put back
         k32.CloseHandle(pi.hThread)
         k32.CloseHandle(pi.hProcess)
     time.sleep(3)                       # a program the game asked Steam or the shell to start appears a moment later
@@ -927,20 +1216,21 @@ def main():
         if h:
             k32.TerminateProcess(h, 1)
             k32.CloseHandle(h)
-    if windowed:                        # your settings as they were before the run
-        shutil.copy2(os.path.join(backup, 'FalloutPrefs.ini'), windowed)
-    after = prefs_digest(prefs)
-    changed = sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
-    report = dict(note='tools/launch_probe.py: one run of the relinked executable under a minimal debugger. Addresses, '
-                       'names and strings only; gitignored.', exe=exe, game=args.game, outcome=outcome,
-                  prefs_backup=backup, prefs_changed=changed, started_and_closed=sorted(started.values()),
-                  points_armed=armed, points_not_placed=unresolved, records=records[:20000], screenshots=shots,
-                  exceptions=events[:200],
-                  dlls=dlls, debug_strings=strings[:200])
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
-    with open(args.out, 'w', encoding='utf-8') as f:
-        json.dump(report, f, indent=1)
-    o = dict(outcome or {})
+    saves = sorted([n, os.path.getsize(os.path.join(run_saves, n))] for n in os.listdir(run_saves)
+                   if os.path.isfile(os.path.join(run_saves, n)))
+    return dict(note='tools/launch_probe.py: one run of the relinked executable (or your image), with or without a '
+                     'minimal debugger. Addresses, names and strings only; gitignored.', exe=exe, game=args.game,
+                mode='no debugger' if args.no_debugger else 'debugger', no_debug_heap=args.no_debug_heap,
+                outcome=outcome, alive_at_end=alive, windows=final_windows, windows_seen=list(seen.values()),
+                settings_for_the_run=overridden, saves_folder=run_saves, saves=saves,
+                play=player.log if player else None, started_and_closed=sorted(started.values()),
+                points_armed=armed, points_not_placed=unresolved, records=records[:20000],
+                screenshots=shots + (player.shots if player else []), exceptions=events[:200],
+                dlls=dlls, debug_strings=strings[:200])
+
+
+def summary(report, out):
+    o = dict(report['outcome'] or {})
     ts = o.pop('thread_state', None)
     print(json.dumps(o))
     if ts:
@@ -951,13 +1241,17 @@ def main():
             print('  dump %s @%s: %s %s' % (k, v['address'], v['bytes'][:64], v['strings']))
         for c in ts.get('chain', [])[:12]:
             print('  %s %s' % (c['stack'], c['symbol']))
-    for sh in shots:
+    for sh in report['screenshots']:
         print('screenshot %s' % sh)
+    w = report['windows']
+    print('%s; alive at the end: %s; window: %s' % (report['mode'], report['alive_at_end'], '; '.join(
+        '%s "%s" %dx%d%s' % (x['class'], x['title'], x['client'][0], x['client'][1],
+                             ' (foreground)' if x['foreground'] else '') for x in w) or 'none'))
+    if report['saves']:
+        print('saves in %s: %s' % (report['saves_folder'], ', '.join('%s (%d bytes)' % tuple(s) for s in report['saves'])))
     print('%d exceptions, %d records, %d DLLs, %d debug strings; wrote %s' % (
-        len(report['exceptions']), len(records), len(dlls), len(strings), args.out))
-    print('settings changed: %s (backup in %s); game programs the run started, closed: %s' % (
-        ', '.join(changed) or 'none', backup, ', '.join(sorted(started.values())) or 'none'))
-    return 0
+        len(report['exceptions']), len(report['records']), len(report['dlls']), len(report['debug_strings']), out))
+    print('game programs the run started, closed: %s' % (', '.join(report['started_and_closed']) or 'none'))
 
 
 if __name__ == '__main__':

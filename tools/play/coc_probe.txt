@@ -1,0 +1,23 @@
+# A new game in Goodsprings from the main menu's console (launch 44): what the console does after coc, and
+# whether walking and looking reach the game. Nothing here writes a save.
+window 120
+at 64
+key grave
+wait 1
+type coc Goodsprings
+shot typed
+key enter
+wait 5
+shot load05
+wait 10
+shot load15
+wait 10
+shot load25
+wait 10
+shot load35
+hold w 3
+shot walked
+mouse 600 0
+wait 1
+shot looked
+stop

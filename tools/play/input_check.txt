@@ -1,0 +1,30 @@
+# Does input reach the game, and which saves does the Load menu list? (launch 43; tools/game_input.py has the steps)
+# Run with --place-save <one save>: with the save folder redirected, the Load menu lists that save and nothing else.
+# Nothing here writes a save.
+window 120
+at 64
+shot menu
+key grave
+wait 1
+type help
+wait 0.5
+shot console_typed
+key backspace backspace backspace backspace grave
+wait 1
+shot console_closed
+key down
+wait 0.5
+shot down1
+key down
+wait 0.5
+shot down2
+key down
+wait 0.5
+shot down3
+key enter
+wait 3
+shot after_enter
+key esc
+wait 2
+shot after_esc
+stop

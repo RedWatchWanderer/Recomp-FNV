@@ -218,7 +218,8 @@ every data island. Each is a place where source should replace the original's by
 directory (the game finds `Data\` and its DLLs there; nothing is copied) and `SteamAppId=22380`, under a minimal
 debugger, and records the first unhandled exception with registers and the call chain read off the stack, each address
 named from the link map and, where known, the original address it stands for. Steam was running for every launch.
-Launches 1-11 are milestone 1's; 12 on are milestone 2's.
+Launches 1-11 are milestone 1's; 12 on are milestone 2's; 42 on are its second part's (plays: no debugger, a game, a
+save), where the probe also runs the game with no debugger and drives it (below the table).
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -251,6 +252,11 @@ Launches 1-11 are milestone 1's; 12 on are milestone 2's.
 | 38-39 | same | **frames are rendered**: Obsidian's logo at 30 s, "PLEASE STAND BY" at 35 s; later shots show the desktop: a fullscreen game minimises when it loses the focus | | `--windowed` |
 | 40 | same, in a window (`bFull Screen=0` for the run, your file put back) | **the main menu**: at 70 s the window shows the title screen with Continue, New, Load, Settings, Credits, Downloadable Content and Quit, on your installed data | | milestone 2 |
 | 41 | same, in a window | the evidence, by code and picture: `InitStartMenu` (0x007cb7d0, reads `start_menu.xml`) called at 4.26 s from `FUN_007053f0`, returns true at 4.31 s; the main loop's per-frame function (0x0086e650) first at 4.37 s; the start menu's per-frame `Update` (its vftable slot 11, 0x007cf9a0) first at 4.58 s, called by the interface's per-frame update (`UpdateInterface`) on every frame after (4.61, 4.63, 4.64 s ...); the window at 72 s shows the menu, its background cross-fading between two images. No exception in 80 s | | |
+| 42 | same, **no debugger** (`--no-debugger --windowed`), saves redirected | **the main menu without a debugger**: Obsidian's logo at 30 s, "PLEASE STAND BY" at 45 s, the title screen at 60 s; alive at 75 s, its window of class and title `Fallout: New Vegas`, 3840x2139, in front. Nothing differs from the probed runs | | milestone 2 part 2, step 0 |
+| 43 | same, no debugger, `--play tools/play/input_check.txt`, one save placed in the run's folder | **input reaches the game**: the console opens on `~` (scan code 0x29) and shows the typed text; three Downs and Enter open Load from the untouched menu. The Load menu lists the placed save and nothing else, so the redirect governs the game's saves | | |
+| 44 | same, no debugger, `tools/play/coc_probe.txt`, and the original the same way | `coc Goodsprings` from the main menu: the console takes the command and closes, and the relink stays at the menu; the original loads Goodsprings (and shows the Tribal Pack's "items added" box) | | see 45-47 |
+| 45-46 | same, under the debugger, both images | both run the same path: the console's handler (0x005bd5e0), `CenterOnCell` (0x0093db60), no interior of that name (0x00461ae0 returns 0), then the worldspace lookup (0x00461cf0): a world in the original, 0 in the relink; the record-type constants it compares (`GRUP`, `WRLD`, `CELL`) are equal | | |
+| 47 | same, both images, traces inside 0x00461cf0 | the relink reads the same records (the same `WRLD` form IDs, the same `EDID` comparisons), but `dynamic_cast<TESWorldSpace*>(LookupFormByID(id))` (+0x2d2) returns NULL for every world, the original the world | the function names `??_R0?AUTESWorldSpace@@@8`, its unit's `struct` spelling of the original's descriptor 0x01183fd0; option A gives the hierarchies the original's copy (`.?AVTESWorldSpace@@`), so the cast's target matches neither by address nor by name | open: the descriptor rule below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
 
@@ -273,11 +279,33 @@ and `--windowed` runs the game in a window for that (`bFull Screen=0` in `Fallou
 Comparing a function's call targets and data references in both images, tracing its call sites with a dump of the
 local that goes wrong, and watching the byte that differs found every stop from launch 13 on.
 
-The probe also protects your settings: the game writes `Documents\My Games\FalloutNV\*.ini` (on exit, and its launcher
-on start), so each run first copies them to `C:\fnv-toolchain\link\prefs_backup\<time>\` and reports any that changed,
-and it closes any program of the game folder the run started. Launch 11 started the launcher this way before that
-safeguard existed; `FalloutPrefs.ini` was rewritten then (by the launcher or the relink's exit) and checked by hand:
-903 lines, every section, the same adapter and resolution.
+The probe also protects your settings and saves. The game writes `Documents\My Games\FalloutNV\` (the INIs on exit,
+`RendererInfo.txt` on every start, its saves, and the launcher writes the INIs on start), and there Documents may be
+in OneDrive and the Saves folder synced by Steam Cloud (both are, on the machine this was built on, with 72 saves of a
+2025 playthrough and a read-only `Fallout.ini`). So every run backs that folder up (its Saves folder once, to
+`C:\fnv-toolchain\link\owner_saves\`, verified and kept in step) with `%LOCALAPPDATA%\FalloutNV`, points the game's
+saves at a folder of the run's own (`sLocalSavePath`, below), puts back everything the run changed (keeping the
+run's versions in `prefs_backup\<time>\after\`), and checks every file's size, time, attributes and SHA-256 against
+the digests taken before; it closes any program of the game folder the run started. Launch 11 started the launcher
+before that safeguard existed; `FalloutPrefs.ini` was rewritten then (by the launcher or the relink's exit) and
+checked by hand: 903 lines, every section, the same adapter and resolution.
+
+**Saves go to a folder of the run's own.** The game builds every save path as `<My Games\FalloutNV\>` +
+`sLocalSavePath` + name (`OpenSaveFile` 0x00857370, `LoadSaveFiles` 0x0085f900 and the `.fos` list of the start menu:
+plain concatenation; `CreateDirectoryA` of the last level only), so for the run that setting becomes a relative path
+with `..\` steps to `C:\fnv-toolchain\link\saves\<time>\` (in `Fallout.ini` and `FalloutPrefs.ini`, read-only bit
+cleared for the run and restored). The game never opens your Saves folder, nothing reaches OneDrive or Steam Cloud,
+autosaves land there too, and `--place-save FILE` puts a save there to load. Launch 43 checked it: the Load menu
+listed exactly the one save placed in the run's folder. A probe killed before it put things back leaves
+`prefs_backup\pending.json`, and the next run refuses to start until `--restore` has done it.
+
+**Without a debugger** (`--no-debugger`) the game starts as a double-click starts it: nothing armed, the run watches
+the process, records its exit code, its windows (class, title, size, foreground) and pictures by window handle.
+`--no-debug-heap` sets `_NO_DEBUG_HEAP=1` for a probed run (a process Windows starts under a debugger gets the debug
+heap: extra checks and fill patterns), the A/B for a difference between the two. `--play SCRIPT` drives the game in
+either mode (`tools/game_input.py`): keys as scan codes through `SendInput`, mouse moves, pictures, waiting for a save
+to be written; a key is sent only while the game's window is the foreground window, else the step fails and nothing
+is sent. Scripts live in `tools/play/`.
 
 ## Hazards for milestone 2
 
@@ -287,8 +315,11 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
 - **The audio manager** (launch 27): resolved, launch 29 (a function-local static of 1 byte).
 - **Loading the data files** (launches 29-35): resolved, launch 36 (the original's class hierarchies; aliases at
   copied descriptors).
-- **Under a debugger**: `interface.cpp` asks `IsDebuggerPresent`; every launch ran under the probe, so a run outside
-  it may take another path there. Not looked at yet.
+- **Under a debugger**: resolved, launch 42 (the main menu with no debugger attached). Both images call
+  `IsDebuggerPresent` from the same three places, all on fatal paths: the game's "exit the process" warning response
+  (`FUN_0086a530`, a breakpoint first under a debugger, `ExitProcess(0)` either way) and the runtime's
+  `_invoke_watson` and `__report_gsfailure`. What a debugger does change is the heap Windows gives the process (the
+  debug heap, unless `_NO_DEBUG_HEAP=1`), timing, and an invalid handle raising 0xC0000008 (launch 11).
 - **What the matcher cannot see.** Every launch failure so far was the same kind of thing: the matcher compares code
   with relocated fields masked, so the decomp can name any symbol at a relocated field (a string for a vftable, a
   4-byte stub for a 28-byte object, a const for a written variable, an alias to a vftable of 1 slot), and only a
@@ -416,8 +447,14 @@ cannot find (the units bind their names to several addresses), and the link trea
   `--offsets` for where each vftable is stored); run on a `--no-original-rtti` link it writes the work list of class
   declarations the decomp gets wrong. `tools/rtti_split.py` now also breaks descriptor references down by where they
   are (code, exception tables, RTTI records) and whether the descriptor carries the original's class name.
-- `tools/launch_probe.py --windowed` edits `FalloutPrefs.ini` for the run and puts it back at exit; a hard kill of the
-  probe (a shell `timeout` firing) skips that, and the copy to restore is the run's `prefs_backup\<time>\`.
+- `tools/launch_probe.py --windowed` sets `bFull Screen=0` for the run, and every run sets `sLocalSavePath` (above);
+  both INIs come back from the run's backup. A hard kill of the probe (a shell `timeout` firing) skips that and
+  leaves `prefs_backup\pending.json`: `--restore` puts things back. `--no-debugger`, `--no-debug-heap`, `--play`,
+  `--saves`, `--place-save`: above, "Launches". Pictures are named `<run start>_<seconds>s[_<label>].png` and taken
+  by the game's window handle only.
+- `tools/game_input.py`: the play-script steps and the input to the game's window. `tools/play/`: the scripts
+  (`input_check.txt`, launch 43; `coc_probe.txt` and `coc_probe_debugger.txt`, launches 44-47, the second for runs
+  under the debugger, where the menu comes about 10 s later).
 - `tools/gen_globals.py` gained COMDAT sections, pointer-reached storage roots and a clearer error; it still writes
   the A1.4 `globals.obj` on its own. `tools/undefined_symbols.py`: a string literal's extent ends at its terminator.
 - `patches/0001-Call-the-API-each-IAT-slot-imports-12-imports-were-c.patch`: the first source patch (14 units and
