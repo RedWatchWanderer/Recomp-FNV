@@ -2094,10 +2094,17 @@ class Linker:
                     if target == name and k == 0 and not here:
                         stats['bound by alias'] += 1
                         continue
+                    # (a name globals.obj provides gets no alias but its own storage there: where a storage globals.obj
+                    # does not provide owns the address, the runtime's own variable std::locale::id::_Id_cnt at
+                    # 0x0126fba0 under the units' GvLocaleId name, the reference goes to that owner instead)
+                    other = name in self.provided_by_globals and name not in self.generator.aliases and \
+                        target not in self.provided_by_globals and not GENERATED.match(target)
                     if (not here and k == 0 and name not in self.defs and name not in self.sv.libdefs
-                            and self.global_addr.get(name) == a and not self.vft_stray(name, a)):
+                            and self.global_addr.get(name) == a and not self.vft_stray(name, a) and not other):
                         stats['bound by alias'] += 1      # every unit means a by this name: aliases.obj binds it
                         continue
+                    if not here and other and self.global_addr.get(name) == a:
+                        stats['rebound (a name globals.obj provides, at an address another storage owns)'] += 1
                     obj.redirect[(sec.index, n)] = (obj.ext(target), k)
                     stats['rebound (%s)' % how] += 1
                     if name.startswith('__imp_') and a in self.sv.iat:
@@ -2126,6 +2133,11 @@ class Linker:
         i = bisect.bisect_right(self.item_starts, a)
         item_end = self.item_starts[i] if i < len(self.item_starts) else None
         if item_end is None or item_end - a <= nxt - s.value:
+            return False
+        # (only where the rest of the item holds data: zeros after it are alignment padding, as after the four zero
+        # bytes at 0x01011d78 that the units' __real@00000000 and the runtime's L"" share)
+        tail = self.prog.read(a + nxt - s.value, item_end - a - (nxt - s.value))
+        if not tail or not any(tail):
             return False
         self.moved_ends.add(a + nxt - s.value)
         return True
