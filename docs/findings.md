@@ -222,7 +222,10 @@ everything below except `.text` is exactly what Steam ships.
 ## 11. What `.text` holds beyond the recipe, and what provides it (Track A1.3)
 
 From `tools/out_of_scope.py` (library matching, EH/initialiser walks, Ghidra boundaries) and `tools/eh_check.py`
-(compiles the units that own unlisted EH code). Full tables, one row per range and per library member, are in
+(compiles the units that own unlisted EH code). The Ghidra analysis used here (project `fnv`,
+`tools/out/ghidra_functions.json`) ran with the compiler unknown, because the plain image keeps the Steam wrapper's
+header. So it ran without Ghidra's RTTI, exception-handling and TEB analyzers: 0 vftables, 2 funclets.
+`docs/image_diff/ghidra.md` re-analysed both images with the compiler set to Visual Studio. Full tables, one row per range and per library member, are in
 `docs/out_of_scope.md`; per-item detail is in `tools/out/out_of_scope.json` (gitignored).
 
 - Recipe functions cover 11,458,056 bytes of `.text`. The 1,954 listed EH tails cover 128,322 distinct bytes;
@@ -390,8 +393,9 @@ From `tools/link.py` (details, the table per step and the debt in `docs/link.md`
   run that way never got past its Steam stub, so it passed nothing; the hardware check itself was right (§14).*
 - **Debt**: 87,977 bytes of code (1,993 items: initialisers, destructors, EH, 89 small functions) come from your
   image through `code.obj`, and 6,102 more data names through `globals.obj`; `tools/out/code_islands.json` lists them.
-- **Reached**: 65,774 of 68,655 listed functions (10.80 of 11.46 MB) are in the image. The rest are not reachable
-  from WinMain, the initialiser table or the runtime in the relink.
+- **Reached**: 65,794 of the 68,657 listed addresses (10.80 of 11.46 MB) are placed in the image by their own symbol
+  (link.py counts 65,795 of 68,655). The rest are not reachable from WinMain, the initialiser table or the runtime in
+  the relink, and 2,799 of the 2,860 link.py misses the original cannot reach either (`docs/image_diff/compiled.md`).
 
 ## 14. Booting the relink (Track A2, milestone 2)
 
@@ -409,7 +413,8 @@ From `tools/launch_probe.py` runs of the relink and of your plain image side by 
     original has the constant `basic_string::npos` (0xffffffff) matches byte for byte; linked, every `npos` read 0.
     Twenty-one such constants;
   - *where an item ends*: the decomp's items are its own declarations, and a type descriptor with another class name
-    is longer than the original's, so the `hkClass` after it became an offset into it. 139 addresses;
+    is longer than the original's, so the `hkClass` after it became an offset into it. 139 addresses (148 in the
+    current link);
   - *what a placed RTTI record is*: placing compiler records by following the original's pointers from a vftable
     trusts the unit's name for that vftable; one unit's `AED0Model` is `TESObject`, and `dynamic_cast` walked
     `AED0Model`'s one-entry base class array as `TESObject`'s three. 1,467 records;
@@ -474,19 +479,23 @@ Goodsprings, plays, saves, quits, and loads that save through the Load menu afte
   only a link shows.
   - *RTTI identity is the address.* A descriptor spelled `struct` where the original has `class` is another
     descriptor, so `dynamic_cast` against the original's hierarchy failed and `coc` found no world. Every
-    reference now reaches the one descriptor at its original address (191 owners, 1,779 copies).
+    reference that names a descriptor now reaches the one descriptor at its original address (191 owners, 1,779
+    copies). The exceptions are four names that units bind at two addresses: 8 casts and 29 catch clauses still test
+    another class (`docs/image_diff/compiled.md`, R2).
   - *The static of an inline function is one storage shared by every unit that inlines it*, an external COMDAT
     variable, and it needs the original's layout like any global. No layout rule took it: 0x44 bytes for an object
     of 0x878, so its neighbours overwrote the job semaphore, and a cell load waited forever for tasks no job thread
     woke for.
   - *A vftable the decomp declares as an array is a vftable*: 4 slots of 14, and a call through slot 4 went to
-    address 0.
+    address 0. (The rule works on names. The unit's own destructor still stores its static, 73 times in one
+    play: `compiled.md`, R4.)
   - *A slot the original's code points at does not start a new item*: a vftable copy cut there lost its last slots,
     and the decomp's reference to the same slot, written as vftable + offset, landed in the next item.
 
-  Each became one rule for every place (14,651 descriptor references, 37 variables, 5 vftables, 244 slots). A
-  static check of every item against the original's extent would find the rest without launches (proposed as
-  `tools/image_diff.py`).
+  Each became one rule for every place (14,651 descriptor references, 37 variables, 5 vftables, whole vftable
+  runs). A static check of every item against the original's extent would find the rest without launches. It was
+  done by eight independent methods (`docs/image_diff/`), compiled with the rules they lead to in
+  `docs/image_diff/compiled.md`.
 - **A hang is found by sampling.** A frozen window stops answering `PrintWindow`. Stopping every thread for a moment
   and reading its stack (no debugger needed) put the main thread in a wait loop, and a watchpoint in the original
   named the job threads that should have ended it. A waiter and a signaller that disagree about one object (two
