@@ -122,15 +122,18 @@ says how many relink storages were compared for it).
 | A extent or layout | 13 | | 1,106 | 1,119 |
 | B content | 8 | | 1 | 9 |
 | C identity | 159 | | 1,212 | 1,371 |
-| D empty or trapped | 207 | 12 | | 219 |
+| D empty or trapped | 206 | 12 | 1 | 219 |
 | F not in the relink | | | 6,885 | 6,885 |
 | OK | | | | 163,536 |
 
-### The findings that matter (stop, 387 items), by kind, with a suggested link rule each
+A difference in a storage nothing reaches (no compared field, no address field of the relink) is a dead copy and
+only a note: 5 such (4 object data, 1 vftable).
+
+### The findings that matter (stop, 386 items), by kind, with a suggested link rule each
 
 | group | items | worked example | suggested link rule |
 |---|---:|---|---|
-| **D: vftable without its locator** | 206 | `BaseFormComponent`'s vftable at 0x01011d68 is in a globals.obj island that starts at the vftable; slot -1 (0x01011d64, the pointer to the complete object locator) is outside it, so the relink holds 0 there. All 206 are vftables the decomp declares as plain data (`?DAT_01011d68@@3HA`, `?kVtbl_ExtraDataList@@3PAPAXA`, 18 `BSSimpleArray`, 7 `NiTMapBase`, ...), which option A does not see as vftables. `dynamic_cast` or `typeid` on such an object reads a null locator | an island that starts at a vftable the original gives a locator starts 4 bytes earlier (the locator pointer, bound to option A's copy): option A for every run the original has a locator for, not only for `??_7` names |
+| **D: vftable without its locator** | 205 | `BaseFormComponent`'s vftable at 0x01011d68 is in a globals.obj island that starts at the vftable; slot -1 (0x01011d64, the pointer to the complete object locator) is outside it, so the relink holds 0 there. Something in the relink stores or points at each of the 205 (a 206th is a dead copy). They are vftables the decomp declares as plain data (`?DAT_01011d68@@3HA`, `?kVtbl_ExtraDataList@@3PAPAXA`, 18 `BSSimpleArray`, 7 `NiTMapBase`, ...), which option A does not see as vftables. `dynamic_cast` or `typeid` on such an object reads a null locator | an island that starts at a vftable the original gives a locator starts 4 bytes earlier (the locator pointer, bound to option A's copy): option A for every run the original has a locator for, not only for `??_7` names |
 | **C: TLS variable reached at several storages** | 21 | the original's thread-local flag at .tls+0x268 (`bEcho`, the console echo of condition functions) is reached at **104** relink TLS offsets: every condition function in tesconditionfunctions.cpp names it its own way (`g_bDebugLogEnabled`, `g_tlsFlag`, `bVerboseMode`, ...), and each name became its own TLS variable; a write through one is not seen through the others. `_g_tlsMode` (.tls+0x2b4) is reached at 51 | bind every SECREL relocation by the original TLS offset, as DIR32 ones are bound by address: one storage per original TLS variable (link.json still counts 1,980 TLS fields "bound by name") |
 | **C: a call reaches other code** | 43 | 71 calls in 40 functions to libcmt `memset` (0x00ec61c0) go to the decomp's unlisted byte loop `_FUN_00ec61c0`; one call to libcmt's `tolower` (0x00ec67aa) goes to `_tolower`'s fast variant `__tolower` | a call whose original target is a runtime function binds to the runtime function the inventory identifies there, never to a decomp definition named after the address or to another runtime name a unit gives it |
 | **C: a runtime function where the original took the game's copy (no name evidence)** | 36 | `std::logic_error::what` (0x0044a380, game code): libcpmt's vftable of `logic_error` reaches libcpmt's own `what`; unwind funclets call libcpmt's `~basic_string` (15) where the original calls the game's copy at 0x0044a540 | equivalent source, other compile: decide once whether the relink keeps the runtime's or the game's copy for these 20-odd names (the original took the game's) |
@@ -147,8 +150,9 @@ says how many relink storages were compared for it).
   initialisers, which the relink runs from libcpmt's own `.CRT$XCU`.
 - **C note, 1,212**: calls and pointers that reach another storage holding the original's code (1,041 addresses:
   ICF folds, inline copies, two copies of one funclet) or another copy of the same function by name (`_sprintf_s`
-  50 functions, `cos`, `__mbsnicmp`); 51 unwind funclets call libcmt's empty `__fpclear` where the original calls an
-  empty game function (both return at once).
+  50 functions, `cos` 8, `__mbsnicmp` 6); 51 unwind funclets call libcmt's empty `__fpclear` where the original
+  calls an empty game function (both return at once). "By name" trusts the recipe's names for game code, and the
+  recipe misnames things: whoever compiles the eight methods may want the `_sprintf_s` and `cos` callers as stops.
 - **A note, 1,106**: read-only items whose relink storage is shorter than the gap to the next known start while the
   rest is zero in the original: alignment padding in all the cases looked at.
 - **F note, 6,885** (W8's class, listed so that every relocation target has a row): 2,863 listed functions and
@@ -169,7 +173,8 @@ says how many relink storages were compared for it).
    no pointer, 34 in a placement's range past the item it stands for, 2 outside every placement), so no D: every
    trap is past the original's item, as docs/link.md says. The 146 vftables the original compiled without RTTI have
    no locator in the original either (93 have no pointer at slot -1 in the relink, 53 have one): not D by the class
-   definition. What is D is the other way round: 206 vftables whose original has a locator have none in the relink.
+   definition. What is D is the other way round: 206 vftables whose original has a locator have none in the relink
+   (205 of them reached).
 3. *Calibration*: stage 1 above: 0 differences of the tool's making over all placed listed functions; the 239 C
    fields are real bindings.
 4. *Everything new, classed and counted*: the tables above; one worked example per class:
@@ -193,6 +198,8 @@ says how many relink storages were compared for it).
 
 - `tools/image_diff/bytes.py`: the check. `W5_ROWS=<path>` also writes the uncombined rows (several per address:
   one per storage compared), which is how every group above was inspected.
-- `tools/out/image_diff_bytes.json`: the spec's format (`method`, `snapshot` with the commit, both SHA-256s and the
-  inputs' check, `counts`, `items`), plus `gate` (the stage 1 numbers), `acceptance`, `notes`, `problems` (19 followed
-  targets no object piece holds: synthesized import thunks and runtime pieces) and `counts_by_origin`.
+- `tools/out/image_diff_bytes.json`: the spec's format (`method`, `snapshot` with the commit and both SHA-256s,
+  `counts`, `items`), with additive extras: `snapshot.objects` (the inputs' check, the rsp's and the inventory's
+  SHA-256), `copies` on items compared at several storages, and `gate` (the stage 1 numbers), `acceptance`, `notes`,
+  `problems` (19 followed targets no object piece holds: synthesized import thunks and runtime pieces) and
+  `counts_by_origin`. One item per line, 34.5 MB; regenerated by the command above in about a minute.

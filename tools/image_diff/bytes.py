@@ -1387,24 +1387,35 @@ class Check:
         self.dead_copies()
         return time.time() - t0
 
+    def referenced(self, x, y, n):
+        """Does anything reach the relink's storage [y, y + n) standing for x: a compared field, or any address field
+        of the relink pointing into it?"""
+        if y in self.reach.get(x, ()):
+            return True
+        if not hasattr(self, '_targets'):
+            self._targets = sorted({self.r.u32(p) for p in self.r.reloc_list})
+        i = bisect.bisect_left(self._targets, y)
+        return i < len(self._targets) and self._targets[i] < y + max(1, n)
+
     def dead_copies(self):
         """A storage compared because a name places it (globals.obj, object or runtime data) that no compared field
-        reaches and no address field of the relink points into is a dead copy: its differences are notes."""
-        targets = sorted({self.r.u32(p) for p in self.r.reloc_list})
+        reaches and no address field of the relink points into is a dead copy: its differences are notes. So is a
+        vftable without its locator that nothing in the relink stores."""
         for row in self.rows:
-            if row['class'] in ('OK', 'F') or row['origin'] not in ('globals', 'objdata', 'libdata') \
+            if row['class'] in ('OK', 'F') or row['origin'] not in ('globals', 'objdata', 'libdata', 'locator') \
                     or row.get('severity') != 'stop' or not row['relink_addr']:
                 continue
             x, y = int(row['orig'], 16), int(row['relink_addr'], 16)
-            n = max(1, row['relink_size'])
-            if y in self.reach.get(x, ()):
-                continue
-            i = bisect.bisect_left(targets, y)
-            if i < len(targets) and targets[i] < y + n:
+            n = row['relink_size']
+            if row['origin'] == 'locator':
+                # the row is slot -1; the storage that must be referenced is the vftable after it
+                x, y, n = x + 4, y + 4, self.known.extent(x + 4)
+            if self.referenced(x, y, n):
                 continue
             row['severity'] = 'note'
             row['detail'] = row.get('detail', '') + '; nothing in the relink points at this storage (a dead copy)'
-            self.notes['differences in storages nothing in the relink points at (dead copies)'] += 1
+            self.notes['differences in storages nothing in the relink points at (dead copies): %s' %
+                       row['origin']] += 1
 
     def globals_islands(self):
         """Each globals.obj island compared over its whole range (its relocations are the fields), then cut into the
