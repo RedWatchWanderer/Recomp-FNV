@@ -19,6 +19,7 @@ must not use lose their relocations. The edits:
   patch(sec, offset, raw)          bytes of a section's contents (the field of an added or deleted relocation)
   set_selection(sec, selection)    a COMDAT section's selection (its section symbol's aux record)
   set_flags(sec, flags)            the section header's characteristics
+  set_section_name(sec, name)      the section's name (8 bytes at most) and its section symbol's
 
 Section contents and relocation tables stay where they are (a deleted relocation shortens the table in place; a
 table that grows is copied, with its additions, to just before the symbol table); the symbol table is rewritten with
@@ -253,6 +254,19 @@ class CoffEdit:
 
     def set_flags(self, sec, flags):
         struct.pack_into('<I', self.data, self.section_header(sec) + 36, flags)
+        self.changed = True
+
+    def set_section_name(self, sec, name):
+        """A section's name (at most 8 bytes, kept in the header itself), and its section symbol's with it: the
+        linker groups and orders contributions by name (.tls$G... before .tls$Z)."""
+        raw = name.encode('latin-1')
+        if len(raw) > 8:
+            raise ValueError('%s: section name %r is longer than 8 bytes' % (self.name, name))
+        h = self.section_header(sec)
+        self.data[h:h + 8] = raw.ljust(8, b'\0')
+        si = self.section_symbol.get(sec)
+        if si is not None:
+            self.rename(si, name)
         self.changed = True
 
     # -- writing ----------------------------------------------------------------------------------------------------
