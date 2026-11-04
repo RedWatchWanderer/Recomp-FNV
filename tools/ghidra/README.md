@@ -15,6 +15,7 @@ change there.
 | `analyze_image.ps1` | the procedure: two headless runs (import, then analysis and export), or a read-only re-export |
 | `ConfigureAnalysis.java` | pre-script: sets the compiler to Visual Studio (not with the argument `legacy`) and switches "Decompiler Parameter ID" off |
 | `ExportFunctions.java` | post-script: every function, every non-function label in executable memory, the blocks and a coverage map of code, data and undefined bytes, plus the compiler and whether the program was analysed. Layout and names only, no bytes |
+| `diff_analyses.py` | two exports side by side, and the two inventories `out_of_scope.py` makes from them: functions added, removed, resized, split, merged; items re-cut; the link's code islands those touch (`docs/ghidra_reanalysis.md`) |
 
 ## Running it
 
