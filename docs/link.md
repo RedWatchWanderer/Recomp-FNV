@@ -331,29 +331,31 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
 
    The binding rules it took, found by the census or by the static checks on the stage's relink, all in milestone 2's
    style (a reference goes to what the original's pointer names, verified at the site); counts are the stage relink's:
-   - **a runtime COMDAT name the objects define keeps the game's copy** (50 names): step 1 had handed every name a
+   1. **a runtime COMDAT name the objects define keeps the game's copy** (50 names): step 1 had handed every name a
      runtime library defines to the library and killed the objects' copies (240 names), so a kept reference to 2.0
      (`__real@4000000000000000`, which nibsplinebasis.obj defines itself) pulled libcmt's `_bessel_.obj`, "true"
      libcpmt's `wlocale.obj`, and so on: whole under `/OPT:NOREF`, and pulling more. The original's linker read the
      objects first, and the runtime's code reads the game's copy by its name. The rule covers literals and float
      constants, and other names no member of the original defines;
-   - **a kept vftable's locator slot holds what the original has at vftable - 4**: the original's locator (option A's
-     copy) where it has one (82), else the original's dword (200, classes without RTTI in the original); the 227
+   2. **a kept vftable's locator slot holds what the original has at vftable - 4**: the original's locator (option A's
+     copy) where it has one (82), else the original's dword (200, classes without RTTI in the original, none with a
+     fixup there: 174 dwords that are no image address, 26 image-range values that are another item's tail, string
+     bytes such as `"ask\0"`, and none pointing at a locator-shaped record, so no locator Ghidra missed); the 227
      sections of decomp RTTI records behind about 34 vftables leave;
-   - **a copy of a listed function is not bound "here"**: code verified at an address a listed function owns is a
+   3. **a copy of a listed function is not bound "here"**: code verified at an address a listed function owns is a
      copy, and the reference goes to the listed function (244; tesobject_ob1_variant.obj's inline copy constructors of
      `ios_base::failure` and `runtime_error`, byte for byte 0x00aca390 and 0x00aca270, came in with its newly kept
      throw);
-   - **the runtime's own variable owns its address**: a non-COMDAT variable of libcmt or libcpmt a unit's map places
+   4. **the runtime's own variable owns its address**: a non-COMDAT variable of libcmt or libcpmt a unit's map places
      (`std::locale::id::_Id_cnt` at 0x0126fba0, two counters of facet ids before), and a name globals.obj would store
      there follows it (6 references); R8's `codecvt<char>::id`, a COMDAT, stays as analysed (Hazards);
-   - **read-only data shorter than the original's item gives way to the original's copy** where a verified site
+   5. **read-only data shorter than the original's item gives way to the original's copy** where a verified site
      reaches it and the rest of the item holds data (4 items, 124 bytes, 56 references: `?DAT_010ec990@@3MB` is 4 of
      the original's 0x50 bytes that its listed functions index; zeros after a definition are alignment padding);
-   - **a removed section's symbols lie past the image in the map** (`coff_edit.set_value`; a symbol step 1 made a
+   6. **a removed section's symbols lie past the image in the map** (`coff_edit.set_value`; a symbol step 1 made a
      reference keeps 0, a value would make it COMMON): the image base that `___tmainCRTStartup` addresses had read as
      a removed funclet;
-   - **a literal the original's runtime reads under another name owns its address**. The original's linker folded
+   7. **a literal the original's runtime reads under another name owns its address**. The original's linker folded
      identical read-only COMDATs: libcmt's `L"\0"` (`??_C@_13NOLLCAOD@...`, which `__crtLCMapStringA_stat` and
      `__crtGetStringTypeA_stat` read) and the units' `__real@00000000` are one item of four zero bytes at
      0x01011d78, with 18 more unit names. Under `/OPT:NOICF` they were two storages. Now the units' literal takes the
@@ -361,9 +363,10 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      bytes, as the survey keys it by section), the runtime's literal owns the address (`lib_data_at`, like the
      runtime's variables), an object's definition there with the same bytes gives way (hkdisplaybox_rtm_variant.obj's
      `?DAT_01011d78@@3MB`), A1.4 aliases onto it name the runtime's literal itself (14: `/ALTERNATENAME` does not
-     chain), and rule 7 counts the runtime's literal as holding the original's bytes. A first version gave such names
-     to the library instead: it never made one storage, and link.exe took the first member defining each name,
-     pulling `undname.obj` for `""`, `wild.obj` for `"."` and `_xmmi2_fp_emul_.obj` for `__real@00000000`, and
+     chain), and the debt's rule 7 (an alias onto a literal of other bytes gets the original's) counts the runtime's
+     literal as holding the original's bytes. Rule B of commit ce08f99, withdrawn, gave such names to the library
+     instead: it never made one storage, and link.exe took the first member defining each name, pulling
+     `undname.obj` for `""`, `wild.obj` for `"."` and `_xmmi2_fp_emul_.obj` for `__real@00000000`, and
      `mbsnbcpy_s.obj` behind `wild.obj`. Three such addresses are left as they were, a game `$SG` static and the
      runtime's literal in two storages with the same bytes (0x01011584 `""`, 0x0101ffbc `"*"`, 0x01020760 `"0"`): no
      check stops there.
@@ -372,9 +375,10 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    has, through code its own `/OPT:REF` discarded: the original pruned library COMDATs, and 155 of its 318 members are
    partial in its image, `wcerr.obj` 1 of 240 code sections; 4 by game references: `nomemoryh`, `wiostrea`, `cout`,
    `cin`) with 6 kernel32 imports the original lacks, and 8 the original has and the relink lacks (7 for stage 3b2,
-   and `wperror`); 26 `.rdata` and 27 `.data` symbols of kept object sections without an original address,
-   unreferenced definitions inside kept non-COMDAT sections (zlib's `_deflate_copyright`, string ends such as
-   `?g_szPipboyEnd@@3QBDB`, Havok constants) that only stage 3c1's split separates.
+   and `wperror`); 28 symbols of kept object sections outside every verified piece of their section (26 in
+   `.rdata`, 2 in `.data`: 18 of the decomp's string-end markers such as `?g_szPipboyEnd@@3QBDB`, Havok constants,
+   two function pointers, zlib's copyright strings), unreferenced, which only stage 3c1's split separates (the 25
+   COMMON variables `tools/layout_diff.py` had counted with them are the runtime's).
 
 ## Measured, step by step
 
@@ -432,10 +436,15 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 | an owner longer than the original's vftable (rule 2): an object's complete `??_7hkpEntityListener@@6B@`, now the owner, declares two slots past the original's six; they hold the trap (`_fnv_unreachable`), which byte-identical code never reaches | the object | 2 slots | |
 | whole items (rule 4): the gaps of 1 to 16 bytes between islands of one item, and tables to their terminator (the NVAPI table, 360 pairs: 2,888 bytes) | `globals.obj` | 3,184 -> 2,029 islands | +4,904 |
 | writable and read-only bytes (rules 6 and 7): 6 statics the decomp declares const at an address the original writes; 5 statics of other bytes at a read-only address (kNegMax among them) and 172 A1.4 aliases onto literals of other bytes, now the original's (stage 3a: 11 aliases, as the objects keep their literals, binding rule 1 of the stage) | `globals.obj` | 183 names (22 since stage 3a) | +183 |
-| read-only data shorter than the original's item (stage 3a): where a verified site reaches an object's definition that ends before the original's item does and the rest of the item holds data, the original's item (0x01015f5c, 0x01017d10, 0x010959f4, 0x010ec990) | `globals.obj` | 4 items | 124 |
+| read-only data shorter than the original's item (stage 3a, binding rule 5): where a verified site reaches an object's definition that ends before the original's item does and the rest of the item holds data, the original's copy of the item (0x01015f5c, 0x01017d10, 0x010959f4, 0x010ec990; the one at 0x01015f5c was inside an island already). A source fix retires each: the declaration's size, re-matched byte for byte | `globals.obj` | 4 items | 124 (112 new) |
 
 After the seven rules globals.obj held 737,610 bytes of your image in 2,033 islands; after stage 3a it holds 737,624
-in 2,029 (`tools/out/link.json`, `globals`).
+in 2,029 (`tools/out/link.json`, `globals`). The change, island by island against the baseline link
+(`link_globals_map.json`): binding rule 5 adds 112 bytes (the island at 0x01017d20 now starts at 0x01017d10, +16; the
+islands around 0x010959f4 and 0x010ec990 join, +16 and +80, two islands fewer); binding rule 1, the objects keeping
+their own literals, takes 98 (three islands leave: 0x01011584, `""`, 1 byte; 0x01012648, 2; 0x01015890, 8; thirteen
+lose the 2 to 16 bytes at their ends that are an object's literal now; the island at 0x01063a18 splits at 0x01063cbc,
+one island more): +14 bytes, 4 islands fewer.
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
 every data island. Each is a place where source should replace the original's bytes.
