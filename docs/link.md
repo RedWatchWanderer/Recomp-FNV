@@ -386,13 +386,13 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    `.text$<key>`, then `.text$x`, `.text$yc`, `.text$yd`), so every kept code section of the objects is named by its
    original address, `.text$<eight lowercase hex digits>` (a COFF long name, `/<offset>` into the string table:
    `tools/coff_edit.py`), and so are code.obj's islands (`tools/gen_code.py`, each island its own bytes, no padding):
-   74,810 keys, 68,655 listed functions (the 2 libcmt twins stay with the runtime), 3,882 funclet sections whole and
-   844 pieces of split ones, 43 other sections of verified code, 1,386 islands. A section's key is where its offset
+   74,809 keys, 68,655 listed functions (the 2 libcmt twins stay with the runtime), 3,883 funclet sections whole and
+   843 pieces of split ones, 43 other sections of verified code, 1,385 islands. A section's key is where its offset
    0 stands in the original, the base its verified places give. Each is aligned by the rule of the plan: the
    smallest power of two that divides its original address and exceeds the gap after the original's previous piece,
    at most 16 (`code_alignment`; the previous piece is the latest end at or before it among the recipe's functions
    and EH tails, the inventory's items, the keyed sections and the islands). The objects' sections take 16 (32,182),
-   8 (15,672), 4 (6,288), 2 (15,308) or 1 (3,974), the islands 16 (660), 8 (272), 4 (122), 2 (100) or 1 (232).
+   8 (15,673), 4 (6,288), 2 (15,308) or 1 (3,973), the islands 16 (660), 8 (271), 4 (122), 2 (100) or 1 (232).
    link.exe takes 48 s with the 75,000 section names.
 
    Everything the keys do not name sits in plain `.text`, before the first key: the runtime's code (libcmt 216,822
@@ -405,6 +405,14 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    each span's size keyed at its address instead (14, 154,144 bytes, none of your image's bytes, nothing references
    them), so that every key sits at its original address plus K.
 
+   What proves the bindings right is that byte comparison, made on the placeholders' link (`tools/layout_diff.py`,
+   `keys`, `shifted_code`): its one run is the whole of 0x00401000..0x00fde58b at the original address plus K, and every
+   byte of it equals the original's but the dwords either image relocates and the fields stage 3b2's code explains
+   (calls into a placeholder, through code.obj's runtime-name thunks, to link.exe's import thunks), and the
+   placeholders. Without placeholders the comparison runs per run of one displacement and cannot see a rel32 whose
+   original target lies in another run (a funclet's jump to a destructor), so its own 0 differing bytes prove only
+   the layout inside each run. Both links come from the same code; only code.obj's placeholders differ.
+
    The rules the keys took, each found on a trial link (`C:/fnv-toolchain/link_m3b1/k1` to `k9`):
    1. **one owner per folded code piece** (`code_piece_owner`): the original's linker folded identical EH. One
       FuncInfo (0x0113f3b0) and one funclet with its handler stub (0x00eeb0f0, 38 bytes) serve 209 functions, while
@@ -415,7 +423,7 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
       another object reaches by name is live (it had counted only for plain data).
    2. **one section per piece** (`split_plan`, `Obj.write` with `coff_edit.split_section`): a kept funclet section
       whose pieces are not all verified at one base, or that holds dead ones, is cut at its funclets and handler
-      stub. 360 sections: 844 live verified pieces keyed at their own addresses, 604 dead pieces (7,123 bytes:
+      stub. 359 sections: 843 live verified pieces keyed at their own addresses, 598 dead pieces (7,063 bytes:
       funclets a unit compiles to other bytes than the original's, whose island owns the address) removed. Before,
       171 such sections had stood unkeyed. A piece's symbols move to new records after its own section symbol
       (link.exe wants a COMDAT section's section symbol first: LNK1162), the old records become absolute statics
@@ -432,7 +440,13 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
       and is a root of the kept set (43 sections; code.obj 4 islands fewer, 70 bytes), and an EH piece that owns its
       address is live. Stage 3a's 7 deferred code sections: 4 come back keyed; 3 are copies (the 2 of listed
       functions, and one of the two adjustor thunks at 0x00631840).
-   6. **islands kept for identity** (`identity_islands`, once everything else has said what it needs): the
+   6. **an EH piece no verified table reached, at its section's base**: in an EH section whose verified pieces stand
+      at one base, such a piece is the original's at that base where the inventory's EH item starts there and its
+      bytes match (`place_sections`). hkpworldoperationutil.obj's six funclets of `??1FUN_00c6aca0` (0x00f30a90 on)
+      compile byte for byte but had been islands: the unit's FuncInfo differs, so the original's copy replaces it and
+      points at the original's funclets, while the unit's stub, which the parent pushes, was verified. code.obj's EH
+      islands now hold only EH the units compile differently (598) or EH of unlisted parents (476).
+   7. **islands kept for identity** (`identity_islands`, once everything else has said what it needs): the
       original's code nothing references and nothing provides gets an island all the same, 3 (the 1-byte functions
       at 0x00d96520, 0x00e2abe0 and 0x00e5cef0). The plan had counted 154 EH pieces and 38 functions: the EH pieces
       are the units' own once split and owned, and 35 of the functions code.obj holds since 3a's kept set reaches
@@ -500,7 +514,7 @@ Two kinds (stage 3b1): what something in the link **references**, which a missin
 | dynamic initialisers no unit lists | `code.obj` | referenced | 534 | 51,682 |
 | atexit destructors they register (since stage 3b1, 4 items end where an object's verified destructor begins: 14,709 bytes before) | `code.obj` | referenced | 286 | 14,636 |
 | EH pieces of those | `code.obj` | referenced | 476 | 7,262 |
-| EH tails of listed functions whose compiled EH differs | `code.obj` | referenced | 604 | 9,902 |
+| EH tails of listed functions whose compiled EH differs (since stage 3b1, 6 funclets their unit compiles byte for byte are the unit's: 604 and 9,902 before) | `code.obj` | referenced | 598 | 9,842 |
 | C++ initialiser table (51,142 slots between the original's `__xc_a` and `__xc_z`, 51,144 counting both) | `code.obj` `.CRT$XCT`/`.CRT$XCV` | referenced | 17,725 entries | |
 | runtime-name thunks ("any" COMDAT) | `code.obj` | referenced | 14 | 70 |
 | data no object defines (A1.4) | `globals.obj` | referenced | 36,715 names | 0.5 MB in all |

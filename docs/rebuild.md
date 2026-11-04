@@ -302,7 +302,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    "Checks of the executable"].
 
    **Checkpoints.** `tools/out/code_islands.json`
-   `082103d36318d7ec70a281190aa2fb1933450714072f85440bfba290d0dd7d42`, and the relink itself. link.exe stamps the
+   `fd95c7ff034808f1fba742e131234f4d2a0f8b02c3ceb2bc45c2c1c1807bc82f`, and the relink itself. link.exe stamps the
    link's time into the PE header (the COFF header's `TimeDateStamp`, 4 bytes at `e_lfanew + 8`) and `/RELEASE` writes
    a checksum over the file (the optional header's `CheckSum`, 4 bytes at `e_lfanew + 88`); the command reads
    `e_lfanew` from the file (`0x100` for the stage 3a relink, `0x108` before it), so today they sit at file offsets
@@ -316,7 +316,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    | the value | your relink |
    |---|---|
-   | `6b4d030d0726b0737a564cc49611674f1bc89334bcbe3dd1348ac0da8edc54c3` | **the project's**: the checkpoint (milestone 3, stage 3b1: the stage's relink and a second link of the same code in another folder gave it; stage 3a's was `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
+   | `6b4d030d0726b0737a564cc49611674f1bc89334bcbe3dd1348ac0da8edc54c3` | **the project's**: the checkpoint (milestone 3, stage 3b1: the stage's relink and a second link of the same code in another folder gave it, with `code_islands.json` and the generated objects byte-identical; stage 3a's was `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
    | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra, as the code stood before stage 3a (the kit trial's, with or without `eh_check.py`); not re-measured since: the stage's link gives that relink another value |
    | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
 

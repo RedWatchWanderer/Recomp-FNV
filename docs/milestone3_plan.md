@@ -654,30 +654,32 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   span's size, which is no multiple of 16 after the runtime. `tools/link.py --placeholders` writes an INT3 section of
   each span's size keyed at its address (14, 154,144 bytes, none of your image's bytes) so that every key sits at its
   original address plus K: measured, not the stage's default [the manager's decision].
-- **Measured** (the stage relink, `link_m3b1/k9`, commit bdedbee; `docs/link.md`, "What `link.py` does", step 6):
+- **Measured** (the stage relink, `link_m3b1/k11`, commit 8f97dd3; `docs/link.md`, "What `link.py` does", step 6):
   K = 237,936 (plain `.text`: libcmt 216,822 bytes, libcpmt 19,392, link.exe's 286 import thunks 1,716; nothing of the
-  objects'). 74,810 keys: listed functions 68,655 (the 2 libcmt twins with the runtime), funclet sections 3,882 whole
-  and 844 pieces of 360 split ones (604 dead pieces removed), 43 other sections of verified code, 1,386 islands
-  (1,995 items, 87,781 bytes [1,996, 87,921]: 3 kept for identity, the three 1-byte functions; the debt's 192 were
-  not needed, the EH pieces being the units' own once split and owned). Displacement breaks 15 [44,642 in the plan's
+  objects'). 74,809 keys: listed functions 68,655 (the 2 libcmt twins with the runtime), funclet sections 3,883 whole
+  and 843 pieces of 359 split ones (598 dead pieces removed), 43 other sections of verified code, 1,385 islands
+  (1,989 items, 87,721 bytes [1,996, 87,921]: 3 kept for identity, the three 1-byte functions; the debt's 192 were
+  not needed, the EH pieces being the units' own once split and owned, and no EH island over an item its unit
+  compiles byte for byte). Displacement breaks 15 [44,642 in the plan's
   baseline; 1,351 in the first keyed link]: all at 3b2's spans (NVAPI 4, the runtime 1, DirectInput 2, the
   library's `.text$x` 1, `.text$yc` 3, `.text$yd` 2) and 2 alignment shifts right behind them; 16 runs, every one
   byte for byte the original's after its shift, outside the relocated dwords, the rel32 fields aimed outside the
   run and 81 calls through code.obj's runtime-name thunks (12,286,765 bytes compared, 0 differing). At the original
   address plus K: 0x00401000..0x009feac4, 25,339 keys and 25,294 listed functions; then K - 2,128 to the runtime
   (21,388 keys), and after it the EH (4,189 parents, one run, in the original's order, inversions 0), initialisers and
-  destructors at K - 153,792 and K - 154,080. With `--placeholders` (`link_m3b1/k8p`): 1 run, 0 breaks; 74,810 keys,
-  68,655 listed functions, 1,995 islands and 4,189 EH parents at their original address plus K; the whole of
+  destructors at K - 153,792 and K - 154,080. With `--placeholders` (`link_m3b1/k11p`, the same code): 1 run, 0 breaks;
+  74,809 keys, 68,655 listed functions, 1,989 islands and 4,189 EH parents at their original address plus K; the whole of
   0x00401000..0x00fde58b (12,440,971 bytes, the original's `.text`) equal outside the relocated dwords and 3b2's own
   (rel32 into the placeholders 26,082, through the thunks 128, to link.exe's import thunks 12). The rules it took: one
   owner per folded code piece (the original folded identical EH: 598 keys had carried 2,689 sections), one section
   per funclet piece, a label starts no piece, a code piece verified only as a whole, the objects' verified code before
-  islands (3a's 7 deferred code sections: 4 back, 3 copies), islands kept for identity. Stage 3a's leftovers: the
+  islands (3a's 7 deferred code sections: 4 back, 3 copies), an EH piece no verified table reached placed at its
+  section's base by the inventory (6), islands kept for identity. Stage 3a's leftovers: the
   765 unverified funclets all left (each a unit's copy that differs; the original's piece comes from an island
   already counted or the owner's copy: no original EH piece is without a key); of the 343 dead-piece relocations 338
   left with their pieces, 1 restored, 4 in `.data` (3c1's); the only original code no key covers is 3b2's. link.exe 0
   unresolved, 0 LNK2005, 8 LNK4078; the RVA-0 gate, the TLS check and `check_inittab.py` (61,684 slots, 17,741
-  entries) as in 3a. Static checks (snapshot `snapshot_3b1`): W1 4 / 270 / 4,269 / 144,427, W5 6 / 3 / 1,190 /
+  entries) as in 3a. Static checks (snapshot `snapshot_3b1`): W1 4 / 270 / 4,269 / 144,421, W5 6 / 3 / 1,190 /
   172,891, W7 2 / 1 / 350 / 48,977, W8 0 / 146 / 177 / 85,367 (stop / debt / note / OK; 3a's 4 / 270 / 4,878, 6 / 3
   / 2,979, 3 / 1 / 872, 0 / 146 / 181): no stop up, W7's EH-handler stop at 0x00f1c688 gone, the notes down by the
   folded copies one owner each.
