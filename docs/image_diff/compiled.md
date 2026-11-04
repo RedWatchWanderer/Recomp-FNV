@@ -15,9 +15,9 @@ the tables change with the JSONs while the prose stays.
 ## The inputs
 
 Every JSON was regenerated from main in this worktree with each method's own command (its report's "Running it"),
-except W6's, which needs the game: it is the W6 worktree's `tools/out/image_diff_runtime.json` (written 2026-11-04
-00:08, before W6's follow-up runs; the follow-up's results, the 73 destructor hits and the +0x294 trace, are in
-`runtime.md` only). W3's `ghidra_compare.py compare` ran on the published exports; no Ghidra analysis was rerun.
+except W6's, which needs the game: it is the W6 worktree's `tools/out/image_diff_runtime.json` (9,583,780 bytes,
+SHA-256 `3848636837c6d7cd79e3db10e71374d345929e75c285914b323bc7ffec11931f`, written 2026-11-04 00:08, before W6's
+follow-up runs; the follow-up's results, the 73 destructor hits and the +0x294 trace, are in `runtime.md` only). W3's `ghidra_compare.py compare` ran on the published exports; no Ghidra analysis was rerun.
 
 <!-- compile:inputs -->
 |  | method | SHA-256 | items | addresses | A | B | C | D | E | F | OK | how |
@@ -141,7 +141,7 @@ The disagreements, every group with its reason; at stop and debt severity every 
 | 2 | R2 | W1 C | W3 W5 W7 | miss | W3 compares each function's EH by states, try blocks, handlers and funclets, not each clause's caught type (it caught one: the .?AUExcQ@@ record); W5 keys the SpeedTree catches on the descriptor 0x01185d14 it sees at two storages; W7 keys the SpeedTree catches on the 29 catch clauses (handler arrays) | strict 2 | `0x0117030c` EH try-block map, `0x0117065c` EH try-block map |
 | 2 | R2 | W2 C W3 C W4 B W5 C | W1 W6 | definition | W1 keys a wrong-class reference on the function or handler array that holds it; W6 compares a descriptor's run-time bytes; which descriptor code passes is not data | strict 2 | `0x01183a1c` _DAT_01183a1c, `0x01186a18` ?DAT_01186a18@@3PADA |
 | 2 | R2,R6 | W1 C W5 B W7 C | W3 | miss | W3 compares each function's EH by states, try blocks, handlers and funclets, not each clause's caught type (it caught one: the .?AUExcQ@@ record) | strict 2 | `0x01170320` EH handler array, `0x01170670` EH handler array |
-| 2 | R3,R9 | W2 A W3 C W5 C | W1 W4 W6 | miss | W1 its stated blind spot: T's inverse runs to the next map name, so a reference past a short island into padding reads as translated; W4 judges name + offset by content; zero bytes (.bss) match by accident (its P4 caveat: 6,398 fields not judged); W6 compares values at five moments; equal values hide a split storage | strict 2 | `0x011b2e90` _DAT_011b2e90, `0x011b3770` _sweepBias |
+| 2 | R3,R9 | W2 A W3 C W5 C | W1 W4 W6 | definition | W1 counts a second storage nothing writes as a note; W4 counts a second storage nothing points at as a note; W6 compares the original's layout copy at five moments | strict 2 | `0x011b2e90` _DAT_011b2e90, `0x011b3770` _sweepBias |
 | 2 | R4 | W1 C W8 A | W3 W4 W5 | definition | W3 keys it on the vftable item; W4 keys it on the vftable item (P1-P3, P7); W5 keys it on the vftable item | strict 2 | `0x00d2eae0` ?FUN_00d2eae0@hkpBvTreeStreamAgent@fnv_00d2eae0…, `0x00dd52a0` ?InitFromSource@FUN_00dd52a0_cls@@QAEPAV1@PAUSp… |
 | 2 | R4 | W5 B | W1 W3 W4 | definition | SpawnedBase's own RTTI (1 base class where the original has 5) and hkpMoppShapeMediator's descriptor: W5 follows the 1-slot `??_7SpawnedBase@@6B@` into them; the others key the store on the vftable 0x010d7bb8 (R4) | strict 2 | `0x011373e4` class hierarchy descriptor, `0x01137408` base class descriptor |
 | 2 | R5 | W1 D W2 D W3 D W5 D | W4 W8 | definition | W4 checks slot -1 of the 2,324 vftables the link places as vftables; these it copies as plain data; W8 compares a vftable's code-pointer slots, not its slot -1 | strict 2 | `0x010664c4` $SG6086, `0x010c771c` ?DAT_010c771c@@3HA |
@@ -506,8 +506,9 @@ is whatever precedes the island.
 - **W5's 206** = 205 + QuantityMenu (0x010701c4), whose relink storage is a decomp `int` holding the first slot's
   address as a number. The others class that `int` under vftable identity (R4).
 - **W2's 2** (0x010664c4, 0x010c771c) are the vftables a unit names as a vftable; W2 measures the others as data.
-- **W4's 1** (0x010ce838) is the only one among the 2,324 vftables it treats as vftables. The other 210 are
-  outside its universe, not missed.
+- **W4's 1** (0x010ce838) is the only one among the 2,324 vftables it treats as vftables. Of those, 2,182 slots -1
+  hold the copy of the original's locator, and 6 runtime-library vftables (std exceptions, `ios_base`) hold the
+  library's own locator of the same class (`linkrecords.md`). The other 210 are outside its universe, not missed.
 - **W8's 0**: W8 compares a vftable's code-pointer slots, not slot -1.
 
 So the union is 211 vftables, and every method's number is accounted for. Of the 211, 205 are on the strict walk
