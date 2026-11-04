@@ -395,8 +395,9 @@ From `tools/link.py` (details, the table per step and the debt in `docs/link.md`
   hardware check, which sends it to `FalloutNVLauncher.exe` (the original, run the same way, passes it). Eleven
   launches each found one of the hazards above; `docs/link.md` has the table. *Erratum (milestone 2): the original
   run that way never got past its Steam stub, so it passed nothing; the hardware check itself was right (§14).*
-- **Debt**: 87,977 bytes of code (1,993 items: initialisers, destructors, EH, 89 small functions) come from your
-  image through `code.obj`, and 6,102 more data names through `globals.obj`; `tools/out/code_islands.json` lists them.
+- **Debt**: 87,921 bytes of code (1,996 items: initialisers, destructors, EH, 92 small functions; 87,977, 1,993 and
+  89 before the inventory's switch to the redone Ghidra analysis, `docs/ghidra_reanalysis.md`) come from your image
+  through `code.obj`, and 6,102 more data names through `globals.obj`; `tools/out/code_islands.json` lists them.
 - **Reached**: 65,794 of the 68,657 listed addresses (10.80 of 11.46 MB) are placed in the image by their own symbol
   (link.py counts 65,795 of 68,655). The rest are not reachable from WinMain, the initialiser table or the runtime in
   the relink, and 2,799 of the 2,860 link.py misses the original cannot reach either (`docs/image_diff/compiled.md`).
