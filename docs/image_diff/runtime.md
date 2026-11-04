@@ -330,10 +330,14 @@ original's 5,830 (launches 66 and 69) as two walks touching different parts of t
 gap stays, so it is this. The format stays the original's (the original loads the relink's saves, launch 71), but
 every relink save carries them; where the two programs part is traced in the next section.
 
-## Where the changed forms part (follow-up: seven runs, no fix)
+## Where the changed forms part (follow-up: eight runs, no fix)
 
 Two questions: where the relink and the original part for the extra records, and whether `hkpBvTreeStreamAgent`'s
 deleting destructor, which stores a 4-slot static vftable, runs at all.
+
+**The extra change forms are rule 1's TLS split of the original's TLS +0x294 (the per-thread save-load flags),
+proven on `0x00103e19`:** the original's `ShouldSaveForm` reads 1 there and refuses; the relink's setter writes 1 to
+its copy at +0xc07c, its getter reads its own copy at +0x12074 (0), and the change is recorded.
 
 One of the 390, `0x00103e19` (a placed reference of `FalloutNV.esm`), followed through the round trip of your
 autosave in each program (runs F3): every `NotifyFormIDChanged` (0x0084a690) for it, the calling thread's save-load
@@ -355,13 +359,15 @@ through `GetAllowChanges` 0x00570f00, which also asks `BGSSaveLoadGame`+0x244) r
 eax,[edx+0x294]` in the original, `mov eax,[edx+0x12074]` in the relink (0x00c5c956), while the relink's setter writes
 `mov [edx+0xc07c],ecx` (0x00903dd4).
 In the original all six users of the word reach TLS offset 0x294; in the relink each unit has its own copy of the
-decomp's TLS block and the six users reach six offsets, so none of its readers reads what a writer wrote:
+decomp's TLS block and the six users reach six offsets, so none of its readers reads what a writer wrote. The six are
+exactly W1's six copies of the original's +0x294 (`reloc.md`, rule 1: written through one copy, read through another)
+and W7's six storages of it (`image_diff_pe.json`, `extra.tls`), which name the copy each unit's compile got:
 
-| bit | written by (original, relink) | read by (original, relink) | relink offset written / read |
+| bit | written by (original, relink; unit) | read by (original, relink; unit) | relink storage written / read |
 |---|---|---|---|
-| 0x1 changes disallowed | `SetThreadAllowChanges` 0x004623f0, 0x00903d90 | `GetThreadAllowChanges` 0x00462480, 0x00c5c940 | 0xc07c / 0x12074 |
-| 0x2 (set around `FormReconstructionMap`'s rebuild) | 0x00849c00, 0x00764390 | 0x00469570, 0x00c5c970 | 0x1dfc / 0x1230c |
-| 0x4 saving (set for the whole of `SaveGame`) | `SetFlag4` 0x00843c10, 0x0075ebb0 | 0x004121b0, 0x007c78f0 | 0x1b60 / 0x2a1c |
+| 0x1 changes disallowed | `SetThreadAllowChanges` 0x004623f0, 0x00903d90; `fallout_shared/tesdatahandler.cpp` | `GetThreadAllowChanges` 0x00462480, 0x00c5c940; `staging/blk_00460000_od.cpp` | +0xc07c `g_tls_004623f0`+0x294 / +0x12074 `g_tls462480`+0x294 |
+| 0x2 (set around `FormReconstructionMap`'s rebuild) | 0x00849c00, 0x00764390; `bgssaveloadgame.cpp` | 0x00469570, 0x00c5c970; `staging/blk_00460000_od.cpp` | +0x1dfc `DAT_00843c10_tls`+0x29c / +0x1230c `TLS_PAD`+0x294 |
+| 0x4 saving (set for the whole of `SaveGame`) | `SetFlag4` 0x00843c10, 0x0075ebb0; `bgsreconstructformsinallfilesmap.cpp` | 0x004121b0, 0x007c78f0; `fallout_shared/extradatalist.cpp` | +0x1b60 `DAT_00843c10_tls` / +0x2a1c `g_tls`(0x0040f900)+0x4f4 |
 
 The finding it correlates with is **the TLS split** (stop): the 32 call sites of `SetThreadAllowChanges` (14
 functions: cell loading 0x00550500 and 0x00542d40, `InitReference` 0x0055d760, `RemoveNonPersistentRefs`,
@@ -377,16 +383,34 @@ matches were, corrected above). F2 still shows the start-up case: a reference lo
 words clear, and `ShouldSaveForm` refuses for another reason than the thread word.
 
 **The destructor** of `hkpBvTreeStreamAgent` that stores the 4-slot vftable: the store is `mov dword ptr [esi],
-vftable` at +0x3 of the function at 0x00d2eae0, original 0x00d2eae3, relink 0x00b67723. **Not measured yet:** my
-breakpoint went to +0x5 (0x00d2eae5, which the probe placed at relink 0x00b67725), the first byte of that
-instruction's immediate, where an INT3 is never executed. So the five runs that armed it (F1 in both programs, the
-milestone's Goodsprings play with its walk, save and quit in both, F2) say nothing about whether the destructor runs.
-Had it run, the store would have written a vftable pointer with that byte changed into an object being destroyed; no
-run crashed.
+vftable` at +0x3 of the function at 0x00d2eae0, original 0x00d2eae3, relink 0x00b67723. My first five runs (F1 in
+both programs, the milestone's Goodsprings play in both, F2) **measured nothing**: their breakpoint went to +0x5
+(0x00d2eae5, which the probe placed at relink 0x00b67725), the first byte of that instruction's immediate, where an
+INT3 is never executed. One more relink run with the breakpoint at 0x00d2eae3 (the probe resolves it to exactly
+0x00b67723), the milestone's Goodsprings play from the 60 s attach: **hit 73 times**, on two threads (52 and 21),
+every time from Havok removing a collision agent:
+
+| part of the play | hits |
+|---|---:|
+| the main menu (from 60 s) | 0 |
+| the `coc` load (67.8 to 94.1 s; p2 comes after it) | 5 |
+| the boxes (to 117.2 s) | 4 |
+| walking (to 181.0 s) | 51 |
+| the console and the save (to 188.6 s) | 0 |
+| after the save, before `qqq` | 2 |
+| the quit (`qqq` at 191.4 s; 191.55 to 191.57 s, then `__crtExitProcess`) | 11 |
+
+Top frames, the same in all 73: `FUN_00d2dda0`+0x26 (it calls the agent's deleting destructor) < `FUN_00d4cca0`+0x7f
+(the world's removal of a pair's agent) < the broadphase's pair callbacks (`FUN_00d02020`+0x2b, `addSecond`
+0x00cf711d, `ProcessHandlePair` in 6, a phantom's 0x00d1f5a0 in 2). So each of these destructions stores the relink's
+4-slot table (the instruction's immediate, 0x00fba400: `hkpbvtreeagent.obj`'s own static, 12 bytes after its
+"LtBvTree" string) where the original stores its 14-slot one (0x010ce838, whose copy in the relink is at 0x0105d468);
+the run reached the game's own quit without a fault. The original's counterpart was not run (the manager's call).
 
 **The counts one lower at p2** (stage 2): the trace shows no object whose creation fails or is deferred in the relink
-(its difference is a record in the change map), so it does not account for them; the destructor's breakpoint, above,
-answers nothing yet.
+(its difference is a record in the change map), and the breakpoint shows agents destroyed, five of them during the
+load before p2; whether one of those is extra in the relink, which would leave a live count one lower, would take the
+original's count of the same run, not taken. So this follow-up does not account for them.
 
 ## The environment: the compatibility layer (A/B)
 
@@ -402,7 +426,10 @@ original (or none to both), or the comparison measures Windows.
 rule `*.fos` under `My Games/FalloutNV/Saves`) syncs the same folder each time the game exits, whichever program it
 was: Steam's `logs/cloud_log.txt` has an exit sync seconds after the end of every run of this check (00:18:23, 00:20:34,
 00:23:55, 00:27:15, 00:29:57 for five of them), each reading the 34 saves, uploading and downloading none, and
-repeating "over quota. Removing from cloud" for the same 14 (cloud copies; the log goes back to 2026-11-03 only). One
+repeating "over quota. Removing from cloud" for the same 14. Those 14 are Steam's quota at work on your own saves, not
+these runs: the cloud held 20 of your saves when the game was installed (all downloaded on 2026-11-03 at 09:07), the
+first exit sync after the install (09:37) already found the other 14 over the quota, and so **those 14 saves (among
+them `autosave.fos`, `quicksave.fos`, `0xC0_Init_Save.fos` and Save 453 to 466) have no copy in Steam Cloud.** One
 run's post-run check of the folder failed in the very second of that sync, `[2026-11-04 00:29:57] [AppID 22380]
 Starting sync (up,AC Exit,)`: the probe's put-back had just found every file equal to its digest and a read-only
 re-check afterwards found all 72 files equal (size, time, attributes, SHA-256), so the check saw a passing state, not a
@@ -449,8 +476,10 @@ python tools/image_diff/runtime.py run --image relink --mode owner --label F3 --
 
 Each run takes 1 minute (p1) to 4 (a play), puts your files back and checks them; every run of this check reported
 "your files: as they were" except one, a passing state during Steam's exit sync (the environment section). Since then
-the probe's check looks twice: on a mismatch it logs what that listing showed and lists the folder again after 2 s
-(`put_back` in `tools/launch_probe.py`, the one change this check made to the probe, allowed by the manager). Dumps, play scripts, saves and pictures stay in `C:\fnv-toolchain\image_diff\runtime\`,
+the probe's check waits for that sync (until its closing line, "remotecache.vdf saved", is in Steam's cloud log past
+where the log ended when the run began, at most 5 s) and looks twice: on a mismatch it logs what the listing showed
+and lists the folder again after 2 s, logging that one too if it still differs (`OwnerFiles.restore` and `put_back` in
+`tools/launch_probe.py`, the one change this check made to the probe, allowed by the manager). Dumps, play scripts, saves and pictures stay in `C:\fnv-toolchain\image_diff\runtime\`,
 `C:\fnv-toolchain\link\saves\` and `C:\fnv-toolchain\link\shots\`. `tools/out/image_diff_runtime.json` follows the
 spec's format; `w6.details` has per E item its declaration in the unit, whether the relink's code names its copy, its
 category, its severity's reason and the differing fields by offset and kind (no values); `w6.saves` the save elements,

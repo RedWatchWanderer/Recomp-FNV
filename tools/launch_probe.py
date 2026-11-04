@@ -337,6 +337,8 @@ def put_back(folder, before, source, keep, skip=()):
         print('  %s differs from its digests: %s; listing it again in 2 s' % (folder, differences(now, before)))
         time.sleep(2)                               # passing state: one more look before calling it changed
         now = tree(folder, skip)
+        if now != [files0, sorted(dirs0)]:
+            print('  %s differs again: %s' % (folder, differences(now, before)))
     return restored, moved, now == [files0, sorted(dirs0)]
 
 
@@ -351,6 +353,49 @@ def differences(now, before):
                 n for n, x, y in zip(('size', 'time', 'attributes', 'hash'), a, b) if x != y)))
     out += ['folder %s %s' % (d, 'new' if d in dirs1 else 'gone') for d in sorted(set(dirs0) ^ set(dirs1))]
     return ', '.join(out[:10]) + (' and %d more' % (len(out) - 10) if len(out) > 10 else '') if out else 'no entry'
+
+
+def steam_cloud_log():
+    """Steam's cloud log (what its Auto-Cloud syncs, line by line), or None."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Valve\Steam') as k:
+            path = os.path.join(winreg.QueryValueEx(k, 'SteamPath')[0], 'logs', 'cloud_log.txt')
+    except OSError:
+        return None
+    return path if os.path.isfile(path) else None
+
+
+def cloud_log_size():
+    path = steam_cloud_log()
+    try:
+        return os.path.getsize(path) if path else None
+    except OSError:
+        return None
+
+
+def wait_for_steam_sync(since, seconds=5.0):
+    """Steam Auto-Cloud syncs your Saves folder each time the game exits, whichever program it was (it reads every
+    save): wait until that sync's last line (its remotecache.vdf saved) is in Steam's cloud log past offset since, at
+    most seconds, so that your folders are not listed while Steam reads them. What was seen, for the log."""
+    path = steam_cloud_log()
+    if since is None or not path:
+        return 'no Steam cloud log to wait for'
+    end = time.time() + seconds
+    while True:
+        try:
+            with open(path, 'rb') as f:
+                f.seek(0, 2)
+                f.seek(since if f.tell() >= since else 0)  # a shorter log was rotated: all of it is new
+                text = f.read().decode('utf-8', 'replace')
+        except OSError:
+            text = ''
+        if '[AppID 22380] YldWriteCacheDirectoryToFile' in text:
+            return 'Steam\'s exit sync done'
+        if time.time() >= end:
+            return 'Steam\'s exit sync %s after %g s' % (
+                'still running' if '[AppID 22380] Starting sync' in text else 'not seen', seconds)
+        time.sleep(0.25)
 
 
 class OwnerFiles:
@@ -374,14 +419,16 @@ class OwnerFiles:
                                        existed=os.path.isdir(folder)))
 
     def protect(self):
+        self.cloud_log_at = cloud_log_size()           # Steam's cloud log before the run: its exit sync comes after
         for a in self.areas:
             a['before'] = tree(a['folder'], a['skip'])
             a['copied'] = copy_checked(a['folder'], a['before'][0], a['source'], only_changed=a['name'] == 'Saves')
         with open(self.pending, 'w', encoding='utf-8') as f:
-            json.dump(dict(backup=self.backup, areas=self.areas), f)
+            json.dump(dict(backup=self.backup, areas=self.areas, cloud_log_at=self.cloud_log_at), f)
 
     def restore(self):
         """{area: {restored, moved, kept_in, equal}}; pending.json goes once every area is as it was."""
+        print('  before listing your folders: %s' % wait_for_steam_sync(getattr(self, 'cloud_log_at', None)))
         out = {}
         for a in self.areas:
             restored, moved, equal = put_back(a['folder'], a['before'], a['source'], a['keep'], a['skip'])
@@ -402,7 +449,7 @@ class OwnerFiles:
         with open(path, encoding='utf-8') as f:
             p = json.load(f)
         o = cls.__new__(cls)
-        o.pending, o.backup, o.areas = path, p['backup'], p['areas']
+        o.pending, o.backup, o.areas, o.cloud_log_at = path, p['backup'], p['areas'], p.get('cloud_log_at')
         return o
 
 
