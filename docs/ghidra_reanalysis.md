@@ -98,7 +98,8 @@ when a body has several ranges. Exact bodies give 153 and 3.
 | type descriptors, hierarchies | 0, 0 | 3,000, 2,683 | 3,000, 2,683 |
 | error bookmarks | 2 | 2 | 2 |
 
-A1.3's column comes from `tools/out/ghidra_functions.json` and from W3's export of a copy of the A1.3 project
+A1.3's column comes from `tools/out/ghidra_functions.json` (in a checkout that made the switch below,
+`ghidra_functions_a13.json`: `ghidra_functions.json` is v2 there) and from W3's export of a copy of the A1.3 project
 (`export\original_fnv`). W3's README counts 12,491 funclets for its analysis; the funclet names give 12,489, and the
 files are identical.
 
@@ -134,7 +135,8 @@ it.
 
 **The control.** `tools/out_of_scope.py` with the A1.3 export and today's inputs (the recipe, the SP1 libraries, the
 image, `tools/out/eh_check.json`) reproduces the link's `tools/out/out_of_scope.json` byte for byte (SHA-256
-1e33ebb9...7b8fed). Every difference below therefore comes from the Ghidra export alone.
+1e33ebb9...7b8fed; in a checkout that made the switch below, `out_of_scope_a13.json`). Every difference below
+therefore comes from the Ghidra export alone.
 `tools/out/out_of_scope_v2.json` is the same command with `--ghidra tools/out/ghidra_functions_v2.json`, run without
 `--doc`.
 
@@ -347,12 +349,17 @@ acceptance on `snapshot_rules` (`docs/rebuild.md` section 5, "after rules"):
 ```
 powershell -File tools\ghidra\analyze_image.ps1 -MaxCpu 8 -HeapSize 8G      # ~20 min; re-export only if the project exists
 python tools/out_of_scope.py --ghidra tools/out/ghidra_functions_v2.json --eh-check <checkout>/tools/out/eh_check.json --out tools/out/out_of_scope_v2.json
-python tools/ghidra/diff_analyses.py --old-ghidra <checkout>/tools/out/ghidra_functions.json \
+python tools/ghidra/diff_analyses.py --old-ghidra <checkout>/tools/out/ghidra_functions_a13.json \
     --old-bodies C:/fnv-toolchain/ghidra_relink/export/original_fnv/functions.tsv \
     --new-bodies C:/fnv-toolchain/ghidra_v2/export/functions.tsv \
     --reference-bodies C:/fnv-toolchain/ghidra_relink/export/original/functions.tsv \
-    --old-scope <checkout>/tools/out/out_of_scope.json --islands <checkout>/tools/out/code_islands.json
+    --old-scope <checkout>/tools/out/out_of_scope_a13.json --islands <checkout>/tools/out/code_islands_a13.json
 ```
+
+(`<checkout>` is a checkout whose `tools/out` holds the A1.3 files. Where the switch below was made, they carry the
+`_a13` names used here; where it was not, they are still `ghidra_functions.json`, `out_of_scope.json` and
+`code_islands.json`. `diff_analyses.py`'s own defaults read `ghidra_functions.json` as the old export, so after the
+switch they would compare v2 with itself.)
 
 - Project: `C:\fnv-toolchain\ghidra_v2\fnv`. `ghidra_export.java`'s files are in `C:\fnv-toolchain\ghidra_v2\export\`,
   and copies of the three JSON files below are in `C:\fnv-toolchain\ghidra_v2\out\`. All of it is outside every
