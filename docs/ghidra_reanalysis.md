@@ -10,12 +10,13 @@ change in the link if it replaced the A1.3 files. Measured 2026-11-04; nothing h
 - The corrected analysis has 79,112 functions where A1.3 had 62,976: 12,489 exception-handling funclets and 3,651
   other functions, almost all virtual functions reached only through vftables. It also has 3,269 vftables with their
   RTTI, where A1.3 had none.
-- The A1.3 inventory hardly moves. Of 10,634 items, 10,631 are identical in every field. The runtime placements and
-  their same-bytes choices are among them, and so are the EH, initialiser, atexit, thunk and third-party items. Three
-  items that A1.3 took for one unlisted function each are runs of 2, 2 and 4 adjustor thunks, 8 items in all.
+- The A1.3 inventory hardly moves, because it never rested on Ghidra's function discovery. Of 10,634 items, 10,631
+  are identical in every field. The runtime placements and their same-bytes choices are among them, and so are the
+  EH, initialiser, atexit, thunk and third-party items. Three items that A1.3 took for one unlisted function each are
+  runs of 2, 2 and 4 adjustor thunks, 8 items in all.
 - Those three items are code islands of the link. Nothing else the link reads changes.
-- Recommendation: switch the link to the v2 files after the current link-rules work lands, as one small step with one
-  link and one boot (below). It is not urgent.
+- Recommendation: switch the link to the v2 files after the current link-rules work lands, as one small step: one
+  link, one boot and a rerun of the static checks that read the inventory (below). It is not urgent.
 
 ## Why the A1.3 analysis was incomplete
 
@@ -58,7 +59,9 @@ into `C:\fnv-toolchain\ghidra_v2` at 01:28. The run was then taken over here. Th
 procedure; this branch added only the guards around it. The run finished at 01:45 (1,049 s on 8 cores, 8 GB heap).
 Both exports were then made read-only from the saved project: `ExportFunctions.java` by this branch's script, and
 `tools/image_diff/ghidra_export.java` into `C:\fnv-toolchain\ghidra_v2\export\` for exact bodies of several ranges
-and W3's counts.
+and W3's counts. W3's handover commit be51d88 held a draft of this document and of `diff_analyses.py`; this branch
+supersedes it. Its preview counted 169 splits and 20 merges by treating each body as [min, max], which over-counts
+when a body has several ranges. Exact bodies give 153 and 3.
 
 **Checks.**
 
@@ -177,6 +180,25 @@ In the rest of the file, the summary's `by_class` and `int3_fill_bytes` change, 
 identical: `init_tables`, `placement_rounds`, `library_members`, `recipe_names_that_disagree_with_the_library`,
 `recipe_functions_with_library_names` and `gaps`.
 
+## What this says about the A1.3 inventory
+
+The first inventory was built on a Ghidra analysis that saw no RTTI and none of the exception-handling tables (12,488
+of the 12,489 funclets were undefined bytes to it). Yet 10,631 of its 10,634 items come out identical. The inventory
+never rested on Ghidra's function discovery:
+
+- runtime code is placed by comparing bytes with the SP1 libraries, checked through their relocations;
+- EH pieces, initialisers and atexit destructors are found by walking the image's own tables from its base
+  relocations (FuncInfo, `__xc_a..__xc_z`);
+- NVAPI, DirectInput and the import thunks are found by their structure;
+- everything else is the recipe.
+
+Ghidra only cuts what is left and names the pieces. So the inventory depends on Ghidra exactly where unlisted code
+holds several functions with nothing but Ghidra's entries between them: the three runs of adjustor thunks. Each thunk
+is referenced only from a vftable slot, the one kind of reference the A1.3 analysis could not follow without RTTI.
+The image itself marks those starts too, since each thunk is the target of one base relocation. But the inventory
+takes its cut points from Ghidra and its own anchors, not from relocation targets, which inside unlisted code can also
+be switch-table cases.
+
 ## What the link would see if the v2 files replaced the A1.3 files
 
 The link never reads the Ghidra export. It reads `tools/out/out_of_scope.json` through `undefined_symbols.Survey`
@@ -205,6 +227,10 @@ The link never reads the Ghidra export. It reads `tools/out/out_of_scope.json` t
 - **The A1.4 survey** (`tools/undefined_symbols.py`, `docs/undefined_symbols.md`): references to 0x00d63440,
   0x00e012d0 and 0x00e012e0 are listed today as `interior-code` (inside an unlisted function). With v2 they are
   function starts (`unlisted`). `link.py` treats both resolutions alike; the counts in that document would shift.
+- **The static checks** (`docs/image_diff/`) are not the link, but three of them read these files. W1
+  (`tools/image_diff/reloc.py`) and W5 (`bytes.py`) read `out_of_scope.json`. W8 (`reach.py`) reads it too, and takes
+  Ghidra's functions from W3's export by default (identical to v2); with `--ghidra-export none` it reads
+  `tools/out/ghidra_functions.json`. Their verdicts can move only around the three islands.
 - **Documents**: the generated part of `docs/out_of_scope.md` and findings section 11 (125 functions, 4,781 bytes,
   29 virtual functions; INT3 fill) would take the new numbers.
 
@@ -222,7 +248,9 @@ step:
 2. `python tools/out_of_scope.py --doc docs/out_of_scope.md`, then `python tools/eh_check.py`, then
    `out_of_scope.py` again (expect `eh_check.json` unchanged);
 3. link. Expect `tools/out/code_islands.json` to differ in exactly the three islands above, with the same exports.
-   Then boot to the main menu once.
+   Then boot to the main menu once;
+4. rerun the static checks that read the inventory against the new relink: W1 `reloc.py`, W5 `bytes.py` and W8
+   `reach.py` (also with `--ghidra-export none`). Expect their counts unchanged except around the three islands.
 
 It is not urgent: the A1.3 inventory is right apart from eight thunks it took for three functions. The v2 analysis is
 worth more to the static checks than to the inventory: RTTI for 3,269 vftables, the EH tables and their funclets,
