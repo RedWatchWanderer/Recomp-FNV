@@ -59,7 +59,7 @@ link options). This is "the debt"; each row is a place where source should one d
 |---|---|---|
 | Windows | tested on Windows 11 Home only | |
 | the game | Fallout: New Vegas PC **1.4.0.525**, Steam (app 22380). A GOG copy was not tested; †`docs/plan.md` expects its executable to be usable directly, since it carries no Steam stub | Steam |
-| Python | **3.8.2**. The probe and the runtime check ran on it for this draft; the other tools did too (†project notes). `setup.ps1` still warns "3.10+", which is out of date: the decomp's tools also ran on 3.8 (†`docs/plan.md`, A0 notes) | |
+| Python | **3.8.2**. The probe and the runtime check ran on it for this draft. Python on the project's machine is 3.8.2, so the build and link results of `docs/plan.md` and `docs/link.md` came from it too (†`docs/plan.md`, A0 notes). `setup.ps1` still warns "3.10+", which is out of date | |
 | git, 7-Zip | any recent; `tools/get_compilers.ps1` uses 7-Zip | |
 | Visual C++ 2008 Express **SP1** | `cl` 15.00.30729.01, builds 2,713 units | `tools/get_compilers.ps1` |
 | Visual C++ 2008 Express **RTM** | `cl` 15.00.21022.08, builds 274 units | `tools/get_compilers.ps1` |
@@ -88,8 +88,8 @@ The ISOs are about 785 MB, 938 MB and 1.24 GB (†`docs/plan.md`).
 
 Each must point at a folder with `VC\bin\cl.exe`. On Windows it runs the compiler directly; elsewhere it runs it
 under Wine, in the prefix `FNV_MSVC9_PREFIX`. Set the variables with `. tools\toolchain_env.ps1`; add `-Persist` to
-store them for your user. A program started before you stored them does not see them; open a new terminal
-(†project notes).
+store them for your user. A program started before you stored them does not see them, so open a new terminal († not
+verified for this draft; from the project's working notes).
 
 **Your plain executable.** The Steam build keeps its code section (`.text`) encrypted on disk. A stub in an extra
 `.bind` section decrypts it in memory at each launch, after checking in with Steam. So the decomp's fingerprint
@@ -214,7 +214,7 @@ Paths are this project's defaults; pass your own where yours differ (your game f
 | hazard | what happens | what to do |
 |---|---|---|
 | **A compatibility layer keyed on the executable's path** | On the project's machine, Windows held a `HIGHDPIAWARE` layer (`HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers`) for the relink's path in `C:\fnv-toolchain\link\` and for the original's `_oep.exe`, not for other paths. Run from another folder, the same relink bytes got DPI virtualisation: a client size of 1934x1071 against 1920x1069, and `apphelp.dll` shims of `DestroyWindow` and `EnumDisplayDevicesA`. That changed 6 to 17 items of its writable data (`docs/image_diff/runtime.md`, "The environment"). | Look up both executables' paths under that key and give both programs the same treatment (both or neither). The probe changes no registry setting. |
-| **The executable's name** | The NVIDIA driver keeps its profile for the game under the executable's name; `FalloutNV_relink.exe` does not get the profile `FalloutNV.exe` gets (†project notes). | Compare like with like: the same name, or the same driver profile, for both programs. |
+| **The executable's name** | The NVIDIA driver keeps its profile for the game under the executable's name; `FalloutNV_relink.exe` does not get the profile `FalloutNV.exe` gets († not verified for this draft; from the project's working notes). | Compare like with like: the same name, or the same driver profile, for both programs. |
 | **Steam Auto-Cloud's exit sync** | Each time the game exits, whichever program it was, Steam syncs `Documents\My Games\FalloutNV\Saves\*.fos`. It reads every save; in this project's runs it uploaded and downloaded nothing and wrote nothing to the folder. Steam logs it in `<SteamPath>\logs\cloud_log.txt` (`SteamPath` in `HKCU\Software\Valve\Steam`): a sync opens with `Starting sync (up,AC Exit,)` and closes with `YldWriteCacheDirectoryToFile`. | Keep test saves out of that folder (next row). Expect the folder to look different for a moment at each exit; the probe waits for the sync's closing line, at most 5 s, before checking it. Search your cloud log for "over quota": those saves have no copy in Steam Cloud. On the project's machine, 14 of the owner's saves had been over the quota since the install. |
 | **Saves in a synced folder** | Documents can be redirected into OneDrive (it is on the project's machine), so the Saves folder is synced by OneDrive as well as Steam. A rebuild with a bug could write anything there. | The probe's default: for each run, `sLocalSavePath` in `Fallout.ini` and `FalloutPrefs.ini` points at `C:\fnv-toolchain\link\saves\<time>\`, so the game never opens your Saves folder. One verified copy of your Saves folder is kept in `C:\fnv-toolchain\link\owner_saves\`. To test with one of your saves, `--place-save` copies it into the run's folder; never move it. |
 | **Your INIs** | The game writes `Fallout.ini`, `FalloutPrefs.ini` and `RendererInfo.txt` in `Documents\My Games\FalloutNV`, and `plugins.txt` in `%LOCALAPPDATA%\FalloutNV`. The probe itself overrides `bFull Screen` (with `--windowed`) and `sLocalSavePath` for the run. A `Fallout.ini` kept read-only must stay read-only. | The probe backs up both folders per run (`C:\fnv-toolchain\link\prefs_backup\<time>\`), puts every changed file back, and keeps the run's versions under `after\`. Its digests include the read-only, hidden and system bits. |
@@ -249,9 +249,9 @@ Each finding also gets a severity: stop, debt (known) or note. The four checks t
 
 | check | report | command (the report's "Running it") | time |
 |---|---|---|---|
-| W1 relocations | `docs/image_diff/reloc.md` | `python tools/image_diff/reloc.py` | † |
-| W2 declared sizes | `docs/image_diff/symbols.md` | `python tools/image_diff/symbols.py` | † |
-| W4 the link's own records | `docs/image_diff/linkrecords.md` | `python tools/image_diff/linkrecords.py` | † |
+| W1 relocations | `docs/image_diff/reloc.md` | `python tools/image_diff/reloc.py` | not stated |
+| W2 declared sizes | `docs/image_diff/symbols.md` | `python tools/image_diff/symbols.py` | not stated |
+| W4 the link's own records | `docs/image_diff/linkrecords.md` | `python tools/image_diff/linkrecords.py` | not stated |
 | W5 bytes from the objects' side | `docs/image_diff/bytes.md` | `python tools/image_diff/bytes.py` | about 1 min † |
 
 Three more need something besides the snapshot:
@@ -273,14 +273,14 @@ reports suggest are applied:
 
 | check | what it counts | stop | debt | note | OK | after rules |
 |---|---|---:|---:|---:|---:|---|
-| W1 reloc | items with a finding (functions and data items) | 1,088 † | 279 † | the rest † | | |
-| W2 symbols | the 18,152 addresses objects declare | 17 † | | † | 16,839 † | |
+| W1 reloc | items with a finding (functions and data items) | 1,088 † | 279 † | the rest † | not stated | |
+| W2 symbols | the 18,152 addresses objects declare | 17 † | | not summed | 16,839 † | |
 | W3 ghidra | items, by rule (stops: 210 vftable locators, 5 vftable references, 10 bindings, 9 address fields, 4 descriptors, …) | see `ghidra.md` † | | | | |
 | W4 linkrecords | items | 55 † | 209 † | 107 † | 175,643 † | |
 | W5 bytes | 173,131 items, one per original address | 307 † | 12 † | 9,306 † | 163,506 † | |
 | W6 runtime | writable-data items at five moments, and save elements | 13 | 9 (import slots, class D) | 108 (87 data items, 21 save elements) | 31,064 | |
-| W7 pe | 48,698 items | 55 † | 10 † | † | 47,886 † | |
-| W8 reach | 85,684 rows | 32 † | 146 † | † | 85,144 † | |
+| W7 pe | 48,698 items | 55 † | 10 † | not summed | 47,886 † | |
+| W8 reach | 85,684 rows | 32 † | 146 † | not summed | 85,144 † | |
 
 **Play, as milestone 2 did** (†`docs/plan.md`, launches 42-73):
 

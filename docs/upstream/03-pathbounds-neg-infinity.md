@@ -56,8 +56,9 @@ our link shows:
 
 The `+FLT_MAX` load is right in both, because its initialiser is a literal.
 
-Our link runs the original's table of start-up initialisers, not the unit's own, so the unit's initialiser never
-runs. The function then starts the bounds' max corner at `(0, 0, 0)` instead of `(−FLT_MAX, …)`. Bounds grown from
+Our link runs the original's table of start-up initialisers, not the unit's own. Its table holds the original's
+17,725 game initialisers and the runtime libraries' entries (this project's `docs/link.md`, "The debt" and the
+initialiser-table check). So the unit's initialiser never runs. The function then starts the bounds' max corner at `(0, 0, 0)` instead of `(−FLT_MAX, …)`. Bounds grown from
 it over points with a negative coordinate keep that axis' maximum at 0.
 
 A link that runs the unit's own initialisers would hold the right value after start-up. Even then, the source
@@ -92,7 +93,9 @@ Not compiled by us: the expected match and the compiler's choice in option 2 are
   - the six `fld` loads and their sections in both images;
   - the value at the linked storage and at `0x01015f5c` in the runtime dumps of W6 (`docs/image_diff/runtime.md`
     describes the dumps; these values were read for this draft).
-- From the project's reports:
+- From the project's documents:
+  - `docs/link.md`, "The debt" (the initialiser table comes from the original) and "Checks of the executable" (the
+    table's entries); not re-checked for this draft;
   - `docs/image_diff/bytes.md` (W5), "PathBounds's -FLT_MAX read as 0.0", stop;
   - `docs/image_diff/reloc.md` (W1), rule 6, "a static keeps the original's read-only bytes";
   - `docs/image_diff/linkrecords.md` (W4), pattern P1, item `0x01015f5c`.
