@@ -1220,6 +1220,9 @@ class Check:
             row['detail'] = detail
             row['severity'] = self.severity(cls, kind, why, x)
             row['why'] = why
+            if cls == 'A' and x in WIDTHS:
+                row['severity'] = WIDTHS[x][0]
+                row['detail'] = detail + '; reads decoded: ' + WIDTHS[x][1]
         row['origin'] = origin
         self.rows.append(row)
         return row
@@ -1891,6 +1894,29 @@ VERIFIED = {
                          'InitFromSource) reaches an empty function (ret, ICF-folded destructors) where the original\'s '
                          'slot holds CpuObject\'s deleting destructor, which destroys a member, frees the object and '
                          'makes a virtual call: the relink neither destroys nor frees it'),
+}
+
+
+# The constants the relink stores shorter than the original's item (class A), with every read of them decoded by
+# tools/image_diff/bytes_calls.py --widths: original address -> (severity, reason). A read wider than the decomp's
+# storage reads its neighbour (a stop, the instruction named); otherwise the shorter storage is never read past.
+_FLOAT = 'every read is 4 bytes at +0 (%s): the decomp\'s 4-byte float is all the code reads; what follows it in ' \
+         'the original is another constant no name marks'
+WIDTHS = {
+    0x010959f4: ('note', _FLOAT % 'fld, fcomp: 33 reads in the original, 3 of this storage in the relink'),
+    0x0109696c: ('note', _FLOAT % 'fld: 33 in the original, 4 in the relink'),
+    0x01096b8c: ('note', _FLOAT % 'fld: 31 in the original, 2 in the relink'),
+    0x01099908: ('note', _FLOAT % 'fld: 2 in the original, 1 in the relink'),
+    0x0109a918: ('note', _FLOAT % 'fld: 14 in the original, 2 in the relink'),
+    0x010c71e0: ('note', 'every read is 16 bytes at +0 (movaps, addps: 169 reads in the original, 142 of this '
+                         'storage in the relink): the decomp\'s 16-byte vector is all the code reads'),
+    0x010a6318: ('note', 'only indexed 2-byte reads (movzx) of order[i], i below 19 by inflate\'s own loop: within '
+                         'the decomp\'s 38-byte table; the rest of the original\'s gap is other zlib data'),
+    0x010a8f10: ('note', 'only an indexed 4-byte read (sub) of base_dist[code], code below D_CODES (30) by zlib\'s '
+                         'own tables: within the decomp\'s 120 bytes'),
+    0x011373f4: ('stop', 'no code reads it: it is the decomp\'s own base class array of SpawnedBase (1 entry where '
+                         'the original\'s has 5), which the RTTI runtime reads through the decomp\'s hierarchy of '
+                         'the 1-slot vftable ??_7SpawnedBase@@6B@'),
 }
 
 
