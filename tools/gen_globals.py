@@ -350,6 +350,11 @@ class Generator:
         return name, 0
 
     # -- the object --------------------------------------------------------------------------------------------------
+    def island_frame(self, isl):
+        """(original address of the island section's first byte, its alignment): an island starts on a 16-byte
+        boundary, zero padding before its first byte, so everything in it keeps its original alignment modulo 16."""
+        return isl['start'] & ~(ISLAND_ALIGN - 1), ISLAND_ALIGN
+
     def emit(self, path):
         sv, prog = self.sv, self.prog
         w = CoffWriter()
@@ -365,7 +370,7 @@ class Generator:
         self.section_base = {}      # island section name -> original address of its first byte (padding included)
         self.target_address = {}    # external a relocation names -> the original address it stands for
         for isl in self.islands:
-            base = isl['start'] & ~(ISLAND_ALIGN - 1)
+            base, align = self.island_frame(isl)
             size = isl['end'] - base
             kind = isl['kind']
             name = SECTION_PREFIX[kind] + '%08x' % isl['start']
@@ -373,7 +378,7 @@ class Generator:
                 data = None
             else:
                 data = bytearray(isl['start'] - base) + bytearray(prog.read(isl['start'], isl['end'] - isl['start']))
-            number, symindex = w.section(name, SECTION_FLAGS[kind] | align_flag(ISLAND_ALIGN), data, size)
+            number, symindex = w.section(name, SECTION_FLAGS[kind] | align_flag(align), data, size)
             island_sym.append((number, symindex, base))
             self.section_base[name] = base
             layout.append((isl, number, name, base, data))

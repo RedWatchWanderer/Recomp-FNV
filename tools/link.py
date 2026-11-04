@@ -74,6 +74,7 @@ from gen_code import CodeIslands, code_name                                     
 from gen_globals import Generator, CoffWriter, SYM_ABSOLUTE                             # noqa: E402
 from link_check import make_import_libs, parse, run_tool                                # noqa: E402
 from out_of_scope import hx                                                             # noqa: E402
+from pe_info import tls as tls_directory                                                # noqa: E402
 from undefined_symbols import (Survey, TOOLCHAIN, IMAGE, RUNTIME_LIBS, DATA_REGIONS, link_objects,   # noqa: E402
                                section_kind)
 
@@ -87,6 +88,7 @@ ORPHAN = '__fnv_unused'         # what an undefined external no relocation uses 
 WEAK_EXTERNAL, SEARCH_ALIAS = 105, 3
 SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
 SCN_MEM_WRITE = 0x80000000                      # IMAGE_SCN_MEM_WRITE: a writable section
+SCN_ALIGN_MASK, SCN_ALIGN_1 = 0x00F00000, 0x00100000    # IMAGE_SCN_ALIGN_*: the field, and 1-byte alignment
 WINMAIN = '_WinMain@16'
 LINK_OPTIONS = ['/NOLOGO', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS', '/BASE:0x400000', '/FIXED:NO', '/DYNAMICBASE:NO',
                 '/NXCOMPAT:NO', '/LARGEADDRESSAWARE:NO', '/ENTRY:WinMainCRTStartup', '/SAFESEH:NO', '/INCREMENTAL:NO',
@@ -123,6 +125,8 @@ class Obj:
         self.selection = {}             # section -> new COMDAT selection
         self.added = collections.defaultdict(list)     # section -> [(offset, symbol index, type, field)] appended
         self.constants = {}             # (section, offset) -> the original's dword, for a deleted relocation
+        self.section_names = {}         # section -> new name (the objects' thread-local sections: after the template)
+        self.remove = set()             # sections that leave the image (IMAGE_SCN_LNK_REMOVE: emptied TLS copies)
         self.comdat_sym, self.assoc = {}, {}
         for s in self.coff.symbols.values():
             if s.section <= 0 or s.section >= len(self.coff.sections):
@@ -228,7 +232,7 @@ class Obj:
     def edited(self):
         return bool(self.rename or self.undefine or self.promote or self.new_ext or self.redirect or self.drop
                     or self.extra_defs or self.selection or any(self.drop_rel.values()) or self.added
-                    or self.constants)
+                    or self.constants or self.section_names or self.remove)
 
     def write(self, path):
         with open(self.path, 'rb') as f:
@@ -262,6 +266,13 @@ class Obj:
                 ed.drop_relocations(sec, set(range(len(self.coff.sections[sec].relocs))) - ns)
         for (sec, off), value in sorted(self.constants.items()):    # last: deleting a relocation zeroes its field
             ed.patch(sec, off, struct.pack('<I', value))
+        for sec, name in sorted(self.section_names.items()):
+            ed.set_section_name(sec, name)
+        for sec in sorted(set(self.section_names) | self.remove):
+            # the objects' thread-local sections, after the template (finish_tls): aligned 1, so that removed or
+            # discarded they pad nothing (an emptied 8-aligned group moved _tls_end from 0x2c4 to 0x2c8)
+            flags = self.coff.sections[sec].flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1
+            ed.set_flags(sec, flags | (coff_lib.IMAGE_SCN_LNK_REMOVE if sec in self.remove else 0))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         ed.write(path)
 
@@ -319,7 +330,34 @@ class Globals(Generator):
         inside = {v for v in fine if self.linker.inside_vft_run(v)}
         self.linker.log('vftable slots pointed at, not cutting the copy: %d' % len(inside))
         self.fine_bounds = sorted(fine - inside)
-        return super().build()
+        super().build()
+        if self.linker.tls_island:
+            self.one_tls_island()
+        return self.islands
+
+    def one_tls_island(self):
+        """The original's thread-local template as one island (Linker.plan_tls): every per-thread variable at its
+        original offset, with its initial value (0x3b at +0x2b4, -1 at +0x274 and +0x280, 3 at +0x29c and +0x2a4,
+        1 at +0x298; the rest zeros), however the names in it are laid out."""
+        lo, end = self.linker.tls_island
+        bad = sorted(hx(int(r['address'], 16)) for r in self.storage if self.sv.region(int(r['address'], 16)) == 'tls'
+                     and not lo <= int(r['address'], 16) < end)
+        if bad:
+            raise SystemExit('link.py: storage names in .tls outside the template\'s island [%s, %s): %s'
+                             % (hx(lo), hx(end), ', '.join(bad[:5])))
+        old = [i for i in self.islands if i['kind'] == 'tls']
+        isl = dict(start=lo, end=end, kind='tls', origins=set().union({'template'}, *(i['origins'] for i in old)))
+        self.islands = sorted([i for i in self.islands if i['kind'] != 'tls'] + [isl], key=lambda i: i['start'])
+        self.island_starts = [x['start'] for x in self.islands]
+        self.straddling = [hx(s) for x in self.islands for s in self.prog.sites_in(x['end'] - 3, x['end'])]
+
+    def island_frame(self, isl):
+        """The template's island starts at its own first byte, unaligned: right after tlssup.obj's 1-byte _tls_start,
+        at offset 1 of .tls, so every variable keeps the original's offset (code.obj's copies of the original's code
+        read some as plain numbers)."""
+        if isl['kind'] == 'tls' and self.linker.tls_island:
+            return isl['start'], 1
+        return super().island_frame(isl)
 
     def data_target(self, v):
         """As the generator's, except where an object's data is not the original's: a vftable every object emits
@@ -407,6 +445,9 @@ class Linker:
             if name and external:
                 self.placed_names_at[a].append(name)
         self.rtti_other = {}             # RTTI records whose placement is not the original's -> the one used instead
+        self.tls_template = None         # the original's TLS template [start, end), from its TLS directory
+        self.tls_island = None           # ... the part globals.obj provides (plan_tls)
+        self.tls_names = {}              # names that resolve into the template -> original address
         self.log('%d objects loaded [%.0fs]' % (len(objs), time.time() - self.t0))
 
     # -- owners ------------------------------------------------------------------------------------------------------
@@ -626,6 +667,19 @@ class Linker:
             if name and name in sv.libdefs:
                 self.lib_data_at.setdefault(a, name)
                 self.addr_of_name.setdefault(name, a)
+        # ... and the runtime's thread-local storage, placed by the original's TLS directory (plan_tls). libcmt's
+        # tlssup.obj defines the template's first byte (_tls_start: .tls offset 0), the byte after its end (_tls_end)
+        # and the index the loader writes for the executable (_tls_index). No runtime code addresses them, so A1.3 did
+        # not place them, and the units' names for the index variable (DAT_0126fd98) had become a decomp TLS variable
+        # of blk_00cc0000_o2.obj that nothing writes, read as 0: the right index by luck (W1, W4, W5).
+        t = tls_directory(self.prog.img)
+        if t:
+            lo, end = (int(x, 16) for x in t['raw_data'])
+            self.tls_template = (lo, end)
+            for a, name in ((lo, '__tls_start'), (end, '__tls_end'), (int(t['index_variable'], 16), '__tls_index')):
+                if name in sv.libdefs:
+                    self.lib_data_at.setdefault(a, name)
+                    self.addr_of_name.setdefault(name, a)
         for slot, name in sv.import_symbols().items():
             self.addr_of_name[name] = slot
         for a, (dll, imp) in sv.thunk_at.items():
@@ -1001,6 +1055,9 @@ class Linker:
         if a in self.lib_data_at:       # the runtime's own variable (the loader writes __tls_index, say)
             return self.lib_data_at[a], 0
         g = self.generator
+        if self.tls_island and self.tls_island[0] <= a < self.tls_island[1]:
+            # a per-thread variable: its one storage in the original's template (plan_tls)
+            return ('_fnv_data_%08x' % a, 0) if dry else (g.add_storage(a), 0)
         if a in self.short_vft:         # every object's copy of this vftable is shorter than the original's
             if dry:
                 return '_fnv_data_%08x' % a, 0
@@ -1593,20 +1650,34 @@ class Linker:
         return False
 
     def bind_secrel(self, obj, sec, n, off, stats):
-        """A thread-local access (SECREL: offset in .tls) at a verified site, by address. The decomp can name a TLS
-        variable from before the block (tlsArr, indexed from -8), which no symbol can be: it is expressed as the
-        block's first variable plus a negative offset."""
+        """A thread-local access (SECREL: the variable's offset in .tls), by original address. At a verified site the
+        image's offset says which variable; elsewhere (a decomp helper, a variant's compile) the unit's own map does
+        (blk_00cc0000_o2.cpp binds g_tlsBlock 4 bytes further than the twelve other units that name it), else the
+        address every unit agrees on (as in W1's first version of this rule, commit 4b14303). A name binds
+        as it is only where it resolves to that variable's one storage in the template (plan_tls). The decomp can
+        name a TLS variable from before the block (tlsArr, indexed from -8), which no symbol can be: it is expressed
+        as the block's first variable plus a negative offset."""
         si, _ = obj.target(sec.index, n)
-        p, ok = obj.site(sec.index, off)
-        if not ok or obj.storage_of(si) != 2:
+        if obj.storage_of(si) != 2:
             return
         name = obj.name_of(si)
-        tls = next((lo for lo, hi, kind in self.sv.regions if kind == 'tls'), None)
+        tls = self.tls_template[0] if self.tls_template else next(
+            (lo for lo, hi, kind in self.sv.regions if kind == 'tls'), None)
         if tls is None:
             return
         field, = struct.unpack_from('<I', sec.data, off)
-        a = (tls + self.prog.u32(p) - field) & 0xffffffff
-        if self.addr_of_name.get(name) == a and name not in self.absolutes:
+        p, ok = obj.site(sec.index, off)
+        if ok:
+            a = (tls + self.prog.u32(p) - field) & 0xffffffff
+        elif self.tls_island:
+            a = obj.umap.get(obj.original_name(si), self.global_addr.get(obj.original_name(si)))
+            if a is None or self.sv.region(a) != 'tls':
+                stats['TLS at an unplaced site, by name'] += 1
+                return
+        else:
+            return
+        at = self.tls_names.get(name) if self.tls_island else self.addr_of_name.get(name)
+        if at == a and name not in self.absolutes:
             stats['TLS bound by name'] += 1
             return
         if self.sv.region(a) == 'tls':
@@ -1619,8 +1690,158 @@ class Linker:
             stats['no owner'] += 1
             return
         obj.redirect[(sec.index, n)] = (obj.ext(c[0]), c[1])
-        stats['rebound (image, TLS)'] += 1
+        stats['rebound (%s, TLS)' % ('image' if ok else 'unit')] += 1
         self.rebound[(name, c[0])] += 1
+
+    def plan_tls(self):
+        """Rule 1: one storage per original thread-local variable, in the original's template.
+
+        A thread-local variable (__declspec(thread)) lives in each thread's own copy of the executable's TLS template:
+        the loader allocates the copy for every thread, and code reaches a variable through fs:[2Ch] (the thread's
+        array of blocks), indexed by _tls_index, plus the variable's offset in .tls (a SECREL fixup: a plain number in
+        the linked code, which no base relocation marks). The units declare the original's 708-byte block their own
+        way, one struct or variable per function (g_tlsBlock@fnv_00c8be30, _tls_state, tlsVar@fnv_00404f30, ...), and
+        link.exe gave every name its own storage: a template of 106,560 bytes in which 21 of the 30 variables the code
+        uses had 2 to 104 copies. A setter in one unit then wrote a copy its getter in another unit never read: the
+        thread's "record no change while loading" flag (+0x294) set by SetThreadAllowChanges never reached
+        GetThreadAllowChanges, and every relink save marked 390 placed references as changed (W6, runtime.md).
+
+        So the template becomes the original's. globals.obj holds its 707 bytes after tlssup.obj's 1-byte _tls_start
+        as one island at the original's offsets, initial values included (Globals.one_tls_island). Every thread-local
+        definition an object makes at a known original address becomes a reference to a name that island provides at
+        that address (at the template's first byte: _tls_start itself); a decomp TLS variable named for the runtime's
+        index variable becomes the runtime's __tls_index. The objects' own .tls$ sections then leave the image
+        (finish_tls) and every SECREL relocation reaches one storage per original offset (bind_secrel)."""
+        stats = collections.Counter()
+        if not self.tls_template:
+            return stats
+        lo, end = self.tls_template
+        if self.prog.read(lo, 1) != bytes(1) or self.prog.sites_in(lo, end):
+            raise SystemExit('link.py: the original\'s TLS template does not start with tlssup\'s 1-byte _tls_start or '
+                             'holds pointers; plan_tls assumes neither')
+        self.tls_island = (lo + 1, end)
+        g = self.generator
+        self.tls_names = {'__tls_start': lo, '__tls_end': end}
+
+        def address(obj, si):
+            a = self.def_address(obj, si)
+            return a if a is not None and (lo <= a < end or a in self.lib_data_at) else None
+
+        def provide(name, a):
+            """name, which nothing defines any more, resolves to original address a."""
+            if a == lo:
+                g.aliases[name] = '__tls_start'
+                stats['names at the template\'s first byte: _tls_start'] += 1
+            elif lo < a < end:
+                g.add_named(name, a)
+                stats['names given their storage in the template'] += 1
+            else:
+                g.aliases[name] = self.lib_data_at[a]
+                stats['names of a runtime variable: the runtime\'s (%s)' % self.lib_data_at[a]] += 1
+                return
+            self.tls_names[name] = a
+
+        for name, ds in sorted(self.definitions().items()):
+            for obj, si in ds:
+                s = obj.sym(si)
+                sec = obj.coff.sections[s.section]
+                if section_kind(sec) != 'tls' or obj.name_of(si) != name or sec.is_comdat or s.aux:
+                    continue
+                a = address(obj, si)
+                if a is None:
+                    stats['external definitions with no thread-local address (left)'] += 1
+                    continue
+                obj.undefine.add(si)
+                provide(name, a)
+        for obj in self.objs:
+            for s in list(obj.coff.symbols.values()):
+                if s.storage != 3 or s.section <= 0 or s.aux or s.index in obj.undefine:
+                    continue
+                sec = obj.coff.sections[s.section]
+                if section_kind(sec) != 'tls' or s.name == sec.name:
+                    continue
+                a = address(obj, s.index)
+                if a is None:
+                    stats['statics with no thread-local address (left)'] += 1
+                    continue
+                if sec.is_comdat:
+                    # a function-local thread-local static: its symbol names its COMDAT section and stays (LNK1143),
+                    # the object's references move to the template's storage, and /OPT:REF drops the section
+                    name = '__tls_start' if a == lo else '%s$fnv%08x' % (s.name, a)
+                    if a != lo:
+                        provide(name, a)
+                    ext = obj.ext(name)
+                    for secn, rsec in enumerate(obj.coff.sections):
+                        if rsec is None or secn == 0:
+                            continue
+                        for n, (off, rsi, typ) in enumerate(rsec.relocs):
+                            tgt = obj.redirect.get((secn, n), (rsi, 0))
+                            if tgt[0] == s.index:
+                                obj.redirect[(secn, n)] = (ext, tgt[1])
+                    stats['function-local statics (COMDAT): references moved'] += 1
+                    continue
+                name = self.owner_name(obj, s.index, a)
+                obj.undefine.add(s.index)
+                provide(name, a)
+                stats['of them statics'] += 1
+        # A1.4's aliases of a name that is now an alias itself follow it to the end (/ALTERNATENAME does not chain):
+        # the units' other names for the index variable (_DAT_0126fd98, ?DAT_0126fd98@@3IC, ...) were aliases of the
+        # decomp's TLS copy
+        for k in sorted(g.aliases):
+            v, seen = g.aliases[k], {k}
+            while v in g.aliases and v not in seen:
+                seen.add(v)
+                v = g.aliases[v]
+            if v != g.aliases[k]:
+                g.aliases[k] = v
+                stats['A1.4 aliases following a moved name'] += 1
+        for k, v in g.aliases.items():
+            if v in self.tls_names:
+                self.tls_names.setdefault(k, self.tls_names[v])
+        for r in g.storage:             # names A1.4 already provides in the template (nothing defines them)
+            a = int(r['address'], 16)
+            if lo < a < end:
+                self.tls_names.setdefault(r['name'], a)
+        self.defs = self.definitions()
+        return stats
+
+    def finish_tls(self):
+        """The objects' own thread-local sections leave the image (rule 1, after every binding): what plan_tls left
+        in them is the decomp's padding (tls_pad_0, pad_tls2) and copies nothing references any more. A section
+        still referenced stays, and every one is renamed .tls$Z, which sorts after the template's island (.tls$G...):
+        nothing an object keeps can move the island off the original's offsets, which code.obj's copies of the
+        original's code read as plain numbers, and which the names at _tls_start (+ offset) assume."""
+        stats = collections.Counter()
+        if not self.tls_island:
+            return stats
+        named = referenced_names(self) | set(self.generator.aliases.values())
+        for obj in self.objs:
+            secs = [sec for sec in obj.coff.sections[1:] if section_kind(sec) == 'tls']
+            if not secs:
+                continue
+            used = set()
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.drop or sec.flags & SKIP_SECTION or sec.name.startswith('.debug$'):
+                    continue
+                dropped = obj.drop_rel.get(sec.index, ())
+                used.update(obj.target(sec.index, k)[0] for k in range(len(sec.relocs)) if k not in dropped)
+            for sec in secs:
+                obj.section_names[sec.index] = '.tls$Z'
+                if sec.is_comdat:
+                    stats['COMDAT sections (function-local statics), left to /OPT:REF'] += 1
+                    continue
+                live = sorted(obj.name_of(s.index) for s in obj.coff.symbols.values()
+                              if s.section == sec.index and s.index not in obj.undefine and (
+                                  s.index in used or (obj.storage_of(s.index) == 2 and obj.name_of(s.index) in named)))
+                if live:
+                    stats['sections still referenced: kept, after the template'] += 1
+                    stats['bytes kept'] += len(sec.data)
+                    self.log('thread-local section still referenced (%s): %s' % (obj.rel, ', '.join(live[:3])))
+                    continue
+                obj.remove.add(sec.index)
+                stats['sections removed'] += 1
+                stats['bytes removed'] += len(sec.data)
+        return stats
 
     def generated_piece(self, obj, si):
         """Compiler-generated code or EH/throw data: its original copy is used when the unit's differs."""
@@ -2115,9 +2336,10 @@ def write_res(img, path):
 MAP_LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
 
 
-def check_exe(exe, mapfile, original, pruned):
+def check_exe(exe, mapfile, original, pruned, tls_names=None):
     """What can be checked without running it: the headers and imports against the original's, the entry point,
-    and that no COMDAT whose relocations the prune deleted is in the image (the map's public symbols)."""
+    the TLS template against the original's (its bytes, and every name in it at the original's offset), and that no
+    COMDAT whose relocations the prune deleted is in the image (the map's public symbols)."""
     from pe_info import Image, imports, tls
     out = collections.OrderedDict()
     new, old = Image(exe), Image(original)
@@ -2150,9 +2372,17 @@ def check_exe(exe, mapfile, original, pruned):
     out['sections'] = [dict(name=s['name'], virtual_size=s['vsize'], raw_size=s['rawsize']) for s in new.sections]
     out['sections_original'] = [dict(name=s['name'], virtual_size=s['vsize'], raw_size=s['rawsize'])
                                 for s in old.sections]
-    t = tls(new)
+    t, to = tls(new), tls(old)
     out['tls'] = dict(present=bool(t), callbacks=len(t['callbacks']) if t else None,
                       template_bytes=(int(t['raw_data'][1], 16) - int(t['raw_data'][0], 16)) if t else None)
+    if t and to:
+        (lo, hi), (olo, ohi) = [[int(x, 16) for x in d['raw_data']] for d in (t, to)]
+        raw = [img.data[img.off(a - img.base):img.off(a - img.base) + b - a] for img, a, b in ((new, lo, hi), (old, olo, ohi))]
+        out['tls'].update(original_bytes=ohi - olo, equal_to_original=raw[0] == raw[1])
+        if tls_names:       # every name that resolves into the template sits at the original's offset (plan_tls)
+            placed = {n: a for n, a in tls_names.items() if n in symbols}
+            off = sorted(n for n, a in placed.items() if symbols[n][0] - lo != a - olo)
+            out['tls'].update(names_checked=len(placed), names_at_another_offset=len(off), examples=off[:5])
     for d in ('LOAD_CONFIG', 'RESOURCE', 'BASERELOC', 'TLS', 'DEBUG'):
         out['directory_' + d.lower()] = bool(new.dir(d)[0])
     # A COMDAT the prune emptied must not be in the image as code: something would call zeroed relocations. VC9's
@@ -2274,6 +2504,8 @@ def main():
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
     if level >= 2:
+        result['thread-local'] = dict(L.plan_tls())
+        L.log('thread-local: %s' % result['thread-local'])
         result['fields'] = dict(L.plan_fields())
         L.log('fields: %s' % result['fields'])
         result['bindings'] = dict(L.plan_bindings())
@@ -2283,6 +2515,8 @@ def main():
         L.log('descriptors: %s' % result['descriptors'])
         result['layout'] = dict(L.plan_layout())
         L.log('layout: %s' % result['layout'])
+        result['thread-local sections'] = dict(L.finish_tls())
+        L.log('thread-local sections: %s' % result['thread-local sections'])
     provided_by_globals = {r['name'] for r in gl.rows if r['kind'] == 'data' and r['resolution'] in (
         'storage', 'absolute', 'placeholder')} | set(gl.aliases)
     defs = L.definitions()
@@ -2443,7 +2677,8 @@ def main():
                       unresolved=len(unresolved), lnk2005=len(duplicates), messages=dict(codes))
         exe = os.path.join(out_dir, name)
         if code == 0 and os.path.exists(exe):
-            result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image, getattr(L, 'pruned', []))
+            result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image, getattr(L, 'pruned', []),
+                                         L.tls_names)
             listed = [(obj.name_of(si), size) for a, (obj, si, size) in L.code_owner.items()]
             with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:
                 in_map = {m.group(1) for m in map(MAP_LINE.match, f) if m}
