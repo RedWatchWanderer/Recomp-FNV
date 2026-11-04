@@ -1892,7 +1892,8 @@ class Linker:
                         if res == a and not self.unify(name, a):
                             stats['bound by name'] += 1
                             continue
-                        if res is None and self.trusted(name, a) and not self.vft_stray(name, a):
+                        if res is None and self.trusted(name, a) and not self.vft_stray(name, a) and \
+                                not self.call_elsewhere(name, a, how):
                             stats['trusted by name'] += 1
                             continue
                     c = self.canon(a, code_only=sec.is_code and typ == REL32, dry=True)
@@ -1995,6 +1996,19 @@ class Linker:
         self.rebound[(obj.name_of(si), c[0])] += 1
         self.past_storage_sites.append((obj.rel, hx(a), hx(v), obj.name_of(si), c[0]))
         return True
+
+    def call_elsewhere(self, name, a, how):
+        """Rule 5 (R7, calls and code pointers by original address): at a verified site a call, jump or code pointer
+        whose original target has a storage in the relink binds to it, never to a name trusted to resolve somewhere
+        else. Units name runtime functions for game code and the reverse: HashString calls `_tolower` (libcmt's
+        __tolower, which lowercases every character) where the original calls tolower, so the hash of any string with a
+        lowercase letter or a digit differed; 119 calls went to libcmt's _sprintf_s where the original calls the game's
+        wrapper (0x00406d00), 71 to a decomp `memset` where it calls libcmt's, others to another compile of an inline
+        template (W5, W8). True when the reference must follow the original's target."""
+        if how != 'image' or self.sv.region(a) != 'text':
+            return False
+        c = self.canon(a, code_only=True, dry=True)
+        return c is not None and c[0] != name
 
     def vft_stray(self, name, a):
         """True when a is the start of an original vftable and name does not name a complete copy of it (rule 2)."""
