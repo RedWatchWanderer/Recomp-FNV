@@ -277,7 +277,8 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    **Without Ghidra**, `out_of_scope.py` runs without the function list, and you get another inventory and another
    link: in the trial, 54 pieces of unlisted code stayed merged with a neighbour, and the link placed 32 islands
    fewer, copied 572 more bytes of your image and named 14 more data items. That relink booted, played and saved
-   through steps 8 and 9 like the project's (section 0), but none of the checkpoints here and in step 7 hold for it.
+   through steps 8 and 9 like the project's (section 0), but none of the checkpoints here holds for it, and its
+   relink gives step 7's other value.
 
 7. **Link** (135 s):
 
@@ -307,9 +308,15 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    python -c "import hashlib,struct,sys; b=bytearray(open(sys.argv[1],'rb').read()); p=struct.unpack_from('<I',b,0x3c)[0]; b[p+8:p+12]=b[p+88:p+92]=bytes(4); print(hashlib.sha256(b).hexdigest())" C:/fnv-toolchain/link/FalloutNV_relink.exe
    ```
 
-   The project's relink and the trial's give `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621` (the
-   project's own file, stamp included, is `eb216714651bfe2b3035aff6c4e93aaf117da10595dac793eac00495baebeab3`). Nothing
-   else in the file depends on when or where you link: links of the same inputs on two drives, four hours apart,
+   Which value you get tells you which relink you made:
+
+   | the value | your relink |
+   |---|---|
+   | `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621` | **the project's**: the checkpoint (the project's relink and the kit trial's gave it; the project's own file, its stamp included, is `eb216714651bfe2b3035aff6c4e93aaf117da10595dac793eac00495baebeab3`) |
+   | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra (the kit trial's, with or without `eh_check.py`) |
+   | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
+
+   Nothing else in the file depends on when or where you link: links of the same inputs on two drives, four hours apart,
    differed in those 8 bytes only. The map differs in its time stamp line and, when your objects sit in another
    folder, in the order of names that share an address.
 
