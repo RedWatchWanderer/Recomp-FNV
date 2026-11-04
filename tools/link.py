@@ -582,6 +582,8 @@ class Linker:
         self.fake_literal_at = set()     # original addresses a literal stood in for (bind_literal)
         self.literal_places = collections.defaultdict(set)   # (oid, section) -> {(offset, original address)} of the
         #                                                      literals kept as the original's bytes (bind_literal)
+        self.short_items = {}            # original address -> (name, its storage, the original's item): short_of_item
+        self.owner_moves = collections.Counter()   # (kind of the owner) -> references of a name globals.obj stores
         self.fake_vftables = set()       # ... of them, vftables (their complete-object locator pointer comes too)
         self.inner_other = set()         # addresses inside an object's item past its original bytes (data_target)
         self.prefix_cache, self.moved_names = {}, set()
@@ -2094,17 +2096,22 @@ class Linker:
                     if target == name and k == 0 and not here:
                         stats['bound by alias'] += 1
                         continue
-                    # (a name globals.obj provides gets no alias but its own storage there: where a storage globals.obj
-                    # does not provide owns the address, the runtime's own variable std::locale::id::_Id_cnt at
-                    # 0x0126fba0 under the units' GvLocaleId name, the reference goes to that owner instead)
+                    # (a name globals.obj provides gets no alias but its own storage there: where the runtime's own
+                    # variable owns the address, std::locale::id::_Id_cnt at 0x0126fba0 under the units' GvLocaleId
+                    # name, the reference goes to it instead. Only there: rule 7 gives other names the original's copy
+                    # on purpose, the writable "CELL:" buffer at 0x011872b4 where the units place a literal)
                     other = name in self.provided_by_globals and name not in self.generator.aliases and \
-                        target not in self.provided_by_globals and not GENERATED.match(target)
+                        self.lib_data_at.get(a) == target and target != name
                     if (not here and k == 0 and name not in self.defs and name not in self.sv.libdefs
                             and self.global_addr.get(name) == a and not self.vft_stray(name, a) and not other):
                         stats['bound by alias'] += 1      # every unit means a by this name: aliases.obj binds it
                         continue
                     if not here and other and self.global_addr.get(name) == a:
                         stats['rebound (a name globals.obj provides, at an address another storage owns)'] += 1
+                        self.owner_moves['%s -> %s (%s)' % (name[:60], target[:60], 'the runtime\'s variable'
+                                         if self.lib_data_at.get(a) == target else 'a runtime name'
+                                         if target in self.sv.libdefs else 'an object\'s definition'
+                                         if target in self.defs else 'other')] += 1
                     obj.redirect[(sec.index, n)] = (obj.ext(target), k)
                     stats['rebound (%s)' % how] += 1
                     if name.startswith('__imp_') and a in self.sv.iat:
@@ -2140,6 +2147,7 @@ class Linker:
         if not tail or not any(tail):
             return False
         self.moved_ends.add(a + nxt - s.value)
+        self.short_items[a] = (name, nxt - s.value, item_end - a)
         return True
 
     def unify(self, name, a):
@@ -2917,6 +2925,7 @@ class Linker:
             return t is not None and t.section > 0 and (obj.oid, t.section) not in self.removed_nodes
 
         out = collections.Counter()
+        self.dead_left = collections.Counter()      # what the relocations left deleted name, by kind
         for (oid, secn), ns in self.prune_added_rel.items():
             if (oid, secn) in self.removed_nodes:
                 continue
@@ -2925,6 +2934,14 @@ class Linker:
             obj.drop_rel[secn] -= back
             out['dead-piece relocations restored'] += len(back)
             out['dead-piece relocations left deleted'] += len(ns) - len(back)
+            for n in ns - back:
+                si, _ = obj.target(secn, n)
+                name = obj.name_of(si)
+                lib = self.sv.libdefs.get(name)
+                self.dead_left['%s in %s' % ('an import' if name.startswith('__imp_') or lib not in (
+                    None, 'libcmt.lib', 'libcpmt.lib', 'oldnames.lib') else 'a %s name' % lib if lib else
+                    'a removed definition' if name in self.definer else 'a static of a removed section'
+                    if obj.storage_of(si) == 3 else 'another name', obj.coff.sections[secn].name)] += 1
         return dict(out)
 
     CENSUS_PATTERNS = (('literal', re.compile(r'^(\?\?_C@|__real@|__xmm@|\$SG)')), ('vftable', re.compile(r'^\?\?_7')),
@@ -3548,6 +3565,11 @@ def main():
             {n for n, t in L.thunks}
         result['restored'] = L.restore_dead_pieces(generated_names, aliases)
         L.log('dead pieces of kept sections: %s' % result['restored'])
+        result['dead-piece relocations left deleted, by what they name'] = dict(L.dead_left.most_common())
+        result['read-only data shorter than the original\'s item: the original\'s copy'] = dict(
+            items=len(L.short_items), bytes_of_the_original=sum(e for n, s, e in L.short_items.values()),
+            addresses={hx(a): '%s: %d of %d bytes' % v for a, v in sorted(L.short_items.items())})
+        result['names globals.obj stores, at an address another storage owns'] = dict(L.owner_moves.most_common(60))
         census, without = L.kept_census()
         L.kept_without = without
         result['kept set census'] = census
