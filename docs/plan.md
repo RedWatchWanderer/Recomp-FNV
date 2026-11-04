@@ -170,6 +170,7 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       not seen under the debugger nor in two runs with one attached after start-up (72, 73). Details:
       `docs/link.md` launches 42-73 and its hazards; findings §14, "Playing".
 - [ ] **Static check of the relink against the original** (the owner's request, 2026-11-03/04): several workers independently (five, three more proposed), each by a different method (the two relocation tables, the declared sizes, a fresh Ghidra analysis, the link's own records, bytes from the objects' side; proposed: runtime state and saves, PE/exception/start-up tables, reachability), same universe, same output format, same acceptance tests (the four known stops OK, the known debts flagged, a calibration per method), then a compile step that lays their verdicts side by side. Spec: `docs/image_diff/spec.md`; results `docs/image_diff/<method>.md` and `compiled.md`. The workers apply nothing; findings become link rules afterwards.
+      compiled, see docs/image_diff/compiled.md
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
 - [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
