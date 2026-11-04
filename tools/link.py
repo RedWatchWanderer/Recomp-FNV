@@ -75,6 +75,7 @@ from gen_globals import Generator, CoffWriter, SYM_ABSOLUTE                     
 from link_check import make_import_libs, parse, run_tool                                # noqa: E402
 from out_of_scope import hx                                                             # noqa: E402
 from pe_info import tls as tls_directory                                                # noqa: E402
+from x86_len import decode, DecodeError, PREFIXES                                       # noqa: E402
 from undefined_symbols import (Survey, TOOLCHAIN, IMAGE, RUNTIME_LIBS, DATA_REGIONS, link_objects,   # noqa: E402
                                section_kind)
 
@@ -351,19 +352,99 @@ class Globals(Generator):
         inside = {v for v in fine if self.linker.inside_vft_run(v)}
         self.linker.log('vftable slots pointed at, not cutting the copy: %d' % len(inside))
         self.fine_bounds = sorted(fine - inside)
-        for _ in range(3):
+        rounds = 0
+        while True:                     # (it always ends on a build: every storage row has its island)
             super().build()
             if self.linker.tls_island:
                 self.one_tls_island()
-            # (rule 2: an island a pointer started at a vftable gets its locator slot as well; then once more)
-            late = [i['start'] for i in self.islands if L.level >= 2 and L.locator_before(i['start'])
-                    and self.island_containing(i['start'] - 4) is None]
-            L.vft_islands_without_locator = len(late)
-            if not late:
+            more = []
+            if L.level >= 2:
+                # (rule 2: an island a pointer started at a vftable gets its locator slot as well)
+                late = [i['start'] for i in self.islands if L.locator_before(i['start'])
+                        and self.island_containing(i['start'] - 4) is None]
+                L.vft_islands_without_locator = len(late)
+                more = [a - 4 for a in late] + [a for a in self.island_gaps() if a not in self.extra
+                                                 and self.sv.region(a) in ('rdata', 'data', 'bss', 'const')]
+                if not more:            # (the islands have settled: references past their name's island)
+                    more = self.offset_references()
+            if not more:
+                L.island_rounds = rounds
                 break
-            for a in late:
-                self.add_storage(a - 4)
+            for a in more:
+                self.add_storage(a)
+            rounds += 1
+            if rounds == 8:             # (a last build gives every row added so far its island)
+                super().build()
+                if self.linker.tls_island:
+                    self.one_tls_island()
+                L.island_rounds = rounds
+                break
         return self.islands
+
+    def offset_references(self):
+        """Rule 4 for names globals.obj provides (Linker.bind_past_storage keeps them for here, where the islands are
+        known): a reference written as name + offset whose target lies outside the island that holds the name, in no
+        island or in another one (link.exe places each island on its own), now names its target's storage. A compare
+        one past the island's end is a loop's bound and stays. Returns addresses that need storage (another round)."""
+        L = self.linker
+        out = []
+        for obj, secn, n, si, a, v, field, off in getattr(L, 'offset_refs', ()):
+            if (obj.oid, secn, n) in L.offset_done:
+                continue
+            i, j = self.island_containing(a), self.island_containing(v)
+            if i is None or i == j or (v == self.islands[i]['end'] and
+                                       L.compares_address(obj, obj.coff.sections[secn], off)):
+                continue
+            c = L.canon(v)
+            if c is None:
+                continue
+            obj.redirect[(secn, n)] = (obj.ext(c[0]), (c[1] - field) & 0xffffffff)
+            L.offset_done.add((obj.oid, secn, n))
+            L.past_storage_sites.append((obj.rel, hx(a), hx(v), obj.name_of(si), c[0]))
+            out.append(v)
+        return [x for x in out if self.island_containing(x) is None]
+
+    def claimed(self, lo, hi):
+        """Something an object or the runtime places overlaps [lo, hi)."""
+        if not hasattr(self, 'placement_spans'):
+            self.placement_spans = sorted((a, a + max(size, 1)) for a, size, name, external, where in self.placements)
+            self.placement_starts = [s for s, e in self.placement_spans]
+        i = bisect.bisect_left(self.placement_starts, hi)
+        return any(e > lo for s, e in self.placement_spans[max(0, i - 64):i])
+
+    def island_gaps(self):
+        """Rule 4 (R3, an item's whole extent): starts of the original's bytes islands should also cover. Two islands
+        of one kind the original keeps 1 to 16 bytes apart, with nothing of anyone's in between, are one item: the
+        relink placed the second at another distance (alignment padding), and code that walks the original's layout
+        across the gap reached the wrong element (g_aQuadB, the water shader's light array declared as a pointer: its
+        last element never written, W6). And an island that ends inside a table of records whose first dword points at
+        one function, at a stride of 4 or 8, runs on to the table's end and its zero terminator: the NVAPI table, 360
+        pairs of {stub, interface id} its loader walks to the zero pair, was copied only where something named an
+        entry, and the loader stopped at the padding after the first pair, leaving every NvAPI call at the stub (W6)."""
+        prog, sv = self.prog, self.sv
+        out = []
+        isl = [i for i in self.islands if i['kind'] != 'tls']
+        for x, y in zip(isl, isl[1:]):
+            g0, g1 = x['end'], y['start']
+            if x['kind'] == y['kind'] and 0 < g1 - g0 <= 16 and sv.region(g0) == sv.region(g1 - 1) \
+                    and not self.claimed(g0, g1):
+                out.append(g0)
+        for x in isl:
+            e = x['end']
+            for stride in (8, 4):
+                t = prog.u32(e) if e in prog.site_set else None
+                if t is None or (e - stride) not in prog.site_set or prog.u32(e - stride) != t or sv.region(t) != 'text':
+                    continue
+                r = e
+                while r in prog.site_set and prog.u32(r) == t:
+                    r += stride
+                if prog.read(r, stride) == bytes(stride):
+                    r += stride
+                if not self.claimed(e, r):
+                    out.extend(range(e, r, stride))
+                break
+        self.linker.island_gap_starts = len(out)
+        return out
 
     def one_tls_island(self):
         """The original's thread-local template as one island (Linker.plan_tls): every per-thread variable at its
@@ -1734,6 +1815,7 @@ class Linker:
     def plan_bindings(self):
         stats = collections.Counter()
         self.rebound = collections.Counter()
+        self.past_storage_sites, self.offset_refs, self.offset_done = [], [], set()
         self.unified = 0
         self.fake_literals = []
         for obj in self.objs:
@@ -1787,6 +1869,8 @@ class Linker:
                     a, how = self.intended(obj, sec, off, typ, si)
                     if a is None:
                         stats['unbound'] += 1
+                        continue
+                    if typ == DIR32 and how == 'image' and self.bind_past_storage(obj, sec, n, off, si, a, stats):
                         continue
                     here = obj.section_of(si) > 0
                     if here:
@@ -1843,6 +1927,74 @@ class Linker:
             self.unified += 1
             return True
         return False
+
+    def storage_end(self, obj, si, a):
+        """Where the storage a relocation's symbol names ends, as an original address, when it is known exactly: an
+        object's definition (or an alias onto one) by its declared extent. A name globals.obj provides: 'island' (its
+        island is known only once built, Globals.offset_references); else None."""
+        s = obj.sym(si)
+        if s is not None and s.section > 0 and si not in obj.undefine:
+            o, t = obj, s
+        else:
+            name = obj.name_of(si)
+            ds = self.defs.get(self.generator.aliases.get(name, name))
+            if not ds:
+                return 'island' if name in self.provided_by_globals or GENERATED.match(name) else None
+            o, i = ds[0]
+            t = o.sym(i)
+        sec = o.coff.sections[t.section]
+        if kind_of_section(sec) == 'code':
+            return None
+        return a + min([x.value for x in sec.symbols if x.value > t.value] or [len(sec.data or b'')]) - t.value
+
+    @staticmethod
+    def compares_address(obj, sec, off):
+        """True when the field at off is the immediate of `cmp r/m32, imm32` (81 /7) or `cmp eax, imm32` (3D): the code
+        compares an address, a loop's bound one past the end of an item (`cmp esi, offset s_masks+0x10`)."""
+        if not sec.is_code:
+            return False
+        for start, end, a, ok in obj.places.get(sec.index, ()):
+            if start <= off < end:
+                try:
+                    for i, n, branch in decode(sec.data, start, end):
+                        if i <= off < i + n:
+                            j = i
+                            while sec.data[j] in PREFIXES:
+                                j += 1
+                            cmp = sec.data[j] == 0x3d or (sec.data[j] == 0x81 and (sec.data[j + 1] >> 3) & 7 == 7)
+                            return cmp and off == i + n - 4
+                except (DecodeError, IndexError):
+                    return False
+        return False
+
+    def bind_past_storage(self, obj, sec, n, off, si, a, stats):
+        """Rule 4 (R3, name + offset by address): at a verified site a reference written as a name plus a positive
+        offset that runs past the storage the name has binds by the original address it stands for. COFF resolves
+        symbol + addend linearly: the decomp names the bytes before the target (`shaderConstants + 16` where the
+        original's 0x01201100 follows an island ending at 0x012010fc; `_DAT_010c92e0 + 0x10` past a 16-byte vector
+        for the double at 0x010c92f0), and the relink read or wrote whatever it placed after that storage. Kept: a
+        compare one past the end (a loop's bound) and a negative offset (a base biased by an index:
+        `DAT_011a11fc - 0xfa0`, consistent in both images). True when the relocation is taken care of."""
+        field, = struct.unpack_from('<I', sec.data, off)
+        if not 0 < field < 0x80000000 or a in self.vft_owner:
+            return False
+        v = (a + field) & 0xffffffff
+        if self.sv.region(a) not in DATA_REGIONS or self.sv.region(v) not in DATA_REGIONS:
+            return False
+        end = self.storage_end(obj, si, a)
+        if end == 'island':             # decided once globals.obj's islands are built
+            self.offset_refs.append((obj, sec.index, n, si, a, v, field, off))
+            return False
+        if end is None or v < end or (v == end and self.compares_address(obj, sec, off)):
+            return False
+        c = self.canon(v, dry=True)
+        if c is None:
+            return False
+        obj.redirect[(sec.index, n)] = (obj.ext(c[0]), (c[1] - field) & 0xffffffff)
+        stats['rebound (image, past the storage its name has)'] += 1
+        self.rebound[(obj.name_of(si), c[0])] += 1
+        self.past_storage_sites.append((obj.rel, hx(a), hx(v), obj.name_of(si), c[0]))
+        return True
 
     def vft_stray(self, name, a):
         """True when a is the start of an original vftable and name does not name a complete copy of it (rule 2)."""
@@ -2890,6 +3042,9 @@ def main():
         'another placement there' if v else "the original's copy" for v in L.rtti_other.values())
     result['placement ends that are not the original\'s'] = len(L.false_ends)
     result['A1.4 aliases at a short vftable, given the original\'s bytes'] = L.realiased
+    result['islands and offsets (rule 4)'] = dict(
+        references_past_their_storage_bound_by_address=len(getattr(L, 'past_storage_sites', [])),
+        island_rounds=getattr(L, 'island_rounds', None), gap_and_table_starts_added_last=getattr(L, 'island_gap_starts', None))
     result['vftable identity (rule 2)'] = dict(L.vft_stats, aliases_moved_to_the_one_storage=getattr(L, 'realiased_vft', 0),
                                                copies_still_without_their_locator=getattr(
                                                    L, 'vft_islands_without_locator', None))
@@ -2925,6 +3080,7 @@ def main():
                                           if a.startswith('__imp_')),
                    literals_rebound=getattr(L, 'fake_literals', [])[:3000],
                    descriptors_by_site=getattr(L, 'descriptor_disagreements', [])[:3000],
+                   past_storage=getattr(L, 'past_storage_sites', [])[:3000],
                    fields=getattr(L, 'fields', [])[:3000],
                    pruned=getattr(L, 'pruned', [])[:3000])
     if not args.no_link:
