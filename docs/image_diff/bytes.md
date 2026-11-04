@@ -178,7 +178,7 @@ says how many relink storages were compared for it).
 
 | class | stop | debt | note | total |
 |---|---:|---:|---:|---:|
-| A extent or layout | 13 | | 1,106 | 1,119 |
+| A extent or layout | 5 | | 1,114 | 1,119 |
 | B content | 6 | | 1 | 7 |
 | C identity | 91 | | 1,305 | 1,396 |
 | D empty or trapped | 205 | 12 | 1 | 218 |
@@ -188,7 +188,7 @@ says how many relink storages were compared for it).
 A difference in a storage nothing reaches (no compared field, no address field of the relink) is a dead copy and
 only a note: 5 such (4 object data, 1 vftable).
 
-### The findings that matter (stop, 315 items), by kind, with a suggested link rule each
+### The findings that matter (stop, 307 items), by kind, with a suggested link rule each
 
 | group | items | worked example | suggested link rule |
 |---|---:|---|---|
@@ -198,7 +198,29 @@ only a note: 5 such (4 object data, 1 vftable).
 | **C: a call or slot reaches other behaviour** | 3 | the `tolower` call of `HashString` (2 rows: the caller and the address); SpawnedBase's slot 0 | `bind-call-by-address`; for `tolower` a source fix |
 | **C: descriptor, vftable, static, string or data reached at two storages** | 42 | `TESFaction`'s descriptor 0x01184704: 9 fields reach the original's copy, 5 the decomp object's `??_R0?AVTESFaction@@@8`. `__tls_index`: 1,060 fields reach libcmt's (the loader writes it), 11 the decomp's `?DAT_0126fd98@@3IA`, which nothing writes. `codecvt<char,char,int>::id` has two storages. The writable 0x011872b4 is reached 8 times at the read-only literal "CELL:" (`??_C@_05NKAJLMPP@CELL?3?$AA@`). Launch 57's agent vftable: the listed `hkpBvTreeStreamAgent::FUN_00d2eae0` still stores the decomp's 4-slot static `_g_vtblAgent` (field +5, relink 0x00fba400), a static of the defining object the by-name rule never reached. `hkVector4Util::magicQuad` (0x011b1bd0) has 3 storages, `NiTObjectArray::Set`'s `kNull` (0x012024f0) 2 | every reference to an original address goes to the one storage the link gives it, the references of the defining object to its own (static) symbols included |
 | **A: a vftable or TLS variable cut short** | 4 | the listed `FUN_00dd52a0_cls::InitFromSource` (hkpmoppshapemediator.cpp) stores `??_7SpawnedBase@@6B@`, the decomp's **1-slot** vftable, where the original stores a 10-slot one (0x010d7bb8); `g_LowProcessState` (TLS 0x01272000) is 1 byte of the original's 4 | a short vftable the original's code stores is replaced by the original's for references by any symbol, its own object's included (launch 57 handled references by other names); a TLS variable gets the original's TLS layout |
-| **A/B: a constant or table declared shorter or with another value** | 15 | `kNegMax`'s zero copy (PathBounds, above); `__real@4069000000000000` (200.0) stands where the original reads 256.0 (0x010231d8); `_NI_INFINITY`, `_INVALID_FLOAT`, `_fnvNegMax` are 4 bytes where the original's item runs 8 to 16; zlib's `inflate::order` is 38 bytes where the original's item runs 96 | read-only data keeps an object's definition only with the original's bytes over the original's extent (link.py's literal rule, extended to every object piece a verified field reaches) |
+| **B: a constant with another value; A: an RTTI array cut short** | 6 + 1 | `kNegMax`'s zero copy (PathBounds, above); `__real@4069000000000000` (200.0) stands where the original reads 256.0 (0x010231d8); SpawnedBase's own base class array (`??_R2SpawnedBase@@8`, 1 entry of the original's 5), read by the RTTI runtime | read-only data keeps an object's definition only with the original's bytes over the original's extent (link.py's literal rule, extended to every object piece a verified field reaches) |
+
+### The constants stored shorter than the original's item: every read decoded
+
+Eight constants (and zlib's `inflate::order`) have a relink storage shorter than the gap to the next known start in
+the original. Whether that matters depends on how wide the reads are, so `bytes_calls.py --widths` decodes every
+instruction of the original that reads each item (its base relocations into it, inside code) and every instruction of
+the relink that reads the decomp's storage. Severity follows: a read wider than the decomp's storage reads its
+neighbour (stop, the instruction named); otherwise a note. None reads past the storage:
+
+| original | item / decomp's storage | the original's reads | the relink's reads of this storage | severity |
+|---|---|---|---|---|
+| `?DAT_010959f4@@3MB` | 16 / 4 | 33, 4 bytes at +0 (`fld`, `fcomp`) | 3, 4 bytes at +0 | note |
+| `_fnvNegMax` 0x0109696c | 12 / 4 | 33, 4 bytes at +0 (`fld`) | 4, the same | note |
+| `_DAT_01096b8c` | 8 / 4 | 31, 4 bytes at +0 | 2, the same | note |
+| `_NI_INFINITY` 0x01099908 | 16 / 4 | 2, 4 bytes at +0 | 1, the same | note |
+| `_INVALID_FLOAT` 0x0109a918 | 8 / 4 | 14, 4 bytes at +0 | 2, the same | note |
+| `_DAT_010c71e0` | 32 / 16 | 169, 16 bytes at +0 (`movaps`, `addps`) | 142, the same | note |
+| zlib `inflate::order` 0x010a6318 | 96 / 38 | 2, indexed 2-byte reads (`movzx`): `order[i]`, i below 19 by inflate's own loop | 2, the same | note |
+| zlib `_base_dist` 0x010a8f10 | 124 / 120 | 1, an indexed 4-byte read: `base_dist[code]`, code below `D_CODES` (30) | 1, the same | note |
+
+The relink's reads at +4, +0xc or +0x10 of those storages start past their end: they are reads of the relink's next
+item, through fields bound to it. What follows each constant in the original is another constant no name marks.
 
 ### Debt (recorded in docs/link.md) and notes
 
@@ -210,29 +232,12 @@ only a note: 5 such (4 object data, 1 vftable).
   1,059 addresses reached at a second storage holding the original's code: ICF folds, inline copies, two copies of
   one funclet). "By name" trusts the recipe's names for game code, and the recipe misnames things: the `_sprintf_s`
   and `memset` groups are notes on checked behaviour, the `cos` and `__mbsnicmp` ones on names alone.
-- **A note, 1,106**: read-only items whose relink storage is shorter than the gap to the next known start while the
-  rest is zero in the original: alignment padding in all the cases looked at.
+- **A note, 1,114**: 1,106 read-only items whose relink storage is shorter than the gap to the next known start
+  while the rest is zero in the original (alignment padding in all the cases looked at), and the 8 constants whose
+  every read is decoded above.
 - **F note, 6,885** (W8's class, listed so that every relocation target has a row): 2,863 listed functions and
   1,313 other code targets, 1,528 data, 690 strings, 369 tables, 106 descriptors, 15 vftables and 1 TLS variable
   that nothing in the relink stands for: the relink places nothing that refers to them.
-
-## Universe and corrections (for the compile step)
-
-**Listed functions.** `build/units.json` lists 68,667 function entries in 2,988 units, at 68,657 addresses (10 are
-listed by two units). An entry is placed when the edited object's symbol at the listed symbol's index appears in the
-map: 65,794 entries, at 65,794 addresses. Not in the map: 2,873 entries, of which 10 are the second entry of an
-address placed through the other unit, so **2,863 listed addresses have no storage in the relink** (F). Nothing else
-is excluded: functions the link gave to the runtime (`__c_exit`'s copy) count as placed when their name is in the map,
-ICF-folded functions count as placed at the folded address. The four counts then differ by definition: docs/link.md's
-2,881 is 68,655 listed minus 65,774 reached (link.py's own counting), W1's 2,852 and W8's 2,860 their own.
-
-| spec or docs | measured here | why |
-|---|---|---|
-| 8 missing imports | 9 (280 against 271, none extra) | kernel32 2, user32 6, wsock32 #12; the snapshot's link.json agrees |
-| 244 vftable slots the original's code points at | 73 (all reach the same slot of their copy) | absolute fields of the original's code strictly inside a run of code pointers, not at a vftable start; inside runs 14 relocation targets and 88 names were kept from cutting an item |
-| 146 vftables with no RTTI locator at slot -1 (D) | 146 have no locator in the original either (93 have no pointer at slot -1 in the relink, 53 one): not D. D are the 206 whose original has a locator and the relink none (205 reached) | the class definition: D is a slot the original fills and the relink leaves 0 |
-| every `_fnv_unreachable` trap where the original has code (D) | 0: 110 relink fields hold it, none inside an item's original extent | 74 where the original holds no pointer, 34 in a placement's range past the item it stands for, 2 outside every placement |
-| 2,881 listed functions not reached | 2,863 addresses (2,873 entries) | the universe above |
 
 ## Acceptance (spec, section "Acceptance"), measured
 
@@ -265,13 +270,43 @@ ICF-folded functions count as placed at the folded address. The four counts then
 ## Files and libraries
 
 - `tools/image_diff/bytes.py` (standard library only): the check. `W5_ROWS=<path>` also writes the uncombined rows
-  (several per address: one per storage compared), which is how every group above was inspected. `VERIFIED` at its
-  end holds the behaviours checked by hand, with their reasons.
-- `tools/image_diff/bytes_calls.py`: the evidence for the call groups (needs capstone 5.0.9, installed per user with
-  `python -m pip install --user capstone` for the Python 3.8.2 on PATH; nothing system-wide, no other library).
+  (several per address: one per storage compared), which is how every group above was inspected. `VERIFIED` (the
+  calls' behaviour) and `WIDTHS` (the constants' reads) at its end hold what `bytes_calls.py` showed, with reasons.
+- `tools/image_diff/bytes_calls.py`: the evidence for the call groups and, with `--widths`, for the constants stored
+  shorter. **Requires capstone 5.0.9**, installed per user with `python -m pip install --user capstone` for the
+  Python 3.8.2 on PATH (nothing system-wide, no other library; run it without `-I`, which hides user packages).
 - `tools/out/image_diff_bytes.json`: the spec's format (`method`, `snapshot` with the commit and both SHA-256s,
   `counts`, `items`), with additive extras: `snapshot.objects` (the inputs' check, the rsp's and the inventory's
   SHA-256), `copies` on items compared at several storages, `gate` (the stage 1 numbers), `acceptance`, `notes`,
   `problems` (10 followed targets no object piece holds: synthesized import thunks and runtime pieces),
   `counts_by_origin`, `rules` (the two rule candidates) and `groups` (72 groups: 61 `bind-call-by-address`, 11
   `bind-offset-by-address`). One item per line, 34.6 MB; regenerated by the command above in about a minute.
+
+## Corrections against docs/link.md and the spec
+
+**The universe of listed functions.** `build/units.json` lists 68,667 function entries in 2,988 units, at 68,657
+addresses (10 are listed by two units). An entry is placed when the edited object's symbol at the listed symbol's
+index appears in the map: 65,794 entries, at 65,794 addresses. Not in the map: 2,873 entries, of which 10 are the
+second entry of an address placed through the other unit, so **2,863 listed addresses have no storage in the relink**
+(F). Nothing else is excluded: functions the link gave to the runtime (`__c_exit`'s copy) count as placed when their
+name is in the map, ICF-folded functions count as placed at the folded address. The four counts differ by definition:
+docs/link.md's 2,881 is 68,655 listed minus 65,774 reached (link.py's own counting); W1's 2,852 and W8's 2,860 are
+their own.
+
+One row per number where this measurement differs from docs/link.md or the spec:
+
+| where | it says | measured here | why |
+|---|---|---|---|
+| spec, acceptance 2 | 8 missing imports (D) | **9** missing, 271 imports against 280 | kernel32 `CreateFileW`, `GlobalMemoryStatus`; user32 6 hook and window-text functions; wsock32 #12. The snapshot's own link.json agrees |
+| docs/link.md, "Checks" and "Hazards": imports | 272 against 280, `GetFullPathNameW` added | 271 against 280, nothing added | the snapshot's link no longer imports `GetFullPathNameW` |
+| spec, acceptance 1; docs/link.md, launch 63 | 244 vftable slots the original's code points at | **73**, all reaching the same slot of their vftable's copy | counted as absolute fields of the original's code strictly inside a run of code pointers and not at a vftable start; inside runs 14 relocation targets and 88 names were kept from cutting an item. link.py counts with its own definition |
+| spec, acceptance 2 | the 146 vftables with no RTTI locator at slot -1 are D | **not D**: the original has no locator there either (93 have no pointer at slot -1 in the relink, 53 one) | D is a slot the original fills and the relink leaves empty: that is the next row |
+| docs/link.md, option A: "the 2,182 placed vftables whose original has a locator" get it | every placed class has the original's hierarchy | **206** vftables whose original has a locator have 0 (205) or a number (1) at slot -1 in the relink; 205 are stored or pointed at | they are vftables the decomp declares as plain data, which option A does not count as placed vftables |
+| spec, acceptance 2; docs/link.md, "Traps" | every `_fnv_unreachable` trap where the original has code is D; 146 slots and 2 entries point at it | **0** D: 110 relink fields hold the trap, none inside an item's original extent | 74 where the original holds no pointer, 34 in a placement's range past the item it stands for, 2 outside every placement |
+| docs/link.md, "Hazards" and "Reached" | 2,881 listed functions not reached; 65,774 of 68,655 in the image | **2,863** addresses (2,873 entries) with no storage; 65,794 placed | the universe above |
+| docs/link.md, "TLS" | every access goes to one copy of the TLS block: harmless | **30** original TLS offsets reached at **219** relink offsets, 21 at two or more (.tls+0x268 at 104) | SECREL fields are bound by name (link.json: 1,980 "TLS bound by name"), and the decomp names one TLS variable differently in each function |
+| docs/link.md, "RTTI hierarchies", check 2 | each of the 1,970 descriptor addresses the references reach has exactly one storage | **17** descriptor addresses reached at two storages by compared fields (14 with other bytes, 3 equal copies), e.g. `TESFaction` (0x01184704): 9 fields at globals.obj's copy, 5 at the decomp object's `??_R0?AVTESFaction@@@8` | the invariant follows references that name a descriptor; references through A1.4's `?DAT_...@@3Vtype_info@@B` names reach globals.obj's copy |
+| docs/link.md, launch 57 | the 5 vftables the decomp declares as plain data are the original's | `_g_vtblAgent` (4 slots of 14) is still stored by `hkpBvTreeStreamAgent::FUN_00d2eae0`, and slot -1 of the 14-slot copy is 0 | the reference is a static of the defining object, which the by-name rule does not reach |
+| docs/link.md, "a vftable every object emits shorter than the original's is replaced" | short vftables replaced | `??_7SpawnedBase@@6B@` (1 slot of 10, its slot 0 an empty function) is still stored by `FUN_00dd52a0_cls::InitFromSource` | as above: the object's own symbol |
+| docs/link.md, "a literal is kept only where its bytes are what the original points at" (200.0 for 256.0 rebound) | the decomp's 200.0 no longer stands for 256.0 | one `__real@4069000000000000` (200.0) still stands for 0x010231d8 (256.0) and is pointed at (B) | another unit's reference, by name |
+| spec, acceptance 3 | 0 differences over all listed functions | 0 bytes differ; **286** C fields: 239 calls to other functions (all but one behave the same) and 47 references bound past an island's end | the calibration proves the reading; the 286 are findings (the manager's review) |
