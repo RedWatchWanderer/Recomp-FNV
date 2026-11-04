@@ -7,28 +7,41 @@ type at its size). The recipe binds most of them to an original address (the uni
 fnv_decomp/build/units.json, else the one address every unit agrees on, else a DAT_ name that spells it). The
 original's item at that address runs to the next address the original is known to start something at: an address
 any unit names, a target of the original's own base relocations, a complete-object locator slot before a vftable, a
-section or directory edge. A declaration shorter than that is class A in the spec's terms; whether the relink still
-lays it out short is read off the snapshot's link map (stage 2).
+section or directory edge; a vftable runs as far as its code pointers, a string to its terminator, a type
+descriptor over its class name. A declaration shorter than that is what the brief calls class A.
 
-Stage 1 (the gate) measures and lists; it classifies nothing yet:
+Stage 1 (the gate) measures and lists:
   - one row per (object, defined data symbol): unit, name, storage, section kind, COMDAT, declared extent, the
     original address and where it comes from, the original's region and extent there;
   - coverage counts: rows with an address (by source), without one (by reason), names the objects only reference
     (declared size unknown: a COFF reference carries no size);
   - the four cases milestone 2 found by launches, read off the raw table with their numbers.
 
+Stage 2 collapses the rows per original address and asks what the relink gives that address. The map names every
+public symbol, globals.obj's islands keep the original's layout, but the map lists no static data and a name can
+stand for several addresses, so the storage is read where the relink's references actually point: for each of the
+original's relocations that holds the address, the same field in the relink's copy of the listed function (its
+instruction checked byte for byte against the original's, relocated fields aside) or of globals.obj's copy of the
+original's data. Each storage reached gets its size (an island to its end, an object's symbol to the end of what
+its object declares) and, for the class, the evidence of the original's code at those sites (operand width,
+indexing, stores, address taken; tools/x86_len.py finds the instructions). Classes, in this order: the slot of
+another import (C), a reference that reaches another item (C: the bytes of another address, past an island's end,
+a type descriptor of another class), a used storage whose bytes are not the original's over what the code reads
+(B), a storage shorter than the original's item (A), several storages written (C), a vftable whose slots trap or
+that has no locator (D), else OK (debt when globals.obj provides it).
+
 Inputs, all read-only: the recipe (through the fnv_decomp junction), the objects tools/build_objs.py built
 (C:/fnv-toolchain/obj, objs.json says which unit each is), the original image, the snapshot of the link
-(C:/fnv-toolchain/image_diff/snapshot). Outputs: tools/out/image_diff_symbols_table.json (stage 1's table) and,
-from stage 2 on, tools/out/image_diff_symbols.json (the spec's format). Addresses, sizes and names only: nothing
-of the game's bytes is written. Python 3.8, standard library.
+(C:/fnv-toolchain/image_diff/snapshot). Outputs: tools/out/image_diff_symbols_table.json (stage 1's table) and
+tools/out/image_diff_symbols.json (the spec's format; --records also writes stage 2's per-address records).
+Addresses, sizes and names only: nothing of the game's bytes is written. Python 3.8, standard library.
 
-usage: python tools/image_diff/symbols.py [--stage 1] [--units ...] [--objs ...] [--image ...] [--snapshot ...]
+usage: python tools/image_diff/symbols.py [--stage 1|2] [--records FILE] [--units ...] [--objs ...] [--image ...]
+           [--snapshot ...] [--table ...] [--out ...]
 """
 import argparse
 import bisect
 import collections
-import hashlib
 import json
 import os
 import re
@@ -40,6 +53,7 @@ TOOLS = os.path.dirname(HERE)
 ROOT = os.path.dirname(TOOLS)
 sys.path.insert(0, TOOLS)
 import coff_lib                     # noqa: E402  (the COFF parser the other tools use)
+import x86_len                      # noqa: E402  (instruction lengths, to find the instruction holding an address)
 from out_of_scope import Program    # noqa: E402  (the PE reader: sections, base relocations, IAT)
 
 TOOLCHAIN = 'C:/fnv-toolchain'
@@ -112,12 +126,21 @@ def what_kind(name, storage, comdat):
     return 'data', 'variable'
 
 
-def sha256(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(1 << 20), b''):
-            h.update(chunk)
-    return h.hexdigest()
+def cstring(b, wide=False):
+    """'narrow' or 'wide' when b holds one C string of printable text, its terminator and nothing but zeros after
+    (a char array the decomp declares longer than its text), else None."""
+    def text(chars):
+        return all(c >= 32 or c in (9, 10, 13) for c in chars)
+    if wide or (len(b) >= 4 and not any(b[1::2])):
+        n = next((i for i in range(0, len(b) - 1, 2) if b[i] == 0 and b[i + 1] == 0), None)
+        if n and not any(b[n:]) and text(b[0:n:2]):
+            return 'wide'
+        if wide:
+            return None
+    n = b.find(b'\0')
+    if n >= 1 and not any(b[n:]) and text(b[:n]):
+        return 'narrow'
+    return None
 
 
 # -- the recipe ------------------------------------------------------------------------------------------------------
@@ -163,6 +186,7 @@ class Original:
 
     def __init__(self, path, recipe, defined_at):
         self.prog = prog = Program(path)
+        self.recipe = recipe
         img = prog.img
         self.regions = []
         for s in img.sections:
@@ -201,7 +225,8 @@ class Original:
             self.runs.append(tuple(prev))
         self.run_starts = [r[0] for r in self.runs]
         # complete-object locator slots: V-4 before a vftable V, a relocated pointer into .rdata
-        vft_starts = set(self.run_starts) | {a for a, ns in recipe.names_at.items() if any(n.startswith('??_7') for n in ns)}
+        vft_starts = set(self.run_starts) | {a for a, ns in recipe.names_at.items()
+                                             if any(n.startswith('??_7') for n in ns)}
         self.col_slots = {v - 4 for v in vft_starts if v - 4 in sites and self.region(prog.u32(v - 4)) == 'rdata'}
 
         # A slot inside a run is no item of its own when the original's code points at it (`call [0x010c4660]`:
@@ -276,6 +301,45 @@ class Original:
             return run
         return gap
 
+    def item(self, a, text=None, descriptor=False):
+        """(the original's item at a, what measured it). A vftable is its run of slots; a string the decomp declares
+        is the original's string there, to its terminator; a type descriptor is its 8 bytes and its class name. What
+        follows those up to the next boundary is another item nothing points at, not part of this one. Anything
+        else runs to the next boundary."""
+        gap, run = self.extent(a)
+        if gap is None:
+            return None, None
+        if a in self.vftable_starts and run is not None:
+            return run, 'vftable run'
+        if descriptor and gap > 8:
+            b = self.prog.read(a + 8, min(gap - 8, 1024)) or b''
+            n = b.find(b'\0')
+            if n > 0 and b[:1] == b'.':
+                return min(gap, 8 + n + 1), 'type descriptor'
+        if text:
+            # the original's bytes must be a string too (printable, empty only where the decomp's is empty): a
+            # unit may declare a literal where the original has a table
+            kind, empty = text if isinstance(text, tuple) else (text, False)
+            b = self.prog.read(a, min(gap, 1 << 16)) or b''
+            if kind == 'wide':
+                n = next((i for i in range(0, len(b) - 1, 2) if b[i] == 0 and b[i + 1] == 0), None)
+                ok = n is not None and (n > 0 or empty) and all(c >= 32 or c in (9, 10, 13) for c in b[0:n:2])
+                if ok:
+                    return min(gap, n + 2), 'string'
+            else:
+                n = b.find(b'\0')
+                if n >= 0 and (n > 0 or empty) and all(c >= 32 or c in (9, 10, 13) for c in b[:n]):
+                    return min(gap, n + 1), 'string'
+        return gap, 'gap'
+
+    def recipe_addresses(self, name):
+        """Every address any unit binds name to."""
+        return set(self.recipe.raddr.get(name, ()))
+
+    def code_sites(self, a):
+        """The original's relocation sites in .text that hold a."""
+        return [s for s in self.prog.refs.get(a, ()) if self.prog.lo <= s < self.prog.hi]
+
     def zero(self, start, end):
         """The original's bytes [start, end) are all zero (the .bss tail reads as zeros)."""
         if end <= start:
@@ -345,11 +409,372 @@ class Objects:
                     size = min(size, exact)
                 a, source = recipe.address(umap, s.name, s.storage)
                 spec_kind, what = what_kind(s.name, s.storage, sec.is_comdat)
+                text = None
+                if kind != 'bss':
+                    b = bytes(sec.data[s.value:s.value + size])
+                    text = cstring(b, s.name.startswith('??_C@_1'))
+                    if text is None and STRING.match(s.name) and b and not any(b):
+                        text = 'wide' if s.name.startswith('??_C@_1') else 'narrow'     # an empty string
                 self.rows.append({
                     'oid': oid, 'name': s.name, 'storage': 'external' if s.storage == 2 else 'static',
                     'section': kind, 'comdat': sec.comdat_selection if sec.is_comdat else None,
                     'raw': raw, 'declared': size, 'orig': a, 'source': source, 'kind': spec_kind, 'what': what,
-                    'relocated': sum(1 for off, _, _ in sec.relocs if s.value <= off < nxt)})
+                    'relocated': sum(1 for off, _, _ in sec.relocs if s.value <= off < nxt), 'cstring': text})
+
+
+# -- how the original's code uses an address -------------------------------------------------------------------------
+X87 = {0xd8: 4, 0xda: 4, 0xdc: 8, 0xde: 2}
+X87_REG = {0xd9: {0: 4, 2: 4, 3: 4, 4: 28, 5: 2, 6: 28, 7: 2}, 0xdb: {0: 4, 1: 4, 2: 4, 3: 4, 5: 10, 7: 10},
+           0xdd: {0: 8, 1: 8, 2: 8, 3: 8, 4: 108, 6: 108, 7: 2},
+           0xdf: {0: 2, 1: 2, 2: 2, 3: 2, 4: 10, 5: 8, 6: 10, 7: 8}}
+
+
+def mem_width(op, op2, reg, pfx):
+    """Bytes a memory operand covers, from the opcode (the subset a 2008 compiler emits); 'lea' for an address
+    computation, 'hint' for a prefetch, None when not known."""
+    w = 2 if 0x66 in pfx else 4
+    if op2 is None:
+        if op == 0x8d:
+            return 'lea'
+        if op < 0x40 and (op & 7) < 4:                  # add, or, adc, sbb, and, sub, xor, cmp
+            return 1 if op & 1 == 0 else w
+        if op in (0x84, 0x86, 0x88, 0x8a, 0xc6, 0x80, 0xc0, 0xd0, 0xd2, 0xf6, 0xfe, 0xa0, 0xa2):
+            return 1
+        if op in (0x85, 0x87, 0x89, 0x8b, 0xc7, 0x81, 0x83, 0xc1, 0xd1, 0xd3, 0xf7, 0xff, 0x8f, 0x69, 0x6b, 0xa1, 0xa3):
+            return w
+        if op in X87:
+            return X87[op]
+        if op in X87_REG:
+            return X87_REG[op].get(reg)
+        return None
+    if op2 in (0xb6, 0xbe) or 0x90 <= op2 <= 0x9f or op2 in (0xb0, 0xc0):
+        return 1
+    if op2 in (0xb7, 0xbf):
+        return 2
+    if 0x40 <= op2 <= 0x4f or op2 in (0xaf, 0xa3, 0xab, 0xb3, 0xbb, 0xbc, 0xbd, 0xb1, 0xc1):
+        return w
+    if op2 in (0x18, 0x0d):
+        return 'hint'
+    sse = 4 if 0xf3 in pfx else 8 if 0xf2 in pfx else 16
+    if op2 in (0x10, 0x11, 0xc2) or 0x51 <= op2 <= 0x5f:
+        return sse
+    if op2 in (0x28, 0x29, 0x14, 0x15, 0x2b, 0xc6):
+        return 16
+    if op2 in (0x12, 0x13, 0x16, 0x17, 0xd6):
+        return 8
+    if op2 in (0x2e, 0x2f):
+        return 8 if 0x66 in pfx else 4
+    if op2 == 0x2a:
+        return 4 if pfx & {0xf3, 0xf2} else 8
+    if op2 in (0x2c, 0x2d):
+        return 4 if 0xf3 in pfx else 8
+    if op2 in (0x6e, 0x7e):
+        return 8 if op2 == 0x7e and 0xf3 in pfx else 4
+    if 0x60 <= op2 <= 0x7f or 0xd0 <= op2 <= 0xff:
+        return 16 if pfx & {0x66, 0xf3} else 8
+    return None
+
+
+def writes(op, op2, reg, pfx):
+    """The instruction stores to its memory operand (mov to memory, arithmetic into it, x87 and SSE stores)."""
+    if op2 is None:
+        if op < 0x40 and (op & 7) < 2:                  # add/or/adc/sbb/and/sub/xor/cmp r/m, r: all but cmp
+            return (op & 0x38) != 0x38
+        if op in (0x88, 0x89, 0xc6, 0xc7, 0x8f, 0x86, 0x87, 0xc0, 0xc1, 0xd0, 0xd1, 0xd2, 0xd3):
+            return True
+        if op in (0x80, 0x81, 0x83):
+            return reg != 7
+        if op in (0xfe, 0xff):
+            return reg in (0, 1)
+        if op in (0xf6, 0xf7):
+            return reg in (2, 3)
+        return (op in (0xd9, 0xdd, 0xdb, 0xdf) and reg in (2, 3)) or (op == 0xdb and reg == 7) or \
+            (op == 0xdf and reg in (6, 7)) or (op in (0xd9, 0xdd) and reg in (6, 7))
+    return op2 in (0x11, 0x13, 0x17, 0x29, 0x2b, 0x7e, 0x7f, 0xd6, 0xe7, 0xc3, 0xb0, 0xb1, 0xc0, 0xc1, 0xab, 0xb3,
+                   0xbb) or 0x90 <= op2 <= 0x9f
+
+
+def operand(code, start, field):
+    """How the instruction at code[start:] uses the address in its 4-byte field at offset `field` from start:
+    ('mem', width, indexed, write) when it is a memory operand (width bytes read or written there; indexed when a
+    register is added to it, so the code reaches into the item at offsets the field does not show), ('imm', None,
+    indexed, False) when the address itself is the value (lea, push, a store of the address)."""
+    i = start
+    pfx = set()
+    while code[i] in x86_len.PREFIXES:
+        pfx.add(code[i])
+        i += 1
+    op = code[i]
+    i += 1
+    op2 = None
+    if op == 0x0f:
+        op2 = code[i]
+        i += 1
+    if op2 is None and op in (0xa0, 0xa1, 0xa2, 0xa3):     # mov al/eax, [moffs32] and the reverse
+        if field == i - start:
+            return 'mem', mem_width(op, None, 0, pfx), False, op in (0xa2, 0xa3)
+        return 'imm', None, False, False
+    spec = x86_len.TWO.get(op2) if op2 is not None else x86_len.ONE.get(op)
+    if not spec or not any(c in spec for c in 'mgG'):
+        return 'imm', None, False, False
+    m = code[i]
+    mod, reg, rm = m >> 6, (m >> 3) & 7, m & 7
+    j = i + 1
+    disp_at, indexed = None, False
+    if mod != 3:
+        if rm == 4:
+            sib = code[j]
+            j += 1
+            indexed = (sib >> 3) & 7 != 4
+            if mod == 0 and sib & 7 == 5:
+                disp_at = j
+            elif mod == 2:
+                disp_at, indexed = j, True
+        elif mod == 0 and rm == 5:
+            disp_at = j
+        elif mod == 2:
+            disp_at, indexed = j, True
+    if disp_at is not None and field == disp_at - start:
+        w = mem_width(op, op2, reg, pfx)
+        if w == 'lea':
+            return 'imm', None, indexed, False
+        return 'mem', w, indexed, writes(op, op2, reg, pfx)
+    return 'imm', None, False, False
+
+
+class Access:
+    """For a relocation site in the original's .text: the listed function holding it and how its instruction uses
+    the address (the function is decoded from its start with tools/x86_len.py; cached)."""
+
+    def __init__(self, prog, recipe, relink, unit_objects):
+        self.prog = prog
+        spans = []
+        for ui, u in enumerate(recipe.units):
+            for fn in u['functions']:
+                a = int(fn['address'], 16)
+                spans.append((a, a + fn['size'], fn['symbol'], unit_objects.get(ui)))
+        spans.sort()
+        self.spans = spans
+        self.starts = [s[0] for s in spans]
+        self.relink = relink
+        self.cache = {}
+        self.where = {}
+
+    def function(self, site):
+        i = bisect.bisect_right(self.starts, site) - 1
+        for j in range(i, max(-1, i - 4), -1):
+            s, e, n, o = self.spans[j]
+            if s <= site < e:
+                return s, e, n, o
+        return None
+
+    def relink_va(self, site):
+        """Where the relink has the listed function holding site, and site's place in it (the function's bytes
+        are the original's, so the offset is the same), or None when the relink does not have it."""
+        f = self.function(site)
+        if f is None:
+            return None
+        s, e, n, o = f
+        if s not in self.where:
+            self.where[s] = self.relink.function_va(n, s, o)
+        va = self.where[s]
+        return None if va is None else va + site - s
+
+    def decoded(self, s, e):
+        if s not in self.cache:
+            code = self.prog.text[s - self.prog.lo:e - self.prog.lo]
+            starts, i = [], 0
+            try:
+                while i < len(code):
+                    ln, _ = x86_len.decode_one(code, i)
+                    starts.append(i)
+                    i += ln
+            except x86_len.DecodeError:
+                pass
+            starts.append(i)            # the end of the last instruction decoded
+            self.cache[s] = (code, starts)
+        return self.cache[s]
+
+    def instruction(self, site):
+        """(start, length) of the original's instruction holding site, or None."""
+        f = self.function(site)
+        if f is None:
+            return None
+        s, e, n, o = f
+        code, starts = self.decoded(s, e)
+        k = bisect.bisect_right(starts, site - s) - 1
+        if k < 0 or k + 1 >= len(starts) or not starts[k] <= site - s < starts[k + 1]:
+            return None
+        return s + starts[k], starts[k + 1] - starts[k]
+
+    def at(self, site):
+        """(function symbol or None, reached in the relink, ('mem'|'imm', width, indexed, write) or None)."""
+        f = self.function(site)
+        if f is None:
+            return None, False, None
+        s, e, n, o = f
+        ins = self.instruction(site)
+        if ins is None:
+            return n, self.relink_va(site) is not None, None
+        code, starts = self.decoded(s, e)
+        try:
+            how = operand(code, ins[0] - s, site - ins[0])
+        except IndexError:
+            how = None
+        return n, self.relink_va(site) is not None, how
+
+
+# -- the relink ------------------------------------------------------------------------------------------------------
+class Relink:
+    """The snapshot's link as its map tells it: every public and static symbol with its address and object, the
+    section pieces with a name of their own (globals.obj's islands, .rdata$G<start>), and the original address each
+    name globals.obj provides stands for (tools_out/link_globals_map.json). The linker neither grows nor shrinks a
+    section, so a definition an object keeps has the storage it declares; an island has the original's layout from
+    its start to its end."""
+
+    def __init__(self, snapshot):
+        from pe_info import Image
+        exe = Image(os.path.join(snapshot, 'FalloutNV_relink.exe'))
+        self.sections = [(exe.base + s['rva'], exe.base + s['rva'] + max(s['vsize'], s['rawsize']), s['name'])
+                         for s in exe.sections]
+        sec_va = {i + 1: lo for i, (lo, hi, name) in enumerate(self.sections)}
+        self.pieces = {}                                  # piece name -> (address, length), None when not unique
+        self.publics = collections.defaultdict(list)      # name -> [(address, object)]
+        self.statics = collections.defaultdict(list)      # (the map lists static functions only, no static data)
+        self.functions = set()                            # names the map flags as functions
+        mode = 'pieces'
+        with open(os.path.join(snapshot, 'FalloutNV_relink.map'), encoding='latin-1') as f:
+            for line in f:
+                if 'Publics by Value' in line:
+                    mode = 'publics'
+                    continue
+                if line.startswith(' Static symbols'):
+                    mode = 'statics'
+                    continue
+                parts = line.split()
+                if len(parts) < 3 or len(parts[0]) != 13 or parts[0][4] != ':':
+                    continue
+                sec, off = int(parts[0][:4], 16), int(parts[0][5:], 16)
+                if mode == 'pieces':
+                    if parts[1].endswith('H') and sec in sec_va:
+                        name = parts[2]
+                        self.pieces[name] = None if name in self.pieces else (sec_va[sec] + off, int(parts[1][:-1], 16))
+                    continue
+                (self.publics if mode == 'publics' else self.statics)[parts[1]].append((int(parts[2], 16), parts[-1]))
+                if 'f' in parts[3:-1]:
+                    self.functions.add(parts[1])
+        vas = {va for d in (self.publics, self.statics) for lst in d.values() for va, obj in lst if obj != '<absolute>'}
+        self.vas = sorted(vas)
+        self.exe = exe
+        at = collections.defaultdict(list)                # address -> public data names there (not functions)
+        for name, lst in self.publics.items():
+            if name in self.functions:
+                continue
+            for va, obj in lst:
+                if obj != '<absolute>':
+                    at[va].append((name, obj))
+        self.data_at = at
+        self.data_vas = sorted(at)
+        with open(os.path.join(snapshot, 'tools_out', 'link_globals_map.json'), encoding='utf-8') as f:
+            g = json.load(f)
+        self.islands = sorted((int(i['start'], 16), int(i['end'], 16), i['kind']) for i in g['islands'])
+        self.island_starts = [i[0] for i in self.islands]
+        self.g_at = collections.defaultdict(list)         # original address -> names globals.obj provides there
+        for name, s in g['symbols'].items():
+            self.g_at[int(s['address'], 16)].append(name)
+        self.island_va = {}
+        for start, end, kind in self.islands:
+            p = self.pieces.get('%s%08x' % ({'rdata': '.rdata$G', 'const': '.rdata$G', 'data': '.data$G',
+                                              'bss': '.bss$G', 'tls': '.tls$G'}[kind], start))
+            if p:       # an island's section starts at its 16-byte boundary: it keeps its alignment modulo 16
+                self.island_va[start] = p[0] + (start & 15)
+
+    def u32(self, va):
+        try:
+            return self.exe.u32(va - self.exe.base)
+        except (ValueError, Exception):
+            return None
+
+    def read(self, va, n):
+        try:
+            off = self.exe.off(va - self.exe.base)
+        except ValueError:
+            return None
+        return self.exe.data[off:off + n]
+
+    def function_va(self, symbol, a, objbase):
+        """The relink's address of a listed function: its own name, or `<name>$fnv<address>` where the link renamed
+        the second of two units' functions of one name; an entry of the function's own object first."""
+        for name in ('%s$fnv%08x' % (symbol, a), symbol):
+            cands = [(va, o) for d in (self.publics, self.statics) for va, o in d.get(name, ())
+                     if name in self.functions and o != '<absolute>']
+            if cands:
+                mine = [va for va, o in cands if objbase and o.split(':')[-1] == objbase]
+                return (mine or [cands[0][0]])[0]
+        return None
+
+    def data_containing(self, va):
+        """(names, object, start) of the public data symbol at or before va, or None."""
+        i = bisect.bisect_right(self.data_vas, va) - 1
+        if i < 0:
+            return None
+        start = self.data_vas[i]
+        names = self.data_at[start]
+        return [n for n, o in names], names[0][1], start
+
+    def declared_size(self, names, objfile):
+        """The bytes an object declares under one of names (its section's layout, kept by the linker), else None."""
+        base = objfile.split(':')[-1]
+        sizes = [self.declared.get((n, base)) for n in names] or []
+        sizes = [x for x in sizes if x] or [self.declared_any.get(n) for n in names if self.declared_any.get(n)]
+        return max(sizes) if sizes else None
+
+    def section_end(self, va):
+        for lo, hi, name in self.sections:
+            if lo <= va < hi:
+                return hi
+        return None
+
+    def storage(self, va):
+        """Bytes from a symbol's address to the next symbol's (or its section's end)."""
+        i = bisect.bisect_right(self.vas, va)
+        nxt = self.vas[i] if i < len(self.vas) else None
+        end = self.section_end(va)
+        if nxt is None or (end is not None and nxt > end):
+            nxt = end
+        return None if nxt is None else nxt - va
+
+    def island(self, a):
+        i = bisect.bisect_right(self.island_starts, a) - 1
+        if i >= 0 and self.islands[i][0] <= a < self.islands[i][1]:
+            return self.islands[i]
+        return None
+
+    def island_at_va(self, va):
+        """(the original address a relink address inside an island stands for, that island's original end)."""
+        if not hasattr(self, '_va_ranges'):
+            self._va_ranges = sorted((self.island_va[s], self.island_va[s] + e - s, s, e)
+                                     for s, e, k in self.islands if s in self.island_va)
+            self._va_starts = [r[0] for r in self._va_ranges]
+        i = bisect.bisect_right(self._va_starts, va) - 1
+        if i >= 0 and self._va_ranges[i][0] <= va < self._va_ranges[i][1]:
+            lo, hi, s, e = self._va_ranges[i]
+            return s + va - lo, e
+        return None
+
+    def island_address(self, a):
+        isl = self.island(a)
+        if isl is None or isl[0] not in self.island_va:
+            return None
+        return self.island_va[isl[0]] + a - isl[0]
+
+    def kept(self, name, objfile, storage):
+        """Relink addresses of an object's own definition of name (not globals.obj's), if the link kept it."""
+        base = coff_lib.basename(objfile)
+        if storage == 'static':
+            return [va for va, o in self.statics.get(name, ()) if o.split(':')[-1] == base]
+        return [va for va, o in self.publics.get(name, ()) if o != 'globals.obj' and o.split(':')[-1] == base] or \
+            [va for va, o in self.publics.get(name, ()) if o not in ('globals.obj', '<absolute>')]
 
 
 # -- stage 1 ---------------------------------------------------------------------------------------------------------
@@ -421,10 +846,10 @@ def stage1(args, log):
         cov['rows'] += 1
         cov['with an address: %s' % r['source']] += r['orig'] is not None
         if r['orig'] is None:
-            cov['without an address: %s' % ('conflict (bound to several addresses)' if r['source'] == 'conflict' else
-                                             'compiler record (RTTI, vftable, EH)' if r['kind'] in ('rtti', 'descriptor', 'vftable', 'table') else
-                                             'string literal' if r['kind'] == 'string' else
-                                             'constant' if r['what'] == 'constant' else 'other')] += 1
+            why = 'conflict (bound to several addresses)' if r['source'] == 'conflict' else \
+                'compiler record (RTTI, vftable, EH)' if r['kind'] in ('rtti', 'descriptor', 'vftable', 'table') else \
+                'string literal' if r['kind'] == 'string' else 'constant' if r['what'] == 'constant' else 'other'
+            cov['without an address: %s' % why] += 1
         else:
             cov['address in region: %s' % r['region']] += 1
     names_with_addr = {(r['name'], r['orig']) for r in objs.rows if r['orig'] is not None}
@@ -482,7 +907,449 @@ def stage1(args, log):
     with open(args.table, 'w', encoding='utf-8') as f:
         json.dump(table, f, separators=(',', ':'))
     log('wrote %s (%d rows) [%.0fs]' % (args.table, len(table['rows']), time.time() - t0))
-    return table
+    return {'table': table, 'recipe': recipe, 'objs': objs, 'orig': orig, 'compare': compare}
+
+
+# -- stage 2 ---------------------------------------------------------------------------------------------------------
+def stage2(args, ctx, log):
+    """Per original address: the declarations there, the original's item, and the storage the relink gives it."""
+    t0 = time.time()
+    recipe, objs, orig = ctx['recipe'], ctx['objs'], ctx['orig']
+    rl = Relink(args.snapshot)
+    # check the island arithmetic against every name the map shows in globals.obj
+    bad = checked = 0
+    for a, names in rl.g_at.items():
+        for n in names:
+            for va, o in rl.publics.get(n, ()):
+                if o == 'globals.obj':
+                    checked += 1
+                    bad += rl.island_address(a) != va
+    log('relink: %d publics, %d statics, %d islands; island addresses checked against the map: %d, %d differ [%.0fs]'
+        % (len(rl.publics), len(rl.statics), len(rl.islands), checked, bad, time.time() - t0))
+    manifest, units = objs.manifest, recipe.units
+    access = Access(orig.prog, recipe, rl, {e['unit']: coff_lib.basename(e['object']) for e in manifest})
+    # what each object declares under each name: the bytes up to the next symbol of its section (the linker keeps a
+    # section's layout, so that is the storage the name has in the relink; what follows belongs to another symbol,
+    # a static the map does not list among them)
+    rl.declared = {}
+    rl.declared_any = {}
+    for r in objs.rows:
+        ob = coff_lib.basename(manifest[r['oid']]['object'])
+        rl.declared[(r['name'], ob)] = max(rl.declared.get((r['name'], ob), 0), r['raw'])
+        rl.declared_any[r['name']] = max(rl.declared_any.get(r['name'], 0), r['raw'])
+    rl.relink_prog = Program(os.path.join(args.snapshot, 'FalloutNV_relink.exe'))
+    rl.relink_iat = rl.relink_prog.iat
+    rl.relink_rdata = next(((lo, hi) for lo, hi, name in rl.sections if name == '.rdata'), (0, 0))
+    rl.unreachable = next((va for va, o in rl.publics.get('_fnv_unreachable', ())), None)
+    by_addr = collections.defaultdict(list)
+    for r in objs.rows:
+        if r['orig'] is not None and r.get('region') in DATA_REGIONS:
+            by_addr[r['orig']].append(r)
+    recs = []
+    for a in sorted(by_addr):
+        rec = record(a, by_addr[a], orig, rl, access, manifest, units)
+        rec['verdict'] = classify(rec, orig)
+        recs.append(rec)
+    log('stage 2: %d original addresses with a declaration; %d functions decoded [%.0fs]' % (
+        len(recs), len(access.cache), time.time() - t0))
+    summary = collections.Counter()
+    for rec in recs:
+        v = rec['verdict']
+        summary['%s %s: %s' % (v['cls'], v['severity'], v['category'])] += 1
+    for k, n in sorted(summary.items()):
+        log('  %6d  %s' % (n, k))
+    return {'relink': rl, 'records': recs, 'summary': dict(summary)}
+
+
+def unrelocated_equal(prog, a, mine, theirs):
+    """mine and theirs (bytes at the original's a) are equal outside the original's relocated dwords."""
+    if mine is None or theirs is None or len(mine) != len(theirs):
+        return False
+    masked = set()
+    for s in prog.sites_in(a - 3, a + len(theirs)):
+        masked.update(range(s - a, s - a + 4))
+    return all(x == y for i, (x, y) in enumerate(zip(mine, theirs)) if i not in masked)
+
+
+def same_code(prog, rl, start, length, delta):
+    """The relink's instruction at start + delta is the original's at start but for relocated fields."""
+    return unrelocated_equal(prog, start, rl.read(start + delta, length), prog.read(start, length))
+
+
+def same_data(prog, rl, a, v, n):
+    """The relink's n bytes at v are the original's at a but for relocated fields (a .bss storage reads as zeros)."""
+    if n <= 0:
+        return None
+    mine = rl.read(v, n)
+    if mine is None:
+        mine = bytes(n)
+    return unrelocated_equal(prog, a, mine, prog.read(a, n))
+
+
+def padding(declared, size, a, orig):
+    """The bytes past the declaration are alignment padding: zeros (or .bss) up to an aligned end, fewer than the
+    alignment (4, 8 or 16) of that end."""
+    tail = size - declared
+    end = a + size
+    if not 0 < tail < 16 or not orig.zero(a + declared, end):
+        return False
+    return (end % 4 == 0 and tail < 4) or (end % 8 == 0 and tail < 8) or (end % 16 == 0)
+
+
+def record(a, rows, orig, rl, access, manifest, units):
+    """Everything stage 2 knows about one original address: the declarations, the original's item, the storages
+    the relink has for it, and the evidence of how the original's code uses it."""
+    decls, seen = [], set()
+    for r in rows:
+        obj = manifest[r['oid']]['object']
+        key = (r['name'], obj if r['storage'] == 'static' else None)
+        if key in seen:
+            continue
+        seen.add(key)
+        decls.append({'name': r['name'], 'unit': units[manifest[r['oid']]['unit']]['source'], 'object': obj,
+                      'storage': r['storage'], 'section': r['section'], 'comdat': r['comdat'], 'raw': r['raw'],
+                      'declared': r['declared'], 'kind': r['kind'], 'what': r['what'], 'cstring': r['cstring']})
+    sdecl = next((d for d in decls if d['cstring']), None)
+    text = (sdecl['cstring'], sdecl['declared'] <= (2 if sdecl['cstring'] == 'wide' else 1)) if sdecl else None
+    descriptor = any(d['name'].startswith('??_R0') for d in decls)
+    size, how = orig.item(a, text, descriptor)
+    region = orig.region(a)
+    rec = {'orig': a, 'region': region, 'orig_size': size, 'measured_by': how, 'gap': orig.extent(a)[0],
+           'vftable': a in orig.vftable_starts, 'decls': decls, 'stores': []}
+    # The storage the relink's references to this address reach: the same instruction in the relink's copy of each
+    # listed function that points here (a listed function has the original's bytes, so the offset is the same), and
+    # the same pointer in globals.obj's copy of the original's data. The map then says what is at each target.
+    used = collections.Counter()
+    sites_of = collections.defaultdict(list)
+    prog = orig.prog
+    unverified = 0
+    for s in prog.refs.get(a, ()):
+        if prog.lo <= s < prog.hi:
+            p = access.relink_va(s)
+            ins = access.instruction(s) if p is not None else None
+            if p is None:
+                continue
+            # the relink's instruction must be the original's but for its relocated fields, or the offset is wrong
+            if ins is None or not same_code(prog, rl, ins[0], ins[1], p - s):
+                unverified += 1
+                continue
+        else:
+            p = rl.island_address(s)
+        v = rl.u32(p) if p is not None else None
+        if v is not None:
+            used[v] += 1
+            sites_of[v].append(s)
+    rec['unverified'] = unverified
+    isl = rl.island(a)
+    g_va = rl.island_address(a)
+    g_names = [n for n in rl.g_at.get(a, ()) if any(o == 'globals.obj' for va, o in rl.publics.get(n, ()))]
+    statics = [d for d in decls if d['storage'] == 'static']
+    for v, n in sorted(used.items(), key=lambda x: -x[1]):
+        st = {'va': v, 'refs': n, 'writes': 0, 'init_refs': 0}
+        widths, whole = [], False
+        for s in sites_of[v]:
+            if prog.lo <= s < prog.hi:
+                fn, _, use = access.at(s)
+                st['writes'] += bool(use and use[0] == 'mem' and use[3])
+                # a dynamic initializer or its atexit destructor only constructs or destroys the storage
+                st['init_refs'] += bool(fn and fn.startswith(('??__E', '??__F')))
+                if use and use[0] == 'mem' and isinstance(use[1], int) and not use[2]:
+                    widths.append(use[1])
+                else:
+                    whole = True    # the address passed on, indexed, or not decoded: any byte may be read
+            else:
+                whole = True        # a pointer in data
+        # the bytes the code reads there: the widest access, unless the address goes elsewhere
+        st['reads'] = None if whole or not widths else max(widths)
+        if a in prog.iat:
+            # an import's slot: the references must reach the relink's slot of the same import
+            st.update(where='iat' if v in rl.relink_iat else 'not an IAT slot', size=4,
+                      name='%s!%s' % rl.relink_iat[v] if v in rl.relink_iat else '(data)',
+                      same_import=rl.relink_iat.get(v) == prog.iat[a])
+        elif v == g_va:
+            st.update(where='globals.obj', size=isl[1] - a, name=g_names[0] if g_names else '(island)')
+        else:
+            back = rl.island_at_va(v)
+            pub = rl.data_containing(v)
+            pub_size = rl.declared_size(pub[0], pub[1]) if pub is not None and pub[1] != 'globals.obj' else None
+            if back is not None:
+                # inside another island: the reference reaches the original's bytes of another address
+                st.update(where='globals.obj, another address', stands_for=back[0], size=back[1] - back[0],
+                          name=(rl.g_at.get(back[0]) or ['(island)'])[0])
+            elif pub is not None and pub[1] == 'globals.obj':
+                # a name of globals.obj plus an offset past the end of its island: what follows the island in the
+                # relink (padding, the next island) is not the original's next bytes
+                st.update(where='globals.obj, past an island', stands_for=None, size=0,
+                          name='%s+0x%x' % (pub[0][0], v - pub[2]))
+            elif pub is not None and v == pub[2] and pub[1] != 'globals.obj':
+                gap = rl.storage(v)
+                st.update(where='object', size=min(x for x in (gap, pub_size) if x is not None) if
+                          (gap or pub_size) else None, name=pub[0][0], object=pub[1])
+                # what the names there stand for: a name no unit binds to this address is another item's
+                bound = {x for nm in pub[0] for x in orig.recipe_addresses(nm)}
+                if bound and a not in bound:
+                    st['other_item'] = sorted(bound)[:4]
+            elif pub is not None and pub_size and v < pub[2] + pub_size:
+                st.update(where='object, inside another item', size=pub[2] + pub_size - v,
+                          name='%s+0x%x' % (pub[0][0], v - pub[2]), object=pub[1])
+            else:
+                # not in the map, which lists no static data: an object's static, at the size its object declares
+                # (the static of the object the preceding public belongs to, when one is declared here)
+                mine = [d for d in statics if pub is not None and coff_lib.basename(d['object']) == pub[1]]
+                pick = mine or statics
+                st.update(where='object static', size=min(d['raw'] for d in pick) if pick else None,
+                          name=pick[0]['name'] if pick else '(unnamed)')
+        if descriptor and st['where'].startswith('object'):
+            mine = rl.read(v + 8, 256) or b''
+            theirs = prog.read(a + 8, 256) or b''
+            st['same_class_name'] = mine.split(b'\0', 1)[0] == theirs.split(b'\0', 1)[0]
+        if st['where'].startswith('object') and size and st['size']:
+            # over the bytes the storage declares (what follows belongs to another symbol), and of those only the
+            # bytes the code reads when every reference reads in place
+            st['same_bytes'] = same_data(prog, rl, a, v, min(size, st['size'], st['reads'] or size))
+        rec['stores'].append(st)
+    if rec['vftable'] and rec['stores'] and size:
+        # the relink's vftable at the storage the references reach: its locator slot (RTTI reads vftable[-1]) and
+        # slots that trap (_fnv_unreachable) within the original's extent
+        for st in rec['stores']:
+            v = st['va']
+            col = rl.u32(v - 4) if (v - 4) in rl.relink_prog.site_set else None
+            st['locator'] = col is not None and rl.relink_rdata[0] <= col < rl.relink_rdata[1]
+            n = min(size, st['size'] or 0) // 4
+            st['trapped'] = sum(1 for i in range(n) if rl.u32(v + 4 * i) == rl.unreachable)
+        rec['original_locator'] = (a - 4) in orig.col_slots
+    if not used:
+        # nothing the relink has points here: what the map shows, for the record
+        if g_names:
+            rec['unreferenced'] = 'globals.obj'
+        elif any(rl.kept(d['name'], d['object'], d['storage']) for d in decls if d['storage'] != 'static'):
+            rec['unreferenced'] = 'object'
+        elif isl:
+            rec['unreferenced'] = 'island'
+    # how the original's code uses it
+    sites = orig.code_sites(a)
+    ev = collections.Counter()
+    widths = []
+    for s in sites:
+        fn, reached, use = access.at(s)
+        ev['code sites'] += 1
+        if fn is None:
+            ev['outside listed functions'] += 1
+            continue
+        if not reached:
+            ev['in functions the relink does not have'] += 1
+            continue
+        ev['in reached functions'] += 1
+        if use is None:
+            ev['not decoded'] += 1
+        elif use[0] == 'mem':
+            ev['memory operand'] += 1
+            ev['indexed'] += use[2]
+            if isinstance(use[1], int):
+                widths.append(use[1])
+        else:
+            ev['address taken'] += 1
+            ev['indexed'] += use[2]
+    rec['evidence'] = dict(ev)
+    rec['max_width'] = max(widths) if widths else None
+    rec['data_refs'] = len(orig.prog.refs.get(a, ())) - len(sites)
+    rec['pointer_offsets'] = [s - a for s in orig.prog.sites_in(a, a + size)][:64] if size else []
+    return rec
+
+
+def classify(rec, orig):
+    """The spec's class and severity for one original address, with the declaration that leads and a sentence."""
+    a, size, region = rec['orig'], rec['orig_size'], rec['region']
+    decls, stores = rec['decls'], rec['stores']
+    writable = region in ('data', 'bss', 'tls')
+    lead = stores[0] if stores else None        # the storage most references reach
+    d0 = next((d for d in decls if lead and d['name'] == lead.get('name')), None) or \
+        max(decls, key=lambda d: (d['declared'], d['name']))
+    declared = d0['declared']
+    kind, what = d0['kind'], d0['what']
+    if rec['vftable']:
+        if not d0['name'].startswith('??_7'):
+            what = 'vftable declared as plain data'
+        kind = 'vftable'
+    elif kind == 'data' and rec['pointer_offsets'] and size and size > 4:
+        kind = 'table'
+    out = {'name': d0['name'], 'unit': d0['unit'], 'kind': kind, 'what': what, 'declared': declared,
+           'declared_cmp': None, 'relink_addr': None, 'relink_size': None}
+    if size is None:
+        out.update(cls='OK', severity='note', category='no extent', detail='the original has no item extent here')
+        return out
+    cmp = 'equal' if declared == size else 'longer' if declared > size else \
+        'padding' if padding(declared, size, a, orig) else 'shorter'
+    out['declared_cmp'] = cmp
+    head = '%s declares the %s at %d bytes' % (d0['unit'].rsplit('/', 1)[-1], what, declared)
+    if not stores:
+        out.update(cls='OK', severity='note', category='unreferenced',
+                   detail='nothing the relink has refers to this address (%s); %s' % (
+                       {'globals.obj': 'globals.obj provides it anyway', 'object': 'an object\'s copy is linked',
+                        'island': 'its bytes are in a globals.obj island'}.get(rec.get('unreferenced'),
+                                                                                'no storage'), head))
+        return out
+    out['relink_addr'] = lead['va']
+    total = sum(s['refs'] for s in stores)
+
+    def listing(ss):
+        text = ', '.join('%s %s: %d refs' % (s['where'], s['name'][:60], s['refs']) for s in ss[:3])
+        return text + (', and %d more' % (len(ss) - 3) if len(ss) > 3 else '')
+
+    # 0. an import's slot: the same import, through the relink's IAT
+    if a in orig.prog.iat:
+        out['kind'] = 'iat'
+        bad = [s for s in stores if not s.get('same_import')]
+        out.update(cls='C' if bad else 'OK', severity='stop' if bad else 'note',
+                   category='another import' if bad else 'iat', relink_size=4,
+                   detail=('%d of %d references reach %s instead of the relink\'s slot of %s!%s' % (
+                       sum(s['refs'] for s in bad), total, bad[0]['name'], *orig.prog.iat[a])) if bad else
+                   'every reference reaches the relink\'s IAT slot of %s!%s; %s' % (*orig.prog.iat[a], head))
+        return out
+    # 1. references that reach another item: the original's bytes of another address, a storage no unit binds
+    #    here, a type descriptor of another class name (RTTI matches by address, then by name)
+    other = [s for s in stores if s['where'] in ('globals.obj, another address', 'globals.obj, past an island') or
+             s.get('other_item') or s.get('same_class_name') is False]
+    if other:
+        what_else = []
+        for s in other:
+            if s['where'] == 'globals.obj, another address':
+                what_else.append('the original\'s bytes of 0x%08x' % s['stands_for'])
+            elif s['where'] == 'globals.obj, past an island':
+                what_else.append('%s, past the end of its globals.obj island' % s['name'])
+            elif s.get('same_class_name') is False:
+                what_else.append('the type descriptor %s' % s['name'])
+            else:
+                what_else.append('%s (bound to %s)' % (s['name'], ', '.join('0x%08x' % x for x in s['other_item'])))
+        # a read-only copy of the same bytes elsewhere (a string, a constant) reads the same; anything else is the
+        # wrong item: another class for RTTI, other values, another storage to write
+        same = all(s.get('same_bytes') and not s['where'].startswith('globals.obj') and
+                   s.get('same_class_name') is not False for s in other) and not writable and \
+            kind not in ('vftable', 'descriptor', 'rtti')
+        out.update(cls='C', severity='note' if same else 'stop', category='reaches another item',
+                   relink_addr=other[0]['va'], relink_size=other[0]['size'],
+                   detail='%d of %d references reach %s%s; %s' % (
+                       sum(s['refs'] for s in other), total, '; '.join(what_else),
+                       ' (the same bytes, read-only)' if same else '', head))
+        return out
+    # 2. a used storage whose bytes (as far as it declares them) are not the original's: the code reads another
+    #    value (a constant of other bytes, a literal where the original has a table)
+    live = [s for s in stores if s['refs'] > s['init_refs']]
+    differ = [s for s in live if s.get('same_bytes') is False]
+    if differ:
+        s = differ[0]
+        out.update(cls='B', severity='stop', category='other bytes', relink_addr=s['va'],
+                   relink_size=min(s['size'] or 0, size),
+                   detail='%d of %d references reach %s %s, whose bytes are not the original\'s%s; %s' % (
+                       sum(x['refs'] for x in differ), total, s['where'], s['name'][:60],
+                       ' (and %d of the original\'s %d bytes)' % (s['size'], size) if s['size'] and s['size'] < size
+                       else '', head))
+        return out
+    # 3. a storage shorter than the original's item
+    short = [s for s in stores if s['size'] is not None and s['size'] < size and not padding(s['size'], size, a, orig)]
+    # 4. several storages of the whole item; one that only a dynamic initializer constructs (or its atexit
+    #    destructor destroys) is not used
+    if not short and len(stores) > 1:
+        writes = sum(s['writes'] for s in live)
+        stop = bool(len(live) > 1 and writable and writes)
+        out.update(cls='C', relink_size=min(s['size'] or 0 for s in stores), category='several storages',
+                   severity='stop' if stop else 'note',
+                   detail='%d storages in the relink for one original item (%s), %d used%s; %s' % (
+                       len(stores), listing(stores), len(live),
+                       ', written %d times' % writes if writes else ', of the same bytes', head))
+        return out
+    # 5. a vftable whose slots the original fills trap in the relink, or with no locator before it
+    if not short and rec['vftable']:
+        trapped = sum(s.get('trapped', 0) for s in live)
+        if trapped:
+            out.update(cls='D', severity='stop', category='trapped slots', relink_size=min(lead['size'] or 0, size),
+                       detail='%d slots the original fills are _fnv_unreachable in the relink; %s' % (trapped, head))
+            return out
+        if any(s.get('locator') is False for s in live):
+            known = not rec.get('original_locator')
+            out.update(cls='D', severity='debt' if known else 'stop', category='no locator',
+                       relink_size=min(lead['size'] or 0, size),
+                       detail='the relink\'s vftable has no RTTI locator at slot -1%s; %s' % (
+                           ' (the original compiled the class without RTTI)' if known else
+                           ' where the original has one (dynamic_cast and typeid read it)', head))
+            return out
+    s = short[0] if short else lead
+    st = s['size']
+    out['relink_addr'] = s['va']
+    out['relink_size'] = min(st, size) if st is not None else None
+    relayed = s['where'] == 'globals.obj'
+    if st is None or st >= size or padding(st, size, a, orig):
+        if relayed:
+            out.update(cls='OK', severity='debt', category='relayed' if cmp == 'shorter' else 'globals',
+                       detail='%s; the link gives it the original\'s layout (globals.obj, %d bytes)' % (head, size))
+        else:
+            out.update(cls='OK', severity='note', category='kept',
+                       detail='%s; the references reach the %s (%s), which covers the original\'s %d bytes' % (
+                           head, s['where'], s['name'], size))
+        return out
+    # still short in the relink: the storage references reach ends before the original's item does
+    ev = rec['evidence']
+    reached = ev.get('in reached functions', 0)
+    past_pointers = sum(1 for off in rec['pointer_offsets'] if off >= st)
+    reads_past = rec['max_width'] is not None and rec['max_width'] > st
+    indexed = ev.get('indexed', 0)
+    taken = ev.get('address taken', 0)
+    # a scalar (a literal, or a fundamental type by its mangled name) that code indexes is an array in the original;
+    # an array the decomp declares bounds the index itself, and what follows it may be another item nothing points at
+    scalar = d0['name'].startswith(('__real@', '__xmm@')) or mangled_size(d0['name']) is not None
+    why = []
+    if reads_past:
+        why.append('code reads %d bytes there' % rec['max_width'])
+    if indexed:
+        why.append('code indexes it' + (' as an array' if scalar else ' within its declared array'))
+    if taken and (writable or past_pointers or rec['vftable']):
+        why.append('code passes its address on')
+    if past_pointers:
+        why.append('the original has %d pointers past the relink\'s end' % past_pointers)
+    if region == 'tls':
+        why.append('TLS: laid out by the objects, bounds from names only')
+    no_col = sum(1 for x in live if x.get('locator') is False) if rec.get('original_locator') else 0
+    if no_col:
+        why.append('%d of its storages have no RTTI locator at slot -1' % no_col)
+    stop = bool(reached and region != 'tls' and (
+        reads_past or (indexed and scalar) or (taken and (writable or past_pointers or rec['vftable']))))
+    out.update(cls='A', severity='stop' if stop else 'note', category='still short',
+               detail='%s; %d of %d references reach a storage of %d of the original\'s %d bytes (%s %s)%s' % (
+                   head, s['refs'], total, st, size, s['where'], s['name'][:60],
+                   (' (' + ', '.join(why) + ')') if why else ''))
+    return out
+
+
+SPEC_KINDS = ('function', 'island', 'vftable', 'descriptor', 'rtti', 'static', 'data', 'table', 'string', 'iat',
+              'inittab', 'tls')
+
+
+def write_json(args, s2, log):
+    """tools/out/image_diff_symbols.json in the spec's format: one item per original address a unit declares."""
+    snap = inputs(args)['snapshot']
+    counts = collections.OrderedDict((k, 0) for k in ('A', 'B', 'C', 'D', 'E', 'F', 'OK'))
+    items = []
+    for rec in s2['records']:
+        v = rec['verdict']
+        kind = 'tls' if rec['region'] == 'tls' else v['kind']
+        assert kind in SPEC_KINDS, kind
+        unit = v['unit'][4:] if v['unit'].startswith('src/') else v['unit']
+        items.append(collections.OrderedDict([
+            ('orig', hx(rec['orig'])), ('name', v['name']), ('kind', kind), ('unit', unit),
+            ('orig_size', rec['orig_size']), ('relink_addr', hx(v['relink_addr'])), ('relink_size', v['relink_size']),
+            ('class', v['cls']), ('detail', v['detail']), ('severity', v['severity'])]))
+        counts[v['cls']] += 1
+    out = collections.OrderedDict([
+        ('method', 'symbols'),
+        ('snapshot', collections.OrderedDict([('commit', snap.get('commit')),
+                                              ('relink_sha256', snap.get('relink_sha256')),
+                                              ('image_sha256', snap.get('image_sha256'))])),
+        ('counts', counts), ('items', items)])
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    with open(args.out, 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(out, f, indent=0, separators=(',', ':'))
+    log('wrote %s: %d items, %s' % (args.out, len(items), ', '.join('%s %d' % kv for kv in counts.items())))
+    return out
 
 
 def known_cases(objs, orig, recipe, manifest):
@@ -540,20 +1407,30 @@ def inputs(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    ap.add_argument('--stage', type=int, default=1, choices=(1,))
+    ap.add_argument('--stage', type=int, default=2, choices=(1, 2))
+    ap.add_argument('--records', default=None, help='stage 2: also write the per-address records here (JSON)')
     ap.add_argument('--units', default=UNITS)
     ap.add_argument('--objs', default=OBJS)
     ap.add_argument('--image', default=IMAGE)
     ap.add_argument('--snapshot', default=SNAPSHOT)
     ap.add_argument('--table', default=os.path.join(OUT, 'image_diff_symbols_table.json'))
+    ap.add_argument('--out', default=os.path.join(OUT, 'image_diff_symbols.json'))
     args = ap.parse_args()
-    t = stage1(args, print)
-    print(json.dumps({k: t[k] for k in ('coverage', 'names_referenced_only', 'unique (name, address)',
-                                        'common_symbols', 'original',
-                                        'declared against original (once per name and address; fine bound)',
-                                        'declared against original (coarse bound)',
-                                        'fine and coarse disagree on shorter')}, indent=1))
-    print(json.dumps(t['known_cases'], indent=1))
+    ctx = stage1(args, print)
+    t = ctx['table']
+    if args.stage == 1:
+        print(json.dumps({k: t[k] for k in ('coverage', 'names_referenced_only', 'unique (name, address)',
+                                            'common_symbols', 'original',
+                                            'declared against original (once per name and address; fine bound)',
+                                            'declared against original (coarse bound)',
+                                            'fine and coarse disagree on shorter')}, indent=1))
+        print(json.dumps(t['known_cases'], indent=1))
+        return
+    s2 = stage2(args, ctx, print)
+    if args.records:
+        with open(args.records, 'w', encoding='utf-8') as f:
+            json.dump(s2['records'], f, separators=(',', ':'), default=str)
+    write_json(args, s2, print)
 
 
 if __name__ == '__main__':
