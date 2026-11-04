@@ -327,7 +327,8 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    data sections, copies of an addressed name 321 code and 6 data, the decomp's RTTI records 10,967, vftables 2,353
    (27,516), EH tables 1,827 and literals 59 without an address; and sections with an original address whose address
    another kept storage holds (37,055 data, 217 code) or that nothing kept reaches or holds (229 data, 112,297 bytes;
-   7 code, 66 bytes).
+   7 code, 66 bytes). Those last are the stage's one deviation from a kept set by address (the manager's decision):
+   they come back in stages 3b1 and 3c1, from these objects' verified sections, never from islands.
 
    The binding rules it took, found by the census or by the static checks on the stage's relink, all in milestone 2's
    style (a reference goes to what the original's pointer names, verified at the site); counts are the stage relink's:

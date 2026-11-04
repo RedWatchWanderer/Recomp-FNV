@@ -614,7 +614,11 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   bytes of the image in 2,029 islands [737,610, 2,033]; the kit's checkpoint `38013e85...`. Seven binding rules on
   the way, each by original address, and a gate in every link against references to RVA 0 (the first link's
   finding: link.exe binds a name a removed section defines to the image base and says nothing; `docs/link.md`,
-  Hazards).
+  Hazards). One deviation from the kept-set definition, decided by the manager: the sections with an original
+  address that nothing kept reaches or holds are removed in 3a (229 data sections, 112,297 bytes: 144 at a verified
+  place, 85 at an address only their unit's map gives; 7 code sections, 66 bytes; and their 343 dead-piece
+  relocations, 339 in `.text$x`). They come back in 3b1 and 3c1, from the objects' verified sections by the kept-set
+  rule, never from islands; the list is in the stage's hand-over note.
 
 ### 3b1. Game code at its original addresses
 
