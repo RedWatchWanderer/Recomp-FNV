@@ -19,9 +19,16 @@ must not use lose their relocations. The edits:
   patch(sec, offset, raw)          bytes of a section's contents (the field of an added or deleted relocation)
   set_selection(sec, selection)    a COMDAT section's selection (its section symbol's aux record)
   set_flags(sec, flags)            the section header's characteristics
-  set_section_name(sec, name)      the section's name (8 bytes at most) and its section symbol's
+  set_alignment(sec, align)        the section's alignment (1, 2, 4, 8 or 16 bytes: IMAGE_SCN_ALIGN_*)
+  set_section_name(sec, name)      the section's name and its section symbol's; a name longer than 8 bytes goes to the
+                                   string table, the header holding /<offset> (.text$00401000)
   set_weak_default(i, symbol)      a weak external's default (the symbol its aux record names: ??_E's ??_G)
   set_value(i, value)              a symbol's value (its offset in its section)
+  split_section(sec, cuts)         one section becomes one per piece [cut, next cut): new sections numbered after the
+                                   existing ones, each with its piece's bytes (in place), relocations and symbols, and
+                                   a section symbol of its own, COMDAT-associative to the same parent; references
+                                   through the old section symbol follow their piece (milestone 3, stage 3b1: a .text$x
+                                   section whose funclets stand at several places in the original)
 
 Section contents and relocation tables stay where they are (a deleted relocation shortens the table in place; a
 table that grows is copied, with its additions, to just before the symbol table); the symbol table is rewritten with
@@ -34,6 +41,8 @@ import struct
 SYM_SIZE = 18
 RELOC_SIZE = 10
 NRELOC_OVFL = 0x01000000
+ALIGN_MASK = 0x00F00000                         # IMAGE_SCN_ALIGN_*: 1 << (field - 1) bytes
+ALIGN_FIELD = {1: 1, 2: 2, 4: 3, 8: 4, 16: 5}
 RELOC_FIELD = {0x06: '<I', 0x07: '<I', 0x0b: '<I', 0x14: '<i'}   # DIR32, DIR32NB, SECREL, REL32: 32-bit fields
 
 
@@ -269,21 +278,172 @@ class CoffEdit:
 
     def set_value(self, i, value):
         """A symbol's value: for a definition, its offset in its section."""
-        struct.pack_into('<I', self.data, self.symptr + i * SYM_SIZE + 8, value & 0xffffffff)
+        if i >= self.nsyms:             # a symbol appended by this editor
+            rec = bytearray(self.new_symbols[i - self.nsyms])
+            struct.pack_into('<I', rec, 8, value & 0xffffffff)
+            self.new_symbols[i - self.nsyms] = bytes(rec)
+        else:
+            struct.pack_into('<I', self.data, self.symptr + i * SYM_SIZE + 8, value & 0xffffffff)
+        self.changed = True
+
+    def set_alignment(self, sec, align):
+        """A section's alignment, 1 to 16 bytes (the IMAGE_SCN_ALIGN_* field of its characteristics)."""
+        h = self.section_header(sec)
+        flags, = struct.unpack_from('<I', self.data, h + 36)
+        struct.pack_into('<I', self.data, h + 36, flags & ~ALIGN_MASK | ALIGN_FIELD[align] << 20)
         self.changed = True
 
     def set_section_name(self, sec, name):
-        """A section's name (at most 8 bytes, kept in the header itself), and its section symbol's with it: the
-        linker groups and orders contributions by name (.tls$G... before .tls$Z)."""
+        """A section's name, and its section symbol's with it: the linker groups and orders contributions by name
+        (.tls$G... before .tls$Z, .text$00401000 before .text$00401020). Up to 8 bytes it is kept in the header itself;
+        a longer one goes to the string table and the header holds /<offset> in decimal, as the COFF format allows in
+        objects (link.exe reads it; the section symbol's name is a string table entry like any long symbol name)."""
         raw = name.encode('latin-1')
-        if len(raw) > 8:
-            raise ValueError('%s: section name %r is longer than 8 bytes' % (self.name, name))
+        if len(raw) <= 8:
+            field = raw.ljust(8, b'\0')
+        else:
+            field = ('/%d' % self._string(name)).encode('latin-1')
+            if len(field) > 8:
+                raise ValueError('%s: string table offset of section name %r has more than 7 digits' % (self.name, name))
+            field = field.ljust(8, b'\0')
         h = self.section_header(sec)
-        self.data[h:h + 8] = raw.ljust(8, b'\0')
+        self.data[h:h + 8] = field
         si = self.section_symbol.get(sec)
         if si is not None:
             self.rename(si, name)
         self.changed = True
+
+    def split_section(self, sec, cuts):
+        """Split section sec at the offsets cuts (0 < cut < size, increasing) into one section per piece. Piece 0 stays
+        sec; piece i is a new section numbered after every existing one (returned, in order). Every new header
+        follows the existing ones (the file after them moves by 40 bytes a section, every pointer with it); a piece's
+        bytes stay where they are (its header points into the old section's data); its relocations get a table of
+        their own before the symbol table, offsets rebased. Symbols defined in the section move to their piece,
+        values rebased. Each new section gets a section symbol (static, aux record: length, relocations, the old
+        section's COMDAT number and selection, so an associative piece stays associative to the same parent). A
+        relocation anywhere through the old section's symbol (symbol + offset in the field) follows the piece the
+        offset falls in. The caller makes sure no branch without a relocation crosses a cut."""
+        cuts = sorted(set(cuts))
+        h = self.section_header(sec)
+        size, raw = struct.unpack_from('<II', self.data, h + 16)
+        flags, = struct.unpack_from('<I', self.data, h + 36)
+        if not cuts or cuts[0] <= 0 or cuts[-1] >= size or not raw:
+            raise ValueError('%s: cannot split section %d (%d bytes) at %s' % (self.name, sec, size, cuts))
+        old_si = self.section_symbol.get(sec)
+        if old_si is None:
+            raise ValueError('%s: section %d has no section symbol' % (self.name, sec))
+        aux_at = self.symptr + (old_si + 1) * SYM_SIZE
+        checksum, number, selection = struct.unpack_from('<IHB', self.data, aux_at + 8)
+        bounds = [0] + cuts + [size]
+        start, count = self.relocations(sec)
+        entries = [struct.unpack_from('<IIH', self.data, start + n * RELOC_SIZE) for n in range(count)]
+        # the headers: k new ones after the existing ones, the rest of the file moved by 40 * k
+        k = len(cuts)
+        end_of_headers = 20 + self.nsections * 40
+        self.data[end_of_headers:end_of_headers] = bytes(40 * k)
+        shift = 40 * k
+        for s in range(1, self.nsections + 1):
+            hs = self.section_header(s)
+            for field in (20, 24, 28):
+                v, = struct.unpack_from('<I', self.data, hs + field)
+                if v:
+                    struct.pack_into('<I', self.data, hs + field, v + shift)
+        self.symptr += shift
+        struct.pack_into('<I', self.data, 8, self.symptr)
+        raw += shift
+        first = self.nsections + 1
+        self.nsections += k
+        struct.pack_into('<H', self.data, 2, self.nsections)
+        # piece 0 keeps the old header: its size and its relocations (in place, the table shortened; the other
+        # pieces' fields are their bytes now, so nothing is zeroed)
+        def piece_of(off):
+            return max(i for i in range(len(bounds) - 1) if bounds[i] <= off) if off < size else len(bounds) - 2
+        mine0 = [e for e in entries if piece_of(e[0]) == 0]
+        start, count = self.relocations(sec)          # (moved with the file)
+        for n, e in enumerate(mine0):
+            struct.pack_into('<IIH', self.data, start + n * RELOC_SIZE, *e)
+        if flags & NRELOC_OVFL:
+            struct.pack_into('<I', self.data, start - RELOC_SIZE, len(mine0) + 1)
+        else:
+            struct.pack_into('<H', self.data, h + 32, len(mine0))
+        struct.pack_into('<I', self.data, h + 16, bounds[1])
+        name_field = bytes(self.data[h:h + 8])
+        new_secs = []
+        moved = {}                      # old symbol index -> its new record's
+        for rec in self.new_symbols:    # (a definition this editor added must not lie in a piece that moves)
+            if len(rec) == SYM_SIZE and struct.unpack_from('<h', rec, 12)[0] == sec and \
+                    struct.unpack_from('<I', rec, 8)[0] >= bounds[1] and rec[16] in (2, 3):
+                raise ValueError('%s: section %d has an added definition in a piece that moves' % (self.name, sec))
+        for i in range(1, len(bounds) - 1):
+            lo, hi = bounds[i], bounds[i + 1]
+            s = first + i - 1
+            hs = self.section_header(s)
+            mine = [(off - lo, si, typ) for off, si, typ in entries if lo <= off < hi]
+            struct.pack_into('<8sIIIIIIHHI', self.data, hs, name_field, 0, 0, hi - lo, raw + lo, 0, 0, 0, 0,
+                             flags & ~NRELOC_OVFL)
+            if mine:                    # its own table, before the symbol table (as add_relocations writes)
+                table = (struct.pack('<IIH', len(mine) + 1, 0, 0) if len(mine) > 0xffff else b'') + \
+                    b''.join(struct.pack('<IIH', *e) for e in mine)
+                at = self.symptr
+                self.data[at:at] = table
+                self.symptr += len(table)
+                struct.pack_into('<I', self.data, 8, self.symptr)
+                struct.pack_into('<I', self.data, hs + 24, at)
+                if len(mine) > 0xffff:
+                    struct.pack_into('<I', self.data, hs + 36, flags | NRELOC_OVFL)
+                    struct.pack_into('<H', self.data, hs + 32, 0xffff)
+                else:
+                    struct.pack_into('<H', self.data, hs + 32, len(mine))
+            # the piece's section symbol (an aux record of the section definition format)
+            si = self.nsyms + len(self.new_symbols)
+            self.new_symbols.append(struct.pack('<8sIhHBB', self._name8(self.section_name(sec)), 0, s, 0, 3, 1))
+            self.new_symbols.append(struct.pack('<IHHIHB3s', hi - lo, min(len(mine), 0xffff), 0, 0, number,
+                                                selection, b''))
+            self.section_symbol[s] = si
+            new_secs.append(s)
+            # the symbols defined in this piece follow it as new records after its section symbol: link.exe wants
+            # a COMDAT section's section symbol to be the first symbol of that section (LNK1162 otherwise). The old
+            # record stays a static of piece 0 nothing uses: every relocation is pointed at the new one below
+            j = 0
+            while j < self.nsyms:
+                name8, value, section, typ, storage, naux = self._symbol(j)
+                if section == sec and j != old_si and lo <= value < (hi if hi < size else size + 1) and naux:
+                    raise ValueError('%s: symbol %d of section %d has aux records' % (self.name, j, sec))
+                if section == sec and j != old_si and lo <= value < (hi if hi < size else size + 1):
+                    moved[j] = self.nsyms + len(self.new_symbols)
+                    self.new_symbols.append(struct.pack('<8sIhHBB', self._name8(self.symbol_name(j)), value - lo, s,
+                                                        typ, storage, 0))
+                    struct.pack_into('<IhHBB', self.data, self.symptr + j * SYM_SIZE + 8, 0, sec, typ, 3, 0)
+                j += 1 + naux
+        aux0 = self.symptr + (old_si + 1) * SYM_SIZE        # the old section symbol's aux: length, relocations
+        struct.pack_into('<IH', self.data, aux0, bounds[1], min(len(mine0), 0xffff))
+        # every relocation of the object that names a moved symbol names its new record
+        for s in range(1, self.nsections + 1):
+            st, cnt = self.relocations(s)
+            for n in range(cnt):
+                o = st + n * RELOC_SIZE
+                si, = struct.unpack_from('<I', self.data, o + 4)
+                if si in moved:
+                    struct.pack_into('<I', self.data, o + 4, moved[si])
+        # relocations through the old section symbol follow the piece their offset falls in
+        for s in range(1, self.nsections + 1):
+            st, cnt = self.relocations(s)
+            sraw, ssize = self.section_raw(s)
+            for n in range(cnt):
+                o = st + n * RELOC_SIZE
+                off, si, typ = struct.unpack_from('<IIH', self.data, o)
+                if si != old_si or typ not in RELOC_FIELD or not sraw:
+                    continue
+                fmt = RELOC_FIELD[typ]
+                v, = struct.unpack_from(fmt, self.data, sraw + off)
+                if bounds[1] <= v < size:
+                    p = piece_of(v)
+                    struct.pack_into('<I', self.data, o + 4, self.section_symbol[new_secs[p - 1]])
+                    struct.pack_into('<I', self.data, sraw + off, (v - bounds[p]) & 0xffffffff)
+        self.moved = getattr(self, 'moved', {})
+        self.moved.update(moved)
+        self.changed = True
+        return new_secs
 
     # -- writing ----------------------------------------------------------------------------------------------------
     def bytes(self):
