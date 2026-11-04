@@ -22,7 +22,7 @@ static const float NEG_INFINITY_69B = -NI_INFINITY_69B;
 
 `PathBounds69B::FUN_0069be00` (`@fnv 0x0069be00`, line 3168) reads `NEG_INFINITY_69B` three times (line 3170), and the
 unit's map binds it as `"_NEG_INFINITY_69B": "0x01015f5c"` (`build/units.json`, line 566922). 0x01015f5c is in the
-original's `.rdata`: a read-only -FLT_MAX that 86 other bindings name (87 in all, under 40 names, among them `kNegMax`
+original's `.rdata`: a read-only -FLT_MAX that 86 other bindings name (87 in all, under 36 names, among them `kNegMax`
 in `nipathinterpolator.cpp` and `bsstrippsysdata.cpp`, `kNegInfinity`, `NEG_FLT_MAX` and `INVALID_FLOAT`).
 
 **What VC++ 2008 makes of line 3132.** Under C++03's rules `-NI_INFINITY_69B` is not a constant expression (a `const
@@ -77,7 +77,7 @@ item, 147 other fields the island copy).
 **Checked by this session (2026-11-04):**
 - lines 3131-3132, 3167-3171 of `blk_00680000_od.cpp`, line 566922 of `build/units.json` and line 1127 of
   `nipathinterpolator.cpp` at upstream `87eb937`;
-- every unit's binding of 0x01015f5c (87, 40 names);
+- every unit's binding of 0x01015f5c (87 bindings, 36 distinct names);
 - the built object `blk_00680000_od.obj` (sections, symbols and relocations; no code bytes printed): the `.bss`
   variable, the 19-byte initialiser in `.text$yc`, its `.CRT$XCU` entry, `_NI_INFINITY_69B` in `.rdata`, and three
   relocations of `FUN_0069be00` to each of the two variables; `nipathinterpolator.obj` (`/O2`): `_kNegMax` in `.rdata`,
