@@ -380,6 +380,135 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    `.rdata`, 2 in `.data`: 18 of the decomp's string-end markers such as `?g_szPipboyEnd@@3QBDB`, Havok constants,
    two function pointers, zlib's copyright strings), unreferenced, which only stage 3c1's split separates (the 25
    COMMON variables `tools/layout_diff.py` had counted with them are the runtime's).
+6. **The keys: the game's code in the original's order, at its original address plus K** (milestone 3, stage 3b1:
+   `docs/milestone3_plan.md`, Part 2 "Section-name sorting" and "The funclets"; `plan_keys`, after the kept set).
+   link.exe sorts the contributions of one image section by the name after the `$` (plain `.text` first, then every
+   `.text$<key>`, then `.text$x`, `.text$yc`, `.text$yd`), so every kept code section of the objects is named by its
+   original address, `.text$<eight lowercase hex digits>` (a COFF long name, `/<offset>` into the string table:
+   `tools/coff_edit.py`), and so are code.obj's islands (`tools/gen_code.py`, each island its own bytes, no padding):
+   74,809 keys, 68,655 listed functions (the 2 libcmt twins stay with the runtime), 3,883 funclet sections whole and
+   843 pieces of split ones, 43 other sections of verified code, 1,385 islands. A section's key is where its offset
+   0 stands in the original, the base its verified places give. Each is aligned by the rule of the plan: the
+   smallest power of two that divides its original address and exceeds the gap after the original's previous piece,
+   at most 16 (`code_alignment`; the previous piece is the latest end at or before it among the recipe's functions
+   and EH tails, the inventory's items, the keyed sections and the islands). The objects' sections take 16 (32,182),
+   8 (15,673), 4 (6,288), 2 (15,308) or 1 (3,973), the islands 16 (660), 8 (271), 4 (122), 2 (100) or 1 (232).
+   link.exe takes 48 s with the 75,000 section names.
+
+   Everything the keys do not name sits in plain `.text`, before the first key: the runtime's code (libcmt 216,822
+   bytes, libcpmt 19,392) and link.exe's import thunks (1,716), 237,930 bytes, nothing of the objects'. So the keyed
+   code is the original's shifted by **K = 237,936** (0x3a170, the plain `.text` rounded up to 16; the first key,
+   0x00401000's, is aligned 16, so the rule holds behind it). Stage 3b2 keys the runtime and makes K 0. Until then the
+   original's code that stage provides (the runtime's sections, the 11 WSOCK32 thunks, NVAPI's stubs no island holds,
+   DirectInput's data formats, the library's `.text$x`, `.text$yc` and `.text$yd` pieces) is not where the original
+   has it, and every key after such a span would move by the span's size. So `link.py` writes a placeholder there
+   instead, an INT3 section of the span's size keyed at its address (14, 154,144 bytes, none of your image's bytes,
+   nothing reaches them), and every key sits at its original address plus K. The stage's relink is the link with
+   them (the manager's decision); `--no-placeholders` leaves them out, to measure what they do.
+
+   The placeholders (code.obj, `?fnvph_<address>@@` at each one's start; not debt: none of your image's bytes is in
+   them, only the span's address and size; stage 3b2 replaces each with its provider and has none left):
+
+   | placeholder | bytes | what the original has there | stage 3b2's provider |
+   |---|---:|---|---|
+   | 0x009feac4..0x009fead0 | 12 | NVAPI's lazily bound stubs (2) | generated `jmp dword ptr [slot]` with their `.data` slots |
+   | 0x009feadc..0x009feae2 | 6 | NVAPI's stub (1) | the same |
+   | 0x009feaee..0x009febd8 | 234 | NVAPI's stubs (39) | the same |
+   | 0x009febde..0x009ff334 | 1,878 | NVAPI's stubs (313) | the same |
+   | 0x00ec3093..0x00ee6d86 | 146,675 | libcpmt and libcmt (689 sections), the 2 listed functions libcmt owns, the 11 WSOCK32 import thunks | the 318 members extracted and keyed; the thunks generated |
+   | 0x00ee6e60..0x00ee7f10 | 4,272 | DirectInput's `c_dfDIMouse2` and `c_dfDIKeyboard` (dinput8.lib's data in code) | a code contribution from globals.obj's copy |
+   | 0x00ee7f20..0x00ee81e0 | 704 | DirectInput's `c_dfDIJoystick` | the same |
+   | 0x00f34d95..0x00f34eab | 278 | the library's `.text$x` (libcpmt `string`, `locale0` x4, `wcout`; libcmt `frame`) | the members' keyed `.text$x` |
+   | 0x00fc78bc..0x00fc78c8 | 12 | libcpmt `locale0`'s `.text$yc` | the member's keyed `.text$yc` |
+   | 0x00fc78de..0x00fc78fd | 31 | libcpmt `wclog`'s `.text$yc` | the same |
+   | 0x00fc793c..0x00fc7948 | 12 | libcpmt `iosptrs`'s `.text$yc` | the same |
+   | 0x00fde54f..0x00fde559 | 10 | `locale0`'s `.text$yd` | the member's keyed `.text$yd` |
+   | 0x00fde56d..0x00fde577 | 10 | `wclog`'s `.text$yd` | the same |
+   | 0x00fde581..0x00fde58b | 10 | `iosptrs`'s `.text$yd` | the same |
+
+   They are never reached: `check_exe` fails the gate (exit 3, `checks`, `placeholders`) when a base relocation's target
+   or a rel32 call or jump target (decoded from every symbol of the map in `.text`) lies inside one; in the stage's
+   relink none does (0 and 0, 12,612,374 bytes decoded). The code that the original calls in those spans, the runtime
+   above all, is called at the front, in plain `.text`: the 26,082 rel32 of the game's code whose original target lies
+   in a placeholder's span are bound today to the runtime at the front and to link.exe's import thunks
+   (`tools/layout_diff.py` follows each one), none to a placeholder.
+
+   What proves the bindings right is that byte comparison, made on the stage's relink (`tools/layout_diff.py`, `keys`,
+   `shifted_code`): its one run is the whole of 0x00401000..0x00fde58b (12,440,971 bytes, the original's `.text`) at
+   the original address plus K, the 74,809 keys and the 14 placeholders, 0 breaks, and every byte of it equals the
+   original's but the dwords either image relocates, the fields stage 3b2's code explains and the placeholders' bytes.
+   Those fields are the 26,082 rel32 into a placeholder's span, 128 calls through code.obj's runtime-name thunks
+   (placement `operator new` 68, `basic_string`'s members 45), and 12 calls into plain `.text`: objects call d3dx9's
+   and libvorbisfile's functions by their import names, so link.exe's own import thunks answer, where the original
+   calls its thunks at 0x00ee6dc8..0x00ee6e4c and 0x00ee81ec..0x00ee81fe (keyed, listed, in their places). Every code
+   pointer among the relocated dwords (26,423) points at the original's target plus K. Without placeholders (`link_m3b1/k11`, the same
+   code: the measured reason for them) the keys fall into 16 runs with 15 breaks, all at stage 3b2's spans (NVAPI 4,
+   the runtime 1, DirectInput 2, `.text$x` 1, `.text$yc` 3, `.text$yd` 2) and 2 alignment shifts right behind them,
+   and the comparison, made per run of one displacement, cannot see a rel32 whose original target lies in another run
+   (a funclet's jump to a destructor): its 0 differing bytes (12,286,765 compared) prove only the layout inside each
+   run. Both links come from the same code; only code.obj's placeholders differ.
+
+   The rules the keys took, each found on a trial link (`C:/fnv-toolchain/link_m3b1/k1` to `k11`):
+   1. **one owner per folded code piece** (`code_piece_owner`): the original's linker folded identical EH. One
+      FuncInfo (0x0113f3b0) and one funclet with its handler stub (0x00eeb0f0, 38 bytes) serve 209 functions, while
+      every unit compiles its own copy, each verified at the same address. The first keyed link carried 598 keys on
+      2,689 sections, stacked side by side (853 breaks). The copy whose section has the most verified pieces, then
+      the first linked, owns the address; every reference of a copy goes to the owner (`bind_static`, 5,038), as
+      stage 3a's copies rule of `plan_bindings` binds a call to a copy of a listed function (247 now, 244 in 3a),
+      and the copies' funclets and FuncInfos leave as dead pieces. Each of the 5,285 rebound references is checked
+      at its site (`link_keys.json`, `owner_rebinds`; `tools/layout_diff.py`): the 2,264 in kept code each reach the
+      relink's address of what the original's pointer names there, 0 elsewhere; 3,004 left the image with the
+      copies' pieces; 17 sit in kept data (vftable slots and throw infos, `.rdata` and `.xdata$x`), whose place is
+      stage 3c1's. The FuncInfo is such a data piece: its one copy is this stage's, its key and place 3c1's. A piece
+      another object reaches by name is live (it had counted only for plain data).
+   2. **one section per piece** (`split_plan`, `Obj.write` with `coff_edit.split_section`): a kept funclet section
+      whose pieces are not all verified at one base, or that holds dead ones, is cut at its funclets and handler
+      stub. 359 sections: 843 live verified pieces keyed at their own addresses, 598 dead pieces (7,063 bytes:
+      funclets a unit compiles to other bytes than the original's, whose island owns the address) removed. Before,
+      171 such sections had stood unkeyed. A piece's symbols move to new records after its own section symbol
+      (link.exe wants a COMDAT section's section symbol first: LNK1162), the old records become absolute statics
+      (`$fnvsplit`), outside the image in the map.
+   3. **a label starts no piece**: `$LN33` inside a funclet (storage class 6) had cut it in `place_sections`,
+      `dead_pieces` and the split (74 splits refused: a branch would leave its piece; the code after the label a dead
+      piece of its own).
+   4. **a code piece is verified only as a whole**: one that ends inside the inventory's item there is no place
+      (a unit's 10-byte atexit destructor matched the first 10 bytes of the 26-byte function at 0x00fdcc30); where a
+      verified piece that owns its address begins inside an item, the inventory took two functions for one, and that
+      item's island ends there (4 items, 73 bytes fewer).
+   5. **the objects' verified code before islands**: standalone verified code (an adjustor thunk a verified vftable
+      reaches, a static helper a listed function calls) owns its address after the listed functions and their EH,
+      and is a root of the kept set (43 sections; code.obj 4 islands fewer, 70 bytes), and an EH piece that owns its
+      address is live. Stage 3a's 7 deferred code sections: 4 come back keyed; 3 are copies (the 2 of listed
+      functions, and one of the two adjustor thunks at 0x00631840).
+   6. **an EH piece no verified table reached, at its section's base**: in an EH section whose verified pieces stand
+      at one base, such a piece is the original's at that base where the inventory's EH item starts there and its
+      bytes match (`place_sections`). The rule places 6 pieces, hkpworldoperationutil.obj's six funclets of
+      `??1FUN_00c6aca0` (0x00f30a90 on), which
+      compile byte for byte but had been islands: the unit's FuncInfo differs, so the original's copy replaces it and
+      points at the original's funclets, while the unit's stub, which the parent pushes, was verified. code.obj's EH
+      islands now hold only EH the units compile differently (598) or EH of unlisted parents (476).
+   7. **islands kept for identity** (`identity_islands`, once everything else has said what it needs): the
+      original's code nothing references and nothing provides gets an island all the same, 3 (the 1-byte functions
+      at 0x00d96520, 0x00e2abe0 and 0x00e5cef0): the debt grows by these 3 islands only, 3 bytes, against the 192
+      of the plan's Part 3 (154 EH pieces and 38 functions). The EH pieces are the units' own once split and owned,
+      and 35 of the functions code.obj holds since 3a's kept set reaches them.
+
+   **A modified build** (the plan's rule, Part 4): a changed listed function keeps its key, its original address,
+   and takes the compiler's 16 where its section is another size than the recipe's (bytes past the recipe's size
+   that are the original's fill there change nothing: `UVController::UpdateUVTransform`'s section is 574 bytes, the
+   recipe's 573); a kept code section with no original address, a new piece, takes `.text$~<n>`, which sorts after
+   every key and moves nothing while `.text` stays within its last page (none in this build; no modified build is
+   linked in the stage).
+
+   Stage 3a's leftovers in code: of the 765 funclets no verified place covered, 6 are verified and keyed at their
+   original addresses (the six of `??1FUN_00c6aca0`, rule 6) and 759 left, as dead pieces of split sections or with
+   the folded copies: each is a unit's copy whose bytes differ from the original's, and the original's piece at its
+   address comes from an island already counted (the EH tails of listed functions whose compiled EH differs) or from
+   the owner's verified copy; no original EH piece is without a key. Of the 343 dead-piece relocations, 334 left with
+   their pieces, 5 are restored (now bound to the owner of what the original's pointer names there) and 4 are in
+   `.data` (stage 3c1's). The only original code no key covers is stage 3b2's:
+   the runtime's 702 sections with the 2 listed functions it owns, the 11 import thunks, NVAPI's 355 stubs and
+   DirectInput's 3 tables.
 
 ## Measured, step by step
 
@@ -416,28 +545,32 @@ cumulative). "Unresolved" is link.exe's LNK1120 count; "LNK2005" counts the name
 
 ## The debt: what comes from your image, not from source
 
-| what | where | count | bytes |
-|---|---|---:|---:|
-| unlisted game functions (since the v2 inventory, `docs/ghidra_reanalysis.md`: 89 and 4,250 before, three islands that copied runs of adjustor thunks, two of them dead, now six islands of one thunk each) | `code.obj` | 92 | 4,194 |
-| NVAPI stubs and loader | `code.obj` | 4 | 172 |
-| dynamic initialisers no unit lists | `code.obj` | 534 | 51,682 |
-| atexit destructors they register | `code.obj` | 286 | 14,709 |
-| EH pieces of those | `code.obj` | 476 | 7,262 |
-| EH tails of listed functions whose compiled EH differs | `code.obj` | 604 | 9,902 |
-| C++ initialiser table (51,142 slots between the original's `__xc_a` and `__xc_z`, 51,144 counting both) | `code.obj` `.CRT$XCT`/`.CRT$XCV` | 17,725 entries | |
-| runtime-name thunks ("any" COMDAT) | `code.obj` | 14 | 70 |
-| data no object defines (A1.4) | `globals.obj` | 36,715 names | 0.5 MB in all |
-| data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | 6,145 names | |
-| writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | 6,881 names | |
-| A1.4 aliases at a short vftable, now the original's bytes (stage 3a; 1,616 in the link before it) | `globals.obj` | 1,455 names | |
-| external COMDAT variables given the original's layout (milestone 2 part 2: statics of inline functions, guard flags, template static members): 36 in `.bss` (zeros) and 1 in `.data` (`magicQuad`, your bytes); and the 5 vftables the decomp declares as plain data, as the original's | `globals.obj` | 37 + 5 names | 16 (`magicQuad`) + 124 (the 5 vftables' runs, all relocated slots) |
-| the original's RTTI of every placed class (option A): 2,187 locators, 2,018 hierarchies, 2,018 base class arrays and 2,392 base descriptors; 1,837 type descriptors (1,763 owners of another class name renamed to the original's, 74 that had no owner; since rule 3 the 16 of runtime classes are the runtime's own); 361 A1.4 aliases moved to the copies; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` (2,154 declarations) | `globals.obj` | 8,615 records, 1,837 descriptors, 361 names | about 180 KB |
-| the original's TLS template (rule 1): the 707 bytes after `_tls_start`, 24 of them nonzero (the six initial values); it replaces the 106,560 bytes of the objects' own copies | `globals.obj` | 1 island | 707 |
-| vftables from their locator slot, whole (rule 2): slot -1 of the 210 copies that lacked it, with the locators and records behind them, and runs no longer cut at a slot a unit names | `globals.obj` | 210 slots | +12,096 (rule 2's link against rule 1's) |
-| an owner longer than the original's vftable (rule 2): an object's complete `??_7hkpEntityListener@@6B@`, now the owner, declares two slots past the original's six; they hold the trap (`_fnv_unreachable`), which byte-identical code never reaches | the object | 2 slots | |
-| whole items (rule 4): the gaps of 1 to 16 bytes between islands of one item, and tables to their terminator (the NVAPI table, 360 pairs: 2,888 bytes) | `globals.obj` | 3,184 -> 2,029 islands | +4,904 |
-| writable and read-only bytes (rules 6 and 7): 6 statics the decomp declares const at an address the original writes; 5 statics of other bytes at a read-only address (kNegMax among them) and 172 A1.4 aliases onto literals of other bytes, now the original's (stage 3a: 11 aliases, as the objects keep their literals, binding rule 1 of the stage) | `globals.obj` | 183 names (22 since stage 3a) | +183 |
-| read-only data shorter than the original's item (stage 3a, binding rule 5): where a verified site reaches an object's definition that ends before the original's item does and the rest of the item holds data, the original's copy of the item (0x01015f5c, 0x01017d10, 0x010959f4, 0x010ec990; the one at 0x01015f5c was inside an island already). A source fix retires each: the declaration's size, re-matched byte for byte | `globals.obj` | 4 items | 124 (112 new) |
+Two kinds (stage 3b1): what something in the link **references**, which a missing provider costs, and what is kept
+**for identity**, the original's code nothing references and nothing provides, which only byte identity needs.
+
+| what | where | kind | count | bytes |
+|---|---|---|---:|---:|
+| unlisted game functions (since the v2 inventory, `docs/ghidra_reanalysis.md`: 89 and 4,250 before, three islands that copied runs of adjustor thunks, two of them dead, now six islands of one thunk each; since stage 3b1, 4 that an object's verified code holds are the object's: 92 and 4,194 before) | `code.obj` | referenced | 88 | 4,124 |
+| unlisted game functions nothing references (stage 3b1: the 1-byte functions at 0x00d96520, 0x00e2abe0, 0x00e5cef0) | `code.obj` | for identity | 3 | 3 |
+| NVAPI stubs and loader | `code.obj` | referenced | 4 | 172 |
+| dynamic initialisers no unit lists | `code.obj` | referenced | 534 | 51,682 |
+| atexit destructors they register (since stage 3b1, 4 items end where an object's verified destructor begins: 14,709 bytes before) | `code.obj` | referenced | 286 | 14,636 |
+| EH pieces of those | `code.obj` | referenced | 476 | 7,262 |
+| EH tails of listed functions whose compiled EH differs (since stage 3b1, 6 funclets their unit compiles byte for byte are the unit's: 604 and 9,902 before) | `code.obj` | referenced | 598 | 9,842 |
+| C++ initialiser table (51,142 slots between the original's `__xc_a` and `__xc_z`, 51,144 counting both) | `code.obj` `.CRT$XCT`/`.CRT$XCV` | referenced | 17,725 entries | |
+| runtime-name thunks ("any" COMDAT) | `code.obj` | referenced | 14 | 70 |
+| data no object defines (A1.4) | `globals.obj` | referenced | 36,715 names | 0.5 MB in all |
+| data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | referenced | 6,145 names |  |
+| writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | referenced | 6,881 names |  |
+| A1.4 aliases at a short vftable, now the original's bytes (stage 3a; 1,616 in the link before it) | `globals.obj` | referenced | 1,455 names |  |
+| external COMDAT variables given the original's layout (milestone 2 part 2: statics of inline functions, guard flags, template static members): 36 in `.bss` (zeros) and 1 in `.data` (`magicQuad`, your bytes); and the 5 vftables the decomp declares as plain data, as the original's | `globals.obj` | referenced | 37 + 5 names | 16 (`magicQuad`) + 124 (the 5 vftables' runs, all relocated slots) |
+| the original's RTTI of every placed class (option A): 2,187 locators, 2,018 hierarchies, 2,018 base class arrays and 2,392 base descriptors; 1,837 type descriptors (1,763 owners of another class name renamed to the original's, 74 that had no owner; since rule 3 the 16 of runtime classes are the runtime's own); 361 A1.4 aliases moved to the copies; the per-class work list of what the decomp declares differently is `tools/out/rtti_worklist.json` (2,154 declarations) | `globals.obj` | referenced | 8,615 records, 1,837 descriptors, 361 names | about 180 KB |
+| the original's TLS template (rule 1): the 707 bytes after `_tls_start`, 24 of them nonzero (the six initial values); it replaces the 106,560 bytes of the objects' own copies | `globals.obj` | referenced | 1 island | 707 |
+| vftables from their locator slot, whole (rule 2): slot -1 of the 210 copies that lacked it, with the locators and records behind them, and runs no longer cut at a slot a unit names | `globals.obj` | referenced | 210 slots | +12,096 (rule 2's link against rule 1's) |
+| an owner longer than the original's vftable (rule 2): an object's complete `??_7hkpEntityListener@@6B@`, now the owner, declares two slots past the original's six; they hold the trap (`_fnv_unreachable`), which byte-identical code never reaches | the object | referenced | 2 slots |  |
+| whole items (rule 4): the gaps of 1 to 16 bytes between islands of one item, and tables to their terminator (the NVAPI table, 360 pairs: 2,888 bytes) | `globals.obj` | referenced | 3,184 -> 2,029 islands | +4,904 |
+| writable and read-only bytes (rules 6 and 7): 6 statics the decomp declares const at an address the original writes; 5 statics of other bytes at a read-only address (kNegMax among them) and 172 A1.4 aliases onto literals of other bytes, now the original's (stage 3a: 11 aliases, as the objects keep their literals, binding rule 1 of the stage) | `globals.obj` | referenced | 183 names (22 since stage 3a) | +183 |
+| read-only data shorter than the original's item (stage 3a, binding rule 5): where a verified site reaches an object's definition that ends before the original's item does and the rest of the item holds data, the original's copy of the item (0x01015f5c, 0x01017d10, 0x010959f4, 0x010ec990; the one at 0x01015f5c was inside an island already). A source fix retires each: the declaration's size, re-matched byte for byte | `globals.obj` | referenced | 4 items | 124 (112 new) |
 
 After the seven rules globals.obj held 737,610 bytes of your image in 2,033 islands; after stage 3a it holds 737,624
 in 2,029 (`tools/out/link.json`, `globals`). The change, island by island against the baseline link
@@ -465,19 +598,28 @@ every data island. Each is a place where source should replace the original's by
   Before the stage, 271: kernel32 lacked `CreateFileW` and `GlobalMemoryStatus`, user32 the six window-hook and
   window-text functions, wsock32 #12, all called from listed functions the prune left out and dead in the original
   too (`docs/image_diff/reach.md`, `pe.md`).
-- **Sections** (stage 3a; bytes, the original's in brackets): `.text` 12,655,837 [12,440,971] (11,762,825 before the
-  stage), `.rdata` 1,963,398 [1,716,300] (1,872,282), `.data` 988,368 of which 265,216 in the file [977,564, 262,656]
-  (1,057,200, 272,384), `.tls` 709 bytes as in the original (106,561 before rule 1), `.rsrc` 834,208 bytes [834,184:
-  the same 17 resources, rebuilt], `.reloc` 764,960 [821,732] (981,522). No `CONST` (31 bytes in the original) and
-  no `.bind` (the Steam wrapper's).
+- **Sections** (stage 3b1's relink, with the placeholders; bytes, the original's in brackets, stage 3a's in
+  parentheses): `.text` 12,681,274 [12,440,971] (12,655,837; 11,762,825 before stage 3a: plain `.text` holds the
+  runtime and link.exe's import thunks, 237,930 bytes, before every key, and the 14 placeholders hold 154,144; without
+  them 12,527,114, since the folded EH's copies left with stage 3b1, and the dead funclet pieces), `.rdata` 1,861,422
+  [1,716,300] (1,963,398: the FuncInfo copies left with their funclets), `.data` 988,336 of which 265,216 in the
+  file [977,564, 262,656] (988,368, 265,216), `.tls` 709 bytes as in the original (106,561 before rule 1), `.rsrc`
+  834,208 bytes [834,184: the same 17 resources, rebuilt], `.reloc` 749,944 [821,732] (764,960; 749,564 without the
+  placeholders). The file: 16,395,264 bytes. No `CONST` (31 bytes in the original) and no `.bind` (the Steam
+  wrapper's).
 - **Directories**: TLS present without callbacks, resources, base relocations; no load-config or debug directory.
 - **Initialiser tables** (`tools/check_inittab.py`): `__xc_a..__xc_z` has 61,684 slots holding 17,741 entries
   (the 17,725 game initialisers, the rest the runtime libraries'), `__xi_a..__xi_z` 8; every entry is the start of a
   function in `.text`.
 - **Removed sections in the image** (stage 3a): none of the 116,960 removed sections, the 116,668 with symbols
-  checked, has a symbol in the map's image range (`checks`, `removed_sections_checked`). Before the stage, 10 code
+  checked, has a symbol in the map's image range (`checks`, `removed_sections_checked`; since stage 3b1 121,275 and
+  120,983, the folded EH's copies among them; a split section's dead pieces leave as removed sections do, their
+  symbols past the image). Before stage 3a, 10 code
   sections the prune emptied were in the executable anyway, identical to a kept copy (`/OPT:ICF` folded them;
   `operator delete` forwarders), and 1 data section.
+- **Placeholders** (stage 3b1, a gate like RVA 0's, exit 3): 14 of 14 in the map by their `?fnvph_` symbols, no base
+  relocation whose target lies inside one and no rel32 call or jump target inside one (`checks`, `placeholders`:
+  0 and 0, 12,612,374 bytes of `.text` decoded, from every symbol of the map to the next).
 - **Reached**: since stage 3a every listed address is placed: 68,655 by their own object's symbol (11,458,030 bytes)
   and the 2 link.py gives to libcmt by the runtime member (`listed_functions_in_image`; `tools/layout_diff.py`:
   68,657 of 68,657, 0 folds). Before it, 65,794 of the 68,657 (10.80 of 11.46 MB); of the 2,860 link.py did not place,
@@ -496,7 +638,8 @@ named from the link map and, where known, the original address it stands for. St
 Launches 1-11 are milestone 1's; 12 on are milestone 2's; 42 on are its second part's (plays: no debugger, a game, a
 save), where the probe also runs the game with no debugger and drives it (below the table). 74-93 measure the link
 rules of the static checks. 106 boots the relink of the inventory on the redone Ghidra analysis
-(`docs/ghidra_reanalysis.md`, "The switch, measured"). 107 and 108 boot milestone 3's stage 3a (step 5).
+(`docs/ghidra_reanalysis.md`, "The switch, measured"). 107 and 108 boot milestone 3's stage 3a (step 5), 109 and 110
+its stage 3b1 (step 6).
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -564,6 +707,8 @@ rules of the static checks. 106 boots the relink of the inventory on the redone 
 | 106 | + the v2 inventory (three islands re-cut into six thunks; `C:\fnv-toolchain\image_diff\snapshot_v2`), no debugger, `--windowed --seconds 120`, with `--shot 90` added for one picture (kept under `C:\fnv-toolchain\link\shots`, outside the repository) | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions; your files as they were | | the switch's one boot |
 | 107 | + milestone 3 stage 3a (`/OPT:NOREF /OPT:NOICF`, the kept set by original address, binding rules 1-7; `C:\fnv-toolchain\image_diff\snapshot_3a`), linked into the link folder after its checkpoint was reproduced (38013e85...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3a's boot |
 | 108 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 187 s (1,549,801 bytes), the game's own exit, code 0, at 193 s; 0 exceptions; your files as they were | | stage 3a's play |
+| 109 | + milestone 3 stage 3b1 (the game's code keyed by original address at original + K, the 14 placeholders; `C:\fnv-toolchain\image_diff\snapshot_3b1`), linked into the link folder after its checkpoint was reproduced (97d47c46...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3b1's boot |
+| 110 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 94 s, the DLC boxes, the walk, the save at 186 s (1,548,638 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3b1's play |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |

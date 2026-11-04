@@ -338,6 +338,26 @@ class Layout:
                 return json.load(f)
         return None
 
+    def key_index(self):
+        """[(original address, relink address, length)] of the relink's keyed code groups (.text$<address>), sorted,
+        and K: the plain .text group's length rounded up to 16 (stage 3b1 on; K 0 and no keys before)."""
+        if not hasattr(self, '_keys'):
+            rows = sorted((int(m.group(1), 16), va, n) for va, n, name in self.groups
+                          for m in [self.KEY.match(name)] if m)
+            plain = [n for va, n, name in self.groups if name == '.text']
+            self._keys = rows
+            self._key_starts = [r[0] for r in rows]
+            self.k = ((plain[0] + 15) & ~15) if plain and rows else 0
+        return self._keys
+
+    def relink_of(self, a):
+        """The relink address of original code address a by the key whose span holds it, or None."""
+        rows = self.key_index()
+        i = bisect.bisect_right(self._key_starts, a) - 1
+        if i >= 0 and rows[i][0] <= a < rows[i][0] + max(rows[i][2], 1):
+            return rows[i][1] + a - rows[i][0]
+        return None
+
     def relink_group(self, va):
         i = bisect.bisect_right(self.group_starts, (va, 0xffffffff, '')) - 1
         if i >= 0 and self.group_starts[i][0] <= va < self.group_starts[i][1]:
@@ -520,6 +540,7 @@ class Layout:
             matrix['%s -> %s' % (self.original_group(bounds, a), self.relink_group(va) if va else 'not placed')] += 1
         self.listed_vas = {va for a, va, n, lab in rows if va is not None and a not in self.library_twins}
         out = order_measures(rows, None, self.between)
+        out['at_original_plus_k'] = sum(1 for a, va, n, lab in rows if va is not None and va - a == self.k)
         out['breaks'] = self.breaks(rows)
         # folds: one relink address standing for two listed addresses (identical-code folding, or one copy kept for
         # two listed functions); the original's own are the addresses two units list (one function, two names)
@@ -546,10 +567,13 @@ class Layout:
             a = int(it['start'], 16)
             name = '_fnv_code_%08x' % a
             va = next((v for v, obj, st in self.by_name.get(name, ())), None)
+            if va is None:              # (stage 3b1 on: an island nothing references exports no name; its key)
+                va = self.relink_of(a)
             rows.append((a, va, it['bytes'], name))
         rows.sort()
         out = order_measures(rows, None, self.between)
         out['by_class'] = dict(collections.Counter(it['cls'] for it in self.islands['islands']))
+        out['at_original_plus_k'] = sum(1 for a, va, n, lab in rows if va is not None and va - a == self.k)
         return out
 
     def breaks(self, rows):
@@ -600,6 +624,266 @@ class Layout:
         return dict(total=sum(causes.values()), by_cause=dict(causes.most_common()), shift_bytes=dict(shift),
                     examples=dict(examples))
 
+    # -- the keys (stage 3b1 on) --------------------------------------------------------------------------------
+    KEY = re.compile(r'^\.text\$([0-9a-f]{8})$')
+    STAGE_3B2 = ('library', 'import-thunk', 'third-party')     # what stage 3b2 keys or generates
+
+    def keys(self, pieces):
+        """The relink's keyed code: one group .text$<original address> per kept code section of the objects and per
+        island of code.obj (link.py's keys, stage 3b1), read from the map's group table, each against its original
+        address. K is the plain .text before every key (the runtime's code and link.exe's import thunks until stage
+        3b2 keys them), its length rounded up to 16; a key is in place when it sits at its original address plus
+        K. Runs of one displacement, and every change of displacement by what the original has between the two
+        keys that the relink does not key there: the runtime, import thunks, NVAPI's stubs, DirectInput's data
+        (stage 3b2's), an unkeyed piece (an island not written, an EH piece whose section is not keyed), or an
+        extent (the relink's section longer than the original's span to the next key), or alignment. Plain .text by
+        what the map names there: the prefix K stands for."""
+        rows = []
+        for va, n, name in self.groups:
+            m = self.KEY.match(name)
+            if m:
+                rows.append((int(m.group(1), 16), va, n))
+        rows.sort()
+        # code.obj's placeholders (link.py --placeholders): INT3 at the original address of what stage 3b2 provides
+        held = sorted((int(p['start'], 16), int(p['end'], 16)) for p in (self.islands or {}).get('placeholders', []))
+        self.placeholder_spans = held
+        plain = [(va, n) for va, n, name in self.groups if name == '.text']
+        text_lo = self.new.base + self.new.sections[0]['rva']
+        k = ((plain[0][1] + 15) & ~15) if plain else 0
+        if not rows:
+            return None
+        k_first = rows[0][1] - rows[0][0]
+        starts = [p[0] for p in pieces]
+        runs, breaks, examples = [], collections.Counter(), collections.defaultdict(list)
+        shift = collections.Counter()
+        for i, (a, va, n) in enumerate(rows):
+            d = va - a
+            if runs and runs[-1]['delta'] == d:
+                runs[-1].update(end=a + n, last=i)
+                continue
+            if runs:
+                pa, pva, pn = rows[i - 1]
+                lo = pa + pn
+                j = bisect.bisect_left(starts, lo)
+                between = []
+                while j < len(pieces) and pieces[j][0] < a:
+                    between.append(pieces[j])
+                    j += 1
+                kinds = sorted({p[2].split('$')[0] for p in between})
+                if pa + pn > a:
+                    cause = "extent: the relink's section is longer than the original's span to the next key"
+                elif any(x.startswith(self.STAGE_3B2) for x in kinds):
+                    cause = 'stage 3b2: the original has there ' + ','.join(kinds)
+                elif kinds:
+                    cause = 'the original has there an unkeyed ' + ','.join(kinds)
+                elif abs(d - runs[-1]['delta']) < 16:
+                    cause = 'alignment (under 16 bytes, nothing in between)'
+                else:
+                    cause = 'other'
+                breaks[cause] += 1
+                shift[cause] += d - runs[-1]['delta']
+                if len(examples[cause]) < 12:
+                    examples[cause].append(dict(after=hx(pa), at=hx(a), delta_change=d - runs[-1]['delta'],
+                                                original_between=['%s..%s %s %s' % (hx(p[0]), hx(p[1]), p[2], p[3][:50])
+                                                                  for p in between[:3]] + (
+                                                    ['... %d pieces, %d bytes' % (len(between),
+                                                                                 sum(p[1] - p[0] for p in between))]
+                                                    if len(between) > 3 else [])))
+            runs.append(dict(start=a, end=a + n, delta=d, first=i, last=i))
+        shifted = self.shifted_code(runs, pieces)
+        rebinds = self.owner_rebinds()
+        # plain .text by what the map names there (the prefix K stands for)
+        prefix = collections.Counter()
+        if plain:
+            lo, hi = plain[0][0], plain[0][0] + plain[0][1]
+            syms = sorted((va, obj) for name, va, obj, static, fn in self.syms if lo <= va < hi
+                          and name not in self.alias_names)
+            for i, (va, obj) in enumerate(syms):
+                nxt = syms[i + 1][0] if i + 1 < len(syms) else hi
+                prefix[obj] += nxt - va
+        by_source = collections.Counter()
+        for obj, size in prefix.items():
+            lib = obj.split(':')[0].lower() if ':' in obj else None
+            by_source['runtime (%s)' % lib if lib in ('libcmt', 'libcpmt', 'oldnames') else
+                      "link.exe's import thunks" if lib else 'objects (none expected)'] += size
+        longest = sorted(runs, key=lambda r: -(r['end'] - r['start']))[:6]
+        held_starts = {s for s, e in held}
+        real = [(a, va, n) for a, va, n in rows if a not in held_starts]
+        return dict(keys=len(real), placeholders=len(held), placeholder_bytes=sum(e - s for s, e in held),
+                    placeholders_at_original_plus_k=sum(1 for a, va, n in rows if a in held_starts and va - a == k),
+                    k=k, k_hex=hx(k), k_by_the_first_key=k_first, plain_text_bytes=plain[0][1] if plain else 0,
+                    plain_text_start=hx(plain[0][0]) if plain else None, text_start=hx(text_lo),
+                    at_original_plus_k=sum(1 for a, va, n in real if va - a == k),
+                    at_original_plus_k_bytes=sum(n for a, va, n in real if va - a == k),
+                    runs=len(runs), breaks=sum(breaks.values()), breaks_by_cause=dict(breaks.most_common()),
+                    shift_by_cause=dict(shift), examples=dict(examples),
+                    longest_runs=[dict(start=hx(r['start']), end=hx(r['end']), keys=r['last'] - r['first'] + 1,
+                                       delta=r['delta'], delta_minus_k=r['delta'] - k) for r in longest],
+                    run_spans=[[hx(r['start']), hx(r['end']), r['last'] - r['first'] + 1, r['delta'] - k] for r in runs],
+                    shifted_code=shifted, owner_rebinds=rebinds, plain_text_by_source=dict(by_source.most_common()),
+                    plain_text_members=dict(prefix.most_common()))
+
+    def shifted_code(self, runs, pieces):
+        """Each run of keys of one displacement d compared byte for byte with the original's span it stands for, raw
+        and then outside the fields that must differ while the rest of the image is not in place: the dwords either
+        image relocates (data addresses, and code addresses that moved by d), the rel32 fields whose original target
+        lies outside the run or in a placeholder (a call into the runtime, a jump into another run), and code.obj's
+        placeholders themselves (INT3 where the original has what stage 3b2 provides). The rel32 fields come from
+        decoding the original's pieces in the run from their starts (tools/x86_len.py; a base relocation at an
+        instruction boundary is a jump table, where decoding stops). A rel32 field inside the run that differs and
+        lands in the relink on code.obj's runtime-name thunks (.text$fnvthunk, stage 3b2's) is counted apart.
+        Counts and addresses only."""
+        from x86_len import decode_one, DecodeError
+        out = collections.Counter()
+        first_diffs, pointer_diffs = [], []
+        sites_listed = collections.defaultdict(list)     # (original site, original target, relink target, its name)
+        starts = [p[0] for p in pieces]
+        o_img, n_img = self.orig, self.new
+        ro, rn = sorted(self.relocs_orig), sorted(self.relocs_new)
+        held = getattr(self, 'placeholder_spans', [])
+        held_starts = [s for s, e in held]
+        thunks = [(va, va + n) for va, n, name in self.groups if name == '.text$fnvthunk']
+        plain = [(va, va + n) for va, n, name in self.groups if name == '.text']
+
+        def in_held(t):
+            i = bisect.bisect_right(held_starts, t) - 1
+            return i >= 0 and held[i][0] <= t < held[i][1]
+
+        def within(sites, lo, hi):
+            return sites[bisect.bisect_left(sites, lo):bisect.bisect_left(sites, hi)]
+        for r in runs:
+            s, e, d = r['start'], r['end'], r['delta']
+            if e <= s:
+                continue
+            x = o_img.data[o_img.off(s - o_img.base):o_img.off(s - o_img.base) + e - s]
+            y = n_img.data[n_img.off(s + d - n_img.base):n_img.off(s + d - n_img.base) + e - s]
+            if len(x) != e - s or len(y) != e - s:
+                out['runs outside the file'] += 1
+                continue
+            out['bytes compared'] += e - s
+            if x == y:
+                out['bytes equal raw'] += e - s
+                out['runs equal raw'] += 1
+                continue
+            mask = bytearray(e - s)
+            sites_o = set(within(ro, s, e))
+            sites_n = {v - d for v in within(rn, s + d, e + d)}
+            out['relocated dwords only in the original'] += len(sites_o - sites_n)
+            out['relocated dwords only in the relink'] += len(sites_n - sites_o)
+            for v in sites_o | sites_n:
+                mask[v - s:v - s + 4] = b'\1\1\1\1'
+            for hs, he in held:                 # a placeholder: INT3 where the original has stage 3b2's code
+                lo_, hi_ = max(hs, s), min(he, e)
+                if lo_ < hi_:
+                    mask[lo_ - s:hi_ - s] = b'\1' * (hi_ - lo_)
+                    out['placeholder bytes set aside'] += hi_ - lo_
+            j = bisect.bisect_left(starts, s)
+            while j < len(pieces) and pieces[j][0] < e:
+                p0, p1, kind = pieces[j][0], min(pieces[j][1], e), pieces[j][2]
+                j += 1
+                if kind.startswith(('library', 'import-thunk', 'third-party')) or in_held(p0):
+                    continue
+                i = p0 - s
+                while i < p1 - s:
+                    if s + i in sites_o:        # a jump table: the rest of the piece is its entries
+                        break
+                    try:
+                        n, br = decode_one(x, i)
+                    except DecodeError:
+                        out['bytes not decoded'] += p1 - s - i
+                        break
+                    if br and br[1] == 4:
+                        f = i + br[0]
+                        t = s + i + n + int.from_bytes(x[f:f + 4], 'little', signed=True)
+                        tn = s + d + i + n + int.from_bytes(y[f:f + 4], 'little', signed=True)
+                        if not s <= t < e or in_held(t):
+                            mask[f:f + 4] = b'\1\1\1\1'
+                            if not s <= t < e:
+                                out['rel32 fields to outside the run'] += 1
+                            else:   # the original's target is stage 3b2's code: where the relink's goes instead
+                                out['rel32 fields into a placeholder (stage 3b2)'] += 1
+                                out['... of them bound in the relink to %s' % (
+                                    'plain .text (the runtime at the front, link.exe\'s import thunks)'
+                                    if any(lo_ <= tn < hi_ for lo_, hi_ in plain) else
+                                    "code.obj's runtime-name thunks" if any(lo_ <= tn < hi_ for lo_, hi_ in thunks)
+                                    else 'a placeholder (never)' if in_held(tn - d) else 'other code')] += 1
+                        elif x[f:f + 4] != y[f:f + 4]:
+                            where = None
+                            if any(lo_ <= tn < hi_ for lo_, hi_ in thunks):
+                                where = "rel32 fields through code.obj's runtime-name thunks (stage 3b2)"
+                            elif any(lo_ <= tn < hi_ for lo_, hi_ in plain):
+                                # (a call the original makes to a listed import-thunk function, 0x00ee6dce say,
+                                # that the relink makes to link.exe's own import thunk, in plain .text)
+                                where = 'rel32 fields into plain .text where the original stays in the run (stage 3b2)'
+                            if where:
+                                mask[f:f + 4] = b'\1\1\1\1'
+                                out[where] += 1
+                                sites_listed[where].append([hx(s + i), hx(t), hx(tn), self.name_at(tn)])
+                    i += n
+            # the code pointers among the relocated dwords: where the original's points into this run's code (not a
+            # placeholder), the relink's must point at the same place shifted by d
+            for v in sorted(sites_o & sites_n):
+                ov = int.from_bytes(x[v - s:v - s + 4], 'little')
+                nv = int.from_bytes(y[v - s:v - s + 4], 'little')
+                if s <= ov < e and not in_held(ov):
+                    out['code pointers in the run (relocated dwords into its code)'] += 1
+                    if nv - d != ov:
+                        out['code pointers in the run that point elsewhere'] += 1
+                        if len(pointer_diffs) < 20:
+                            pointer_diffs.append([hx(v), hx(ov), hx(nv), self.name_at(nv)])
+            equal = sum(1 for a, b in zip(x, y) if a == b)
+            out['bytes equal raw'] += equal
+            differ = [i for i in range(e - s) if x[i] != y[i] and not mask[i]]
+            out['bytes differing outside the masked fields'] += len(differ)
+            out['runs differing outside the masked fields' if differ else 'runs equal outside the masked fields'] += 1
+            if differ and len(first_diffs) < 20:
+                first_diffs.append(dict(run=[hx(s), hx(e)], delta=d, first_difference=hx(s + differ[0]),
+                                        bytes=len(differ)))
+        return dict(out, examples=first_diffs, code_pointers_elsewhere=pointer_diffs, listed=dict(sites_listed))
+
+    def owner_rebinds(self):
+        """The references link.py's owner rules rebound (link_keys.json's owner_rebinds: a parent's handler push, an
+        EH table's funclet pointer, a call to a copy), checked at the site: in kept code, the relink's field (a dword, or
+        a rel32's target) reaches the relink's address of the original's target, by the keys; in data, counted by
+        whether the piece stayed. Counts and addresses only."""
+        rows = (self.load(getattr(self.args, 'keys', None)) or {}).get('owner_rebinds', [])
+        out = collections.Counter()
+        bad = []
+        img = self.new
+        for r in rows:
+            if not r['kept']:
+                out['in a piece that left the image (a copy)'] += 1
+                continue
+            if not r['code']:
+                out['in kept data (stage 3c1 places it)'] += 1
+                continue
+            if r['site'] is None:
+                out['in kept code at a site whose place is not verified (bound by its target)'] += 1
+                continue
+            site, target = int(r['site'], 16), int(r['target'], 16)
+            ns, nt = self.relink_of(site), self.relink_of(target)
+            if ns is None or nt is None:
+                out['in kept code, the site or the target not keyed'] += 1
+                bad.append([r['site'], r['target'], 'not keyed'])
+                continue
+            v, = struct.unpack_from('<I', img.data, img.off(ns - img.base))
+            got = (ns + 4 + (v - (1 << 32) if v >= 1 << 31 else v)) & 0xffffffff if r['type'] == 'rel32' else v
+            if got == nt:
+                out['in kept code, verified at the site'] += 1
+            else:
+                out['in kept code, reaching elsewhere'] += 1
+                if len(bad) < 20:
+                    bad.append([r['site'], r['target'], hx(got), self.name_at(got)])
+        return dict(out, rebound=len(rows), examples=bad)
+
+    def name_at(self, va):
+        """The relink map's name at or just before va (for listing a call site's target)."""
+        i = bisect.bisect_right(self.at_sorted, va) - 1
+        if i < 0:
+            return None
+        names = self.at[self.at_sorted[i]]
+        return '%s%s' % (names[0][0][:80], '' if self.at_sorted[i] == va else '+0x%x' % (va - self.at_sorted[i]))
+
     EH_PREFIXES = ('__unwindfunclet$', '__catch$', '__ehhandler$')
     EH_PARENT = re.compile(r'\.text\$x of (0x[0-9a-f]{8})')
 
@@ -638,7 +922,11 @@ class Layout:
             sym, objn = parent_of[p]
             first = min(ss)
             isl = next((va for va, obj, st in self.by_name.get('_fnv_code_%08x' % first, ())), None)
-            if isl is not None:
+            keyed = self.relink_of(first)
+            if keyed is not None:       # (stage 3b1 on: the key that holds it, a unit's piece, a copy's owner, an island)
+                va = keyed
+                how['by its key'] += 1
+            elif isl is not None:
                 va = isl
                 how['from code.obj'] += 1
             else:
@@ -648,7 +936,8 @@ class Layout:
             rows.append((first, va, 0, sym))
         rows.sort()
         out = order_measures(rows, None, self.between)
-        out.update(parents=dict(how), eh_pieces_of_unlisted_parents=unlisted)
+        out.update(parents=dict(how), eh_pieces_of_unlisted_parents=unlisted,
+                   at_original_plus_k=sum(1 for a, va, n, lab in rows if va is not None and va - a == self.k))
         return out
 
     def code_attribution(self):
@@ -921,6 +1210,7 @@ class Layout:
                     rows=rows)
 
     def run(self):
+        self.key_index()                # K and the keyed groups (stage 3b1 on), for every measure below
         pieces = self.pieces = self.text_pieces()
         bounds, stray = self.original_groups(pieces)
         groups = collections.OrderedDict()
@@ -938,6 +1228,7 @@ class Layout:
                         original_text=[dict(name=n, start=hx(lo), end=hx(hi), bytes=hi - lo) for n, lo, hi in bounds],
                         original_anchors_outside_their_group=stray),
             functions=self.functions(bounds), eh=self.eh(), code=self.code_attribution(), islands=self.islands_measure(),
+            keys=self.keys(pieces),
             runtime=self.runtime(),
             data=self.data(), fill=self.fill(pieces), relocations=self.relocations(), imports=self.imports(),
             resources=self.resources(),
@@ -992,12 +1283,51 @@ def summary(r):
                      fn.get('placed_by_the_runtime_member_link_py_gives_the_address_to', 0)))
     lines.append('relink code by what the map names (bytes): %s' % r['code']['totals'])
     e = r['eh']
-    lines.append('EH of listed functions: %d parents (%s), %d at the original address; %d runs, LIS %d, inversions %d'
-                 % (e['listed'], e['parents'], e['at_original_address'], e['runs'], e['lis'], e['inversions']))
+    lines.append('EH of listed functions: %d parents (%s), %d at the original address, %d at it + K; %d runs, LIS %d, '
+                 'inversions %d' % (e['listed'], e['parents'], e['at_original_address'], e.get('at_original_plus_k', 0),
+                                    e['runs'], e['lis'], e['inversions']))
+    lines.append('listed functions at the original address + K: %d' % fn.get('at_original_plus_k', 0))
     i = r['islands']
     if i:
-        lines.append('code islands: %d, %d placed, %d at the original address' % (i['listed'], i['placed'],
-                                                                                 i['at_original_address']))
+        lines.append('code islands: %d, %d placed, %d at the original address, %d at it + K' % (
+            i['listed'], i['placed'], i['at_original_address'], i.get('at_original_plus_k', 0)))
+    kz = r.get('keys')
+    if kz:
+        sc = kz['shifted_code']
+        lines.append('keys: %d keyed code sections (.text$<address>); K = %d (%s: plain .text %d bytes from %s, rounded '
+                     'up to 16; the first key says %d); %d at the original address + K (%d bytes); %d runs of one '
+                     'displacement, %d breaks: %s' % (kz['keys'], kz['k'], kz['k_hex'], kz['plain_text_bytes'],
+                                                     kz['plain_text_start'], kz['k_by_the_first_key'],
+                                                     kz['at_original_plus_k'], kz['at_original_plus_k_bytes'],
+                                                     kz['runs'], kz['breaks'], kz['breaks_by_cause']))
+        lines.append('  placeholders (code.obj, INT3 where the original has stage 3b2\'s code): %d, %d bytes, %d at the '
+                     'original address + K' % (kz['placeholders'], kz['placeholder_bytes'],
+                                               kz['placeholders_at_original_plus_k']))
+        lines.append('  runs (start, end, keys, displacement - K): %s' % kz['run_spans'][:12])
+        lines.append('  shifted code: %d bytes compared in the runs, %d equal raw; %d differ outside the relocated '
+                     'dwords, the %d rel32 fields to outside their run, the %d into a placeholder, the %d through '
+                     'code.obj\'s runtime-name thunks, the %d into plain .text and the %d placeholder bytes (%d runs '
+                     'equal there, %d not; %d bytes not decoded)' % (
+                         sc.get('bytes compared', 0), sc.get('bytes equal raw', 0),
+                         sc.get('bytes differing outside the masked fields', 0),
+                         sc.get('rel32 fields to outside the run', 0),
+                         sc.get('rel32 fields into a placeholder (stage 3b2)', 0),
+                         sc.get("rel32 fields through code.obj's runtime-name thunks (stage 3b2)", 0),
+                         sc.get('rel32 fields into plain .text where the original stays in the run (stage 3b2)', 0),
+                                       sc.get('placeholder bytes set aside', 0),
+                                       sc.get('runs equal outside the masked fields', 0) + sc.get('runs equal raw', 0),
+                                       sc.get('runs differing outside the masked fields', 0),
+                                       sc.get('bytes not decoded', 0)))
+        lines.append('  rel32 into a placeholder, bound in the relink to: %s' % {
+            k.split(' to ', 1)[1]: v for k, v in sc.items() if k.startswith('... of them bound in the relink to')})
+        lines.append('  code pointers among the relocated dwords: %d into the run\'s code, %d of them pointing elsewhere'
+                     % (sc.get('code pointers in the run (relocated dwords into its code)', 0),
+                        sc.get('code pointers in the run that point elsewhere', 0)))
+        ob = kz.get('owner_rebinds') or {}
+        lines.append('  owner rules\' rebound references: %d; %s' % (ob.get('rebound', 0),
+                                                                    {k: v for k, v in ob.items()
+                                                                     if k not in ('rebound', 'examples')}))
+        lines.append('  plain .text by source: %s' % kz['plain_text_by_source'])
     rt = r['runtime']
     lines.append('runtime: members %d original, %d relink (only original %d, only relink %d); sections %d, %d at the '
                  'original address; .text span original %s, relink %s' % (
@@ -1049,6 +1379,8 @@ def main():
     ap.add_argument('--places', default=os.path.join(ROOT, 'tools', 'out', 'link_places.json'),
                     help="link.py's record of the kept sections' symbols at a known original address (stage 3a on); "
                          "none: the units' maps only, as for a relink of before 3a")
+    ap.add_argument('--keys', default=os.path.join(ROOT, 'tools', 'out', 'link_keys.json'),
+                    help="link.py's record of the keys, the split sections and the owner rules' rebound sites (stage 3b1)")
     ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
     ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'layout_diff.json'))
     ap.add_argument('--label', default=None)

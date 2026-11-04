@@ -640,6 +640,63 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   checkpoint updated.
 - **Depends on**: 3a. **Risk**: the keys' prefix around the runtime (next stage); link time (66 s measured with
   110,000 names). **Boot**: yes.
+- **Amended by the manager** (at the stage's start, measured on the maps of `secnames_noref` and of the 3a relink):
+  this compiler names a function's COMDAT section `.text`, plain, and so are the runtime libraries' code sections,
+  and link.exe places plain `.text` before every `.text$<key>`. Once the game's sections carry keys, everything
+  still in plain `.text` (the runtime's code from your libraries, link.exe's import thunks) sits before the first
+  key and shifts the keyed code by one constant, K. The runtime's extraction and keys stay 3b2's, with their own
+  hard part, so 3b1's acceptance is relative: every kept piece at its original address plus K, K the plain `.text`
+  rounded up to 16 (the first key aligned 16, so that the rule holds behind it); 3b2 makes K 0. The stage measured
+  one more consequence: 3b2's code does not only follow the game's. NVAPI's 355 stubs no island holds lie inside game
+  code (0x009feac4..0x009ff334), the runtime's span (146,675 bytes with the 11 WSOCK32 thunks and the 2 listed
+  functions it owns) precedes 94 game functions, every funclet, initialiser and destructor, and the library's own
+  `.text$x`, `.text$yc` and `.text$yd` pieces sit among the game's; behind each such span every key moves by the
+  span's size, which is no multiple of 16 after the runtime. `tools/link.py` writes a placeholder there, an INT3
+  section of each span's size keyed at its address (14, 154,144 bytes, none of your image's bytes, a symbol
+  `?fnvph_<address>@@` each, never reached: a gate of `check_exe`), so that every key sits at its original address
+  plus K: the stage's relink is the link with them [the manager's decision at G1, option A]; `--no-placeholders`
+  leaves them out. The acceptance is the whole of `.text`: every kept piece at its original address plus K through
+  0x00fde58b, breaks 0, the shifted comparison equal outside the relocated dwords and 3b2's own fields.
+- **Measured** (the stage relink, with the placeholders: `link_m3b1/k13`, commit 9ef37c2, linked a second time as
+  `k14` with the same file, `code_islands.json` and generated objects; `docs/link.md`, "What `link.py` does", step 6):
+  K = 237,936 (plain `.text`: libcmt 216,822 bytes, libcpmt 19,392, link.exe's 286 import thunks 1,716; nothing of the
+  objects'). 74,809 keys: listed functions 68,655 (the 2 libcmt twins with the runtime), funclet sections 3,883 whole
+  and 843 pieces of 359 split ones (598 dead pieces removed), 43 other sections of verified code, 1,385 islands
+  (1,989 items, 87,721 bytes [1,996, 87,921]: 3 kept for identity, the three 1-byte functions, the debt's only
+  growth against Part 3's 192; the EH pieces are the units' own once split and owned, and no EH island lies over an
+  item its unit compiles byte for byte), and the 14 placeholders (154,144 bytes, none reached: `check_exe` finds no
+  base relocation and no rel32 target inside one). 1 run, 0 breaks [44,642 in the plan's baseline; 1,351 in the
+  first keyed link]: the 74,809 keys, 68,655 listed functions, 1,989 islands and 4,189 EH parents (in the original's
+  order, inversions 0) at their original address plus K; the whole of 0x00401000..0x00fde58b (12,440,971 bytes, the
+  original's `.text`) equal outside the relocated dwords, 3b2's own fields (rel32 into the placeholders' spans 26,082,
+  all bound to plain `.text`, the runtime at the front; through code.obj's thunks 128; to link.exe's import thunks
+  12) and the
+  placeholders' bytes; the 26,423 code pointers among the relocated dwords at their target plus K; of the owner
+  rules' 5,285 rebound references, the 2,264 in kept code each verified at its site (3,004 left with the copies, 17
+  in kept data, 3c1's). Without the placeholders (`link_m3b1/k11`, the same code; the measured reason for them):
+  displacement breaks 15, all at 3b2's spans (NVAPI 4, the runtime 1, DirectInput 2, the library's `.text$x` 1,
+  `.text$yc` 3, `.text$yd` 2) and 2 alignment shifts right behind them; 16 runs, each byte for byte the original's
+  after its shift outside the relocated dwords, the rel32 fields aimed outside the run and 81 calls through the
+  thunks (12,286,765 bytes compared, 0 differing); at the original address plus K only 0x00401000..0x009feac4 (25,339
+  keys and 25,294 listed functions), then K - 2,128 to the runtime (21,388 keys), and after it the EH, initialisers
+  and destructors at K - 153,792 and K - 154,080. The rules it took: one
+  owner per folded code piece (the original folded identical EH: 598 keys had carried 2,689 sections), one section
+  per funclet piece, a label starts no piece, a code piece verified only as a whole, the objects' verified code before
+  islands (3a's 7 deferred code sections: 4 back, 3 copies), an EH piece no verified table reached placed at its
+  section's base by the inventory (6), islands kept for identity. Stage 3a's leftovers: of the
+  765 unverified funclets 6 keyed at their original addresses and 759 left (each a unit's copy that differs; the
+  original's piece comes from an island already counted or the owner's copy: no original EH piece is without a key);
+  of the 343 dead-piece relocations 334 left with their pieces, 5 restored, 4 in `.data` (3c1's); the only original
+  code no key covers is 3b2's. link.exe 0
+  unresolved, 0 LNK2005, 8 LNK4078; the RVA-0 gate, the TLS check and `check_inittab.py` (61,684 slots, 17,741
+  entries) as in 3a. Static checks (snapshot `snapshot_3b1`, of the stage relink): W1 4 / 270 / 4,269 / 144,421, W5
+  6 / 3 / 1,190 / 172,891, W7 2 / 1 / 350 / 48,977, W8 0 / 146 / 177 / 85,367 both variants (stop / debt / note /
+  OK; 3a's 4 / 270 / 4,878, 6 / 3 / 2,979, 3 / 1 / 872, 0 / 146 / 181): no stop up, the debt as in 3a, W7's
+  EH-handler stop at 0x00f1c688 gone, the notes down by the folded copies one owner each; no item names a
+  placeholder, so no check needed a class for them, and the counts equal those on k11's snapshot
+  (`snapshot_3b1_k11`). The boot (`docs/link.md`, launches 109 and 110, linked into the link folder after its
+  checkpoint was reproduced): the main menu, and the play to Goodsprings with the walk and the save (1,548,638
+  bytes), the game's own exit with code 0; 0 exceptions; your files as they were.
 
 ### 3b2. The runtime and the rest of `.text`
 
@@ -654,9 +711,11 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   `.text$fnvthunk` (14 "any" COMDAT thunks, 70 bytes, that make the game's definitions of runtime names win over the
   libraries: with the members as objects, aliases onto the game's functions do the same) and `.text$fnvtrap` (16 bytes
   of INT3 that 110 fields point at, all past the end of their original item: once every item ends where the original's
-  does, nothing may point at it, and the trap has no referent left).
-- **Done when**: runtime sections at their original address 702 of 702 [0]; members pulled from the libraries 0; the
-  5 breaks of NVAPI and DirectInput and the 9 of runtime pieces gone; plain `.text` empty, no `.text$fnv*` left;
+  does, nothing may point at it, and the trap has no referent left). Absolute addresses are this stage's: 3b1 put the
+  game's code at its original address plus K, and with the runtime keyed in place plain `.text` empties and K is 0
+  (the 3b1 placeholders give way to what they stand for).
+- **Done when**: runtime sections at their original address 702 of 702 [0]; members pulled from the libraries 0; no
+  placeholder left (no `?fnvph_` in the map) [14] and K 0 [237,936]; plain `.text` empty, no `.text$fnv*` left;
   `.text` 12,440,971 bytes at 0x00401000, every byte equal outside the relocated dwords that point into data
   [11,431,008 differ]; the kit's checkpoint updated. The rest waits for 3c and 3d.
 - **Depends on**: 3b1. **Risk**: the members as objects (every section of a member is linked, not only what is

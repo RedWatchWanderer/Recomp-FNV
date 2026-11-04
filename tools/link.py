@@ -37,6 +37,11 @@ link.exe sees them (tools/coff_edit.py; the objects in C:/fnv-toolchain/obj are 
                generated objects' references and WinMain. Pieces of always-linked sections nothing live reaches are
                dead too. What is unreachable loses its relocations; afterwards every emptied section whose
                references all resolve gets them back, so whatever link.exe keeps on its own is intact.
+  keys         Milestone 3, stage 3b1: every kept code section is named .text$<original address> and aligned so
+               that link.exe, which sorts a section's contributions by the name after the $, lays the game's code
+               out in the original's order with the original's gaps, shifted by K, the plain .text of the runtime
+               before every key (docs/link.md, step 6). One owner per original address, folded EH included; a
+               funclet section whose pieces stand apart in the original is split, one section per piece.
 
 After the link the executable is checked against the original (headers, imports per DLL, TLS, entry point) and the
 map against the prune; tools/check_inittab.py checks the initialiser tables, tools/launch_probe.py runs it once.
@@ -52,7 +57,7 @@ tools/out/link.json and tools/out/code_islands.json (addresses and names only, g
 objects and everything generated from the image hold the game's bytes: never commit or share them.
 
 usage: python tools/link.py [--step baseline|duplicates|bindings|code|final] [--image <plain exe>]
-           [--objs C:/fnv-toolchain/obj] [--out-dir C:/fnv-toolchain/link] [--pdb] [--no-link]
+           [--objs C:/fnv-toolchain/obj] [--out-dir C:/fnv-toolchain/link] [--pdb] [--no-link] [--no-placeholders]
 """
 import argparse
 import bisect
@@ -87,6 +92,7 @@ GENERATED = re.compile(r'^_fnv_(code|data)_([0-9a-f]{8})$')
 RTTI_RECORDS = ('??_R1', '??_R2', '??_R3', '??_R4')     # base class descriptor, array, hierarchy, object locator
 ORPHAN = '__fnv_unused'         # what an undefined external no relocation uses any more is renamed to
 WEAK_EXTERNAL, SEARCH_ALIAS = 105, 3
+LABEL = 6                       # IMAGE_SYM_CLASS_LABEL: a code label ($LN33) inside a function or funclet
 SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
 SCN_MEM_WRITE = 0x80000000                      # IMAGE_SCN_MEM_WRITE: a writable section
 SCN_ALIGN_MASK, SCN_ALIGN_1 = 0x00F00000, 0x00100000    # IMAGE_SCN_ALIGN_*: the field, and 1-byte alignment
@@ -133,6 +139,8 @@ class Obj:
         self.constants = {}             # (section, offset) -> the original's dword, for a deleted relocation
         self.section_names = {}         # section -> new name (the objects' thread-local sections: after the template)
         self.remove = set()             # sections that leave the image (IMAGE_SCN_LNK_REMOVE: the kept set's rule)
+        self.keys = {}                  # code section -> (.text$<original address>, alignment): Linker.plan_keys
+        self.splits = {}                # code section -> [[start, end, key or None (a dead piece: removed), alignment]]
         self.weak_default = {}          # weak external -> the symbol index its default becomes (Linker.plan_kept_set)
         self.comdat_sym, self.assoc = {}, {}
         for s in self.coff.symbols.values():
@@ -252,7 +260,8 @@ class Obj:
     def edited(self):
         return bool(self.rename or self.undefine or self.promote or self.new_ext or self.redirect or self.drop
                     or self.extra_defs or self.selection or any(self.drop_rel.values()) or self.added
-                    or self.constants or self.section_names or self.remove or self.weak_default)
+                    or self.constants or self.section_names or self.remove or self.weak_default or self.keys
+                    or self.splits)
 
     def write(self, path):
         with open(self.path, 'rb') as f:
@@ -295,6 +304,9 @@ class Obj:
             # discarded they pad nothing (an emptied 8-aligned group moved _tls_end from 0x2c4 to 0x2c8)
             flags = self.coff.sections[sec].flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1
             ed.set_flags(sec, flags | (coff_lib.IMAGE_SCN_LNK_REMOVE if sec in self.remove else 0))
+        for sec, (name, align) in sorted(self.keys.items()):   # kept code only: never a TLS or removed section
+            ed.set_section_name(sec, name)
+            ed.set_alignment(sec, align)
         # link.exe lists a removed section's symbols in the map at section 0 with their offsets for addresses, so
         # that a tool reading the map finds them on the image's first page (0x00400000 + offset: the image base,
         # which start-up code addresses, became "__unwindfunclet$?xlen@Value31@@SAXXZ$0" for the static checks);
@@ -304,6 +316,25 @@ class Obj:
             if s.storage in (2, 3) and s.index not in self.undefine and self.section_of(s.index) in self.remove \
                     and s.name != self.coff.sections[s.section].name:
                 ed.set_value(s.index, REMOVED_VALUE)
+        # last, as it renumbers relocations: one section per piece (Linker.plan_keys). A dead piece leaves the image
+        # as a removed section does (its relocations were deleted above, its symbols lie past the image, an external
+        # definition in it defines nothing); every other piece takes its key
+        for sec, rows in sorted(self.splits.items()):
+            flags = self.coff.sections[sec].flags
+            news = ed.split_section(sec, [lo for lo, hi, key, align in rows[1:]])
+            for (lo, hi, key, align), s in zip(rows, [sec] + news):
+                if key is None:
+                    ed.set_flags(s, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1 | coff_lib.IMAGE_SCN_LNK_REMOVE)
+                else:
+                    ed.set_section_name(s, key)
+                    ed.set_alignment(s, align)
+            for x in self.coff.sections[sec].symbols:
+                row = next((r for r in rows if r[0] <= x.value < r[1]), rows[-1])
+                if row[2] is None and x.storage in (2, 3) and x.name != self.coff.sections[sec].name:
+                    i = ed.moved.get(x.index, x.index)          # (split_section moved it to a new record)
+                    ed.set_value(i, REMOVED_VALUE)
+                    if self.storage_of(x.index) == 2:
+                        ed.rename(i, '%s$fnvrm%d_%d' % (self.name_of(x.index), self.oid, x.index))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         ed.write(path)
 
@@ -1446,6 +1477,45 @@ class Linker:
             self.promoted[key] = name
         return self.promoted[key]
 
+    def code_piece_owner(self, a):
+        """(obj, section, symbol index) of the one owner of a verified code piece at original address a, or None.
+        One owner per address: the original's linker folded identical EH, so one funclet and stub at 0x00eeb0f0 and
+        one FuncInfo at 0x0113f3b0 serve 209 functions, while each unit compiles its own copy, verified at the same
+        address (stage 3b1); the copies leave. The owner is, in this order: a verified piece of a listed function's
+        own section or of its EH (the listed function itself at its own address), then standalone verified code the
+        objects hold where the original has an unlisted piece (an adjustor thunk a verified vftable reaches, a static
+        helper a listed function calls: stage 3b1, the objects' verified sections before islands); among copies the
+        section with the most verified pieces, then the first linked, so that one section owns every piece of a
+        folded span. None inside a listed function, and where the runtime or an import thunk owns the address."""
+        cache = self.__dict__.setdefault('_piece_owner_cache', {})
+        if a not in cache:
+            best = None
+            if not (a in self.sv.lib_code_at or a in self.lib_twin or a in self.sv.thunk_at or self.inside_listed(a)):
+                for i, (obj, secn, si) in enumerate(self.piece_owner.get(a, ())):
+                    parent = obj.assoc.get(secn, secn)
+                    cs = obj.comdat_sym.get(parent)
+                    if cs is None or obj.name_of(cs).endswith('$fnvdup%d' % obj.oid):
+                        continue
+                    if self.code_owner.get(self.def_address(obj, cs) or -1, (None,))[0] is obj:
+                        tier = 2
+                    elif parent == secn and obj.sym(si).value == 0 and self.def_address(obj, cs) is None:
+                        tier = 1        # standalone: a COMDAT section of its own, verified from its start
+                    else:
+                        continue
+                    rank = (tier, len(obj.places.get(secn, ())), -i)
+                    if best is None or rank > best[0]:
+                        best = (rank, (obj, secn, si))
+            cache[a] = best[1] if best else None
+        return cache[a]
+
+    def inside_listed(self, a):
+        """True when original address a lies inside a listed function, past its start."""
+        i = bisect.bisect_right(self.code_starts, a) - 1
+        if i < 0:
+            return False
+        start = self.code_starts[i]
+        return start < a < start + self.code_owner[start][2]
+
     def canon(self, a, code_only=False, dry=False):
         """(name, addend) the link resolves to original address a, or None. dry: name generated code or storage
         without creating it yet (realize() does that for the names a kept section still references)."""
@@ -1464,12 +1534,9 @@ class Linker:
         own = self.code_owner.get(a)
         if own:
             return self.owner_name(own[0], own[1], a), 0
-        for obj, secn, si in self.piece_owner.get(a, ()):    # a verified piece of a live listed function
-            parent = obj.assoc.get(secn, secn)
-            cs = obj.comdat_sym.get(parent)
-            if cs is not None and not obj.name_of(cs).endswith('$fnvdup%d' % obj.oid) and \
-                    self.code_owner.get(self.def_address(obj, cs) or -1, (None,))[0] is obj:
-                return self.owner_name(obj, si, a), 0
+        own = self.code_piece_owner(a)
+        if own:
+            return self.owner_name(own[0], own[2], a), 0
         region = sv.region(a)
         if region == 'text':
             item = sv.scope_item(a)
@@ -1882,8 +1949,8 @@ class Linker:
                 if (secn, start) in seen:
                     continue
                 sec = coff.sections[secn]
-                if end is None:
-                    later = [x.value for x in sec.symbols if x.value > start]
+                if end is None:     # (a label, $LN33 inside a funclet, starts no piece: storage class 6)
+                    later = [x.value for x in sec.symbols if x.value > start and x.storage != LABEL]
                     end = min(later) if later else len(sec.data)
                     if not sec.is_code:     # the image holds this data only up to the next item the original has:
                         i = bisect.bisect_right(self.item_starts, a)   # a longer decomp table must not take the
@@ -1894,6 +1961,11 @@ class Linker:
                     verified = self.piece_matches(sec, start, end, a)
                     if not verified:
                         stats['pieces that differ'] += 1
+                        continue
+                    if sec.is_code and self.ends_inside_an_item(a, end - start):
+                        # a code piece is the original's item only as a whole: a unit's 10-byte atexit destructor
+                        # matched the first 10 bytes of the 26-byte function at 0x00fdcc30 (stage 3b1)
+                        stats['code pieces that end inside the original\'s item there'] += 1
                         continue
                 seen.add((secn, start))
                 obj.places[secn].append((start, end, a, True))
@@ -1920,15 +1992,46 @@ class Linker:
                     if (want and region != want) or (not want and region not in DATA_REGIONS):
                         continue
                     if t.name == tsec.name:     # a section symbol: at is the section's start; place the piece
-                        cuts = sorted({0, len(tsec.data)} | {x.value for x in tsec.symbols})   # holding the addend
+                        cuts = sorted({0, len(tsec.data)} | {x.value for x in tsec.symbols     # holding the addend
+                                                              if x.storage != LABEL})
                         i = bisect.bisect_right(cuts, addend) - 1
                         if 0 <= i < len(cuts) - 1:
                             work.append((t.section, cuts[i], cuts[i + 1], at + cuts[i], False))
                     else:
                         work.append((t.section, t.value, None, at, False))
+            # stage 3b1: in an EH section whose verified pieces stand at one base, a piece no verified table reached
+            # (the unit's FuncInfo differs, so the original's copy replaces it and points at the original's funclets)
+            # is the original's piece at that base where the inventory's item starts there and the bytes match:
+            # hkpworldoperationutil.obj's six funclets of ??1FUN_00c6aca0 at 0x00f30a90, which islands had copied
+            for secn in list(obj.places):
+                sec = coff.sections[secn]
+                bases = {a - s for s, e, a, ok in obj.places[secn]}
+                if not sec.is_code or secn not in obj.assoc or len(bases) != 1:
+                    continue
+                base = next(iter(bases))
+                have = {s for s, e, a, ok in obj.places[secn]}
+                cuts = sorted({0, len(sec.data)} | {x.value for x in sec.symbols if x.value < len(sec.data)
+                                                     and x.storage != LABEL})
+                for lo, hi in zip(cuts, cuts[1:]):
+                    a = base + lo
+                    item = sv.scope_item(a)
+                    if lo in have or not item or item[0] != a or item[2]['cls'] != 'eh' or \
+                            self.ends_inside_an_item(a, hi - lo) or not self.piece_matches(sec, lo, hi, a):
+                        continue
+                    obj.places[secn].append((lo, hi, a, True))
+                    stats['EH pieces placed at their section\'s base by the inventory\'s item'] += 1
+                    at_start = [x for x in sec.symbols if x.value == lo and x.storage in (2, 3)]
+                    if at_start:
+                        self.piece_owner[a].append((obj, secn, max(at_start, key=lambda x: x.storage).index))
             for secn in obj.places:
                 obj.places[secn].sort()
         return stats
+
+    def ends_inside_an_item(self, a, n):
+        """True when n bytes from original address a end strictly inside the inventory's item that holds a (a piece
+        that is only a prefix of the original's code there)."""
+        item = self.sv.scope_item(a)
+        return bool(item) and a + n < item[1]
 
     def vftable_extent(self, a, size):
         """Bytes of the original's vftable at a, at most size: slots run while they hold relocated pointers into
@@ -2154,13 +2257,18 @@ class Linker:
                             # of ios_base::failure and runtime_error, byte for byte the listed 0x00aca390 and
                             # 0x00aca270, came in with its throw info once every listed function was kept)
                             own = self.code_owner.get(a)
-                            copy = obj.coff.sections[obj.section_of(si)].is_code and own is not None and \
-                                (own[0] is not obj or own[1] != si)
+                            is_code = obj.coff.sections[obj.section_of(si)].is_code
+                            copy = is_code and own is not None and (own[0] is not obj or own[1] != si)
+                            if is_code and own is None:     # (and one owner per folded EH piece: code_piece_owner)
+                                po = self.code_piece_owner(a)
+                                copy = po is not None and (po[0] is not obj or po[1] != obj.section_of(si))
                             if obj.site(obj.section_of(si), obj.sym(si).value) == (a, True) and not self.unify(name, a):
                                 if not copy:
                                     stats['bound here'] += 1
                                     continue
-                                stats['a copy of a listed function: bound to the listed function'] += 1
+                                stats['a copy of a listed function or of a folded piece: bound to its owner'] += 1
+                                self.__dict__.setdefault('owner_rebinds', []).append((obj, sec.index, off, p, a, typ,
+                                                                                      None))
                         elif at == a and not self.unify(name, a):
                             if how == 'image' and self.short_of_item(name, a):
                                 obj.redirect[(sec.index, n)] = (obj.ext('_fnv_data_%08x' % a), 0)
@@ -2599,8 +2707,20 @@ class Linker:
         else:
             q = obj.site(t.section, t.value)
             a = (full - field) & 0xffffffff
-        if q == (a + (field if t.name == tsec.name else 0), True):
-            stats['compiler-generated, verified'] += 1
+        at = a + (field if t.name == tsec.name else 0)
+        if q == (at, True):
+            # verified where the original has it; but a piece the original folded with other functions' identical
+            # EH has one owner there (code_piece_owner), and a copy's references go to the owner's piece
+            own = self.code_piece_owner(at) if tsec.is_code else None
+            if own is None or (own[0] is obj and own[1] == t.section):
+                stats['compiler-generated, verified'] += 1
+                return
+            name = self.owner_name(own[0], own[2], at)      # the owner's piece at the same address, same bytes
+            obj.redirect[(sec.index, n)] = (obj.ext(name), -field if t.name == tsec.name else 0)
+            stats['compiler-generated, verified, a copy of the owner there: bound to the owner'] += 1
+            self.rebound[(t.name, name)] += 1
+            # (recorded for the check at the site: the original's field at p reaches at, the owner's address)
+            self.__dict__.setdefault('owner_rebinds', []).append((obj, sec.index, off, p, at, typ, name))
             return
         c = self.canon(a, code_only=tsec.is_code, dry=True)
         if c is None:
@@ -2702,9 +2822,17 @@ class Linker:
 
     def plan_code(self):
         sv = self.sv
+        # (stage 3b1: where a verified piece of an object that owns its address begins inside an inventory item, the
+        # inventory took two functions for one, and an island of that item ends there: 0x00fdd3e0 in 0x00fdd3b0's)
+        cuts = []
+        for a in self.piece_owner:
+            item = sv.scope_item(a)
+            if item and item[0] < a and self.code_piece_owner(a):
+                cuts.append(a)
         self.islands = CodeIslands(sv, lambda v: self.canon(v, code_only=True), self.island_data, self.log,
-                                   extra_items=self.recipe_eh_tails())
+                                   extra_items=self.recipe_eh_tails(), align_of=self.code_alignment, cuts=cuts)
         stats = collections.Counter()
+        stats['inventory items cut where a verified piece of an object begins inside'] = len(cuts)
         for obj in self.objs:                           # the objects' own initialiser registrations go
             for sec in obj.coff.sections[1:]:
                 if sec.name.startswith('.CRT$') and sec.relocs:
@@ -2737,6 +2865,44 @@ class Linker:
 
     def island_data(self, v):
         return self.canon(v)
+
+    IDENTITY = 'kept for identity: nothing references it'
+
+    def identity_islands(self):
+        """Stage 3b1: the original's code that no unit provides gets an island whether anything references it or not:
+        every item of the inventory of a game kind (an unlisted function, an EH piece, an initialiser or atexit
+        destructor) that no listed function, no verified piece of an object (code_piece_owner) and no island holds.
+        Called once the references are known, so that an island something needs keeps that reason: these are the
+        islands kept only for byte identity, the debt's second kind. The runtime's, the import thunks and the
+        third-party code are stage 3b2's. Returns counts by class."""
+        out = collections.Counter()
+        if self.islands is None:
+            return out
+        # what the objects hold: every listed function, and the span of each verified piece that owns its address
+        # (a unit's funclet can hold two of the inventory's items: the byte after a label inside it, $LN33, Ghidra
+        # cut apart)
+        held = [(a, a + size) for a, (obj, si, size) in self.code_owner.items()]
+        for a in self.piece_owner:
+            own = self.code_piece_owner(a)
+            if own:
+                obj, secn, si = own
+                at = obj.sym(si).value
+                held += [(a, a + pe - ps) for ps, pe, x, ok in obj.places[secn] if ps == at][:1]
+        held.sort()
+        starts = [h[0] for h in held]
+
+        def held_by_an_object(s, e):
+            i = bisect.bisect_right(starts, s) - 1
+            return any(held[j][0] <= s and e <= held[j][1] for j in range(max(0, i - 4), i + 1))
+        for s, e, it in self.sv.scope_items:
+            if it['cls'] not in ('unknown', 'eh', 'initializer', 'atexit') or self.sv.region(s) != 'text':
+                continue
+            if s in self.islands.items or self.inside_listed(s) or self.code_piece_owner(s) or held_by_an_object(s, e):
+                continue
+            if self.islands.need(s, self.IDENTITY):
+                out['%s islands kept for identity' % it['cls']] += 1
+                out['%s islands kept for identity, bytes' % it['cls']] += e - s
+        return out
 
     # -- step 4: the kept set ----------------------------------------------------------------------------------------
     def plan_kept_set(self, extra_roots, aliases, library_refs=()):
@@ -2820,6 +2986,20 @@ class Linker:
                     roots.append(((obj.oid, sec.index), 'root: an initialiser table section (.CRT$)'))
         for a, (obj, si, size) in self.code_owner.items():     # every listed function that owns its address
             roots.append(((obj.oid, obj.section_of(si)), 'root: listed function'))
+        # stage 3b1: every other verified code piece that owns its original address stays too (code_piece_owner),
+        # whether anything reaches it or not, as the original holds it: a standalone one is a root, an EH piece of a
+        # kept listed function is live in its section (dead_pieces)
+        self.identity_pieces = collections.defaultdict(set)
+        for a in sorted(self.piece_owner):
+            own = self.code_piece_owner(a)
+            if own is None or (own[0].oid, own[1]) in listed:
+                continue
+            obj, secn, si = own
+            if secn in obj.assoc:
+                self.identity_pieces[(obj.oid, secn)].add(obj.sym(si).value)
+            else:
+                roots.append(((obj.oid, secn), 'root: verified code that owns its original address'))
+                stats['verified standalone code that owns its address: roots'] += 1
 
         # names resolved to another definition: globals.obj's /ALTERNATENAME (A1.4's aliases onto a definition) and
         # the objects' own (#pragma comment(linker, "/alternatename:...")); an object's /include names a root
@@ -3161,6 +3341,218 @@ class Linker:
                         out[base].setdefault(obj.name_of(s.index), hx(a))
         return out
 
+    # -- the keys (milestone 3, stage 3b1) -----------------------------------------------------------------------------
+    def original_code_pieces(self, extra=()):
+        """(starts, spans) of every piece of the original's .text, sorted by start: the recipe's listed functions and
+        EH tails and the inventory's items (runtime sections, islands, import thunks, NVAPI's and DirectInput's code
+        and data), and the extra spans given (the keyed sections: plan_keys). Between them the original holds INT3
+        fill only, each gap shorter than the alignment of the piece after it (docs/milestone3_plan.md, Part 1)."""
+        if getattr(self, '_pieces', None) is None or extra:
+            spans = set(extra)
+            for u in self.units:
+                for x in u['functions'] + u.get('eh_tails', []):
+                    a = int(x['address'], 16)
+                    spans.add((a, a + x['size']))
+            spans |= {(s, e) for s, e, it in self.sv.scope_items if self.sv.region(s) == 'text'}
+            spans = sorted(spans)
+            self._pieces = ([s for s, e in spans], spans)
+        return self._pieces
+
+    def code_alignment(self, a):
+        """The rule of docs/milestone3_plan.md, Part 2 ("Alignment and the INT3 fill"): a code piece at original address
+        a is aligned to the smallest power of two that divides a and exceeds the gap after the original's previous
+        piece, at most 16, so that link.exe puts it where the original has it behind that piece. The previous piece
+        is the latest end at or before a of the pieces that start before it: a piece that spans a is none (a recipe
+        EH tail can cover several funclet sections; plan_keys adds the keyed sections' own spans). None when no piece
+        ends before a. The first piece of .text takes 16 (K, the plain .text before every key, is rounded up to 16,
+        so the rule holds behind it), and so would one after a gap of 16 or more (none in the original)."""
+        starts, spans = self.original_code_pieces()
+        i = bisect.bisect_left(starts, a) - 1
+        if i < 0:
+            return 16
+        prev = max((e for s, e in spans[max(0, i - 63):i + 1] if e <= a), default=None)
+        if prev is None:
+            return None
+        gap = a - prev
+        return next((al for al in (1, 2, 4, 8, 16) if a % al == 0 and al > gap), 16)
+
+    STAGE_3B2 = ('library', 'import-thunk', 'third-party')
+
+    def placeholder_spans(self):
+        """[(start, end, what)] of the original's code that stage 3b2 provides and nothing provides before it: the
+        runtime's sections (the two listed functions the library owns among them), the 11 WSOCK32 import thunks,
+        NVAPI's stubs no island holds and DirectInput's data formats. Each maximal run of such pieces, the fill
+        between them included, becomes one placeholder (code.obj with --placeholders: INT3 of the run's size keyed at
+        its original address), so that the keyed pieces after it keep the one displacement K. None of the
+        original's bytes: a placeholder is the span's address and size, and nothing references it."""
+        islands = set(self.islands.items) if self.islands is not None else set()
+        starts, spans = self.original_code_pieces()
+        what = {}
+        for s, e, it in self.sv.scope_items:
+            if it['cls'] in self.STAGE_3B2 and s not in islands:
+                what[(s, e)] = it['cls'] + ('' if it['cls'] != 'third-party' else ': nvapi'
+                                            if 'nvapi' in it['provider'].lower() else ': ' + it['provider'][:20])
+        for a, name in self.lib_twin.items():       # listed functions the runtime library owns (library_twins)
+            size = next(fn['size'] for u in self.units for fn in u['functions'] if int(fn['address'], 16) == a)
+            what[(a, a + size)] = 'library twin'
+        out = []
+        for s, e in spans:
+            if (s, e) in what:
+                if out and out[-1][3]:
+                    out[-1][1] = max(out[-1][1], e)
+                    out[-1][2].add(what[(s, e)].split(':')[0])
+                    continue
+                out.append([s, e, {what[(s, e)].split(':')[0]}, True])
+            elif out and out[-1][3] and s < out[-1][1]:
+                continue                # (a piece inside the run: the original's inventory and recipe overlap)
+            elif out and out[-1][3]:
+                out[-1][3] = False      # a provided piece ends the run
+        return [(s, e, '+'.join(sorted(w))) for s, e, w, open_ in out]
+
+    def owner_rebind_rows(self):
+        """The references the owner rules rebound (bind_static's folded pieces, the copies rule of plan_bindings),
+        each with its original site and target and whether its piece stayed in the image, for the check at the site
+        (tools/layout_diff.py: the relink's field reaches the owner's address). Addresses and names only."""
+        rows = []
+        for obj, secn, off, p, at, typ, name in getattr(self, 'owner_rebinds', ()):
+            sec = obj.coff.sections[secn]
+            kept = secn not in obj.remove and off not in {sec.relocs[n][0] for n in obj.drop_rel.get(secn, ())}
+            if kept and secn in obj.splits:
+                kept = any(lo <= off < hi and key is not None for lo, hi, key, al in obj.splits[secn])
+            # (a reference from a piece whose own place is not verified has no original site: bound by its target)
+            rows.append(dict(site=hx(p) if p is not None else None, target=hx(at), type='rel32' if typ == REL32 else
+                             'dir32', code=sec.is_code, kept=kept, object=obj.rel, section=sec.name))
+        return rows
+
+    def split_plan(self, obj, sec, stats):
+        """The pieces of a kept associative code section (the EH funclets and handler stub of one parent, cut at its
+        symbols as dead_pieces cuts it) when it cannot be keyed whole: [(start, end, its verified original address,
+        or None for a dead piece, or 'live' for a live piece with no verified place)]. None when it can be keyed
+        whole (one base, every piece verified and live), or has one piece, or when a branch without a relocation
+        would leave its piece (counted: the split would break it). A section is split where the original has its
+        pieces apart (a unit's funclet that compiles to other bytes than the original's, whose island owns that
+        address, between two that match) or where it holds dead pieces (stage 3b1: the unit's copy leaves)."""
+        n = len(sec.data)
+        cuts = sorted({0, n} | {x.value for x in sec.symbols if x.value < n and x.storage != LABEL})
+        live = self.live_piece_starts.get((obj.oid, sec.index))
+        if len(cuts) < 3 or live is None:
+            return None
+        place_at = {(s, e): a for s, e, a, ok in obj.places.get(sec.index, ()) if ok}     # verified, as a whole
+        pieces = []
+        for lo, hi in zip(cuts, cuts[1:]):
+            pieces.append((lo, hi, None if lo not in live else place_at.get((lo, hi), 'live')))
+        if all(isinstance(a, int) for lo, hi, a in pieces) and len({a - lo for lo, hi, a in pieces}) == 1:
+            return None
+        relocated = {off for off, si, typ in sec.relocs}
+        for lo, hi in zip(cuts, cuts[1:]):
+            try:
+                ins = decode(bytes(sec.data), lo, hi)
+            except DecodeError:
+                stats['split refused: a piece does not decode'] += 1
+                return None
+            for i, k, br in ins:
+                if br and i + br[0] not in relocated:
+                    off, size = br
+                    t = i + k + int.from_bytes(sec.data[i + off:i + off + size], 'little', signed=True)
+                    if not lo <= t < hi:
+                        stats['split refused: a branch leaves its piece'] += 1
+                        return None
+        return pieces
+
+    def plan_keys(self):
+        """Stage 3b1 of docs/milestone3_plan.md: every kept code section of the objects is named by its original
+        address, .text$<8 lowercase hex digits>, and aligned by code_alignment. link.exe sorts the contributions of
+        one image section by the name after the $ (plain .text first, then the keys, then .text$x, .text$yc and
+        .text$yd), so the keyed sections come out in the original's order with the original's gaps, wherever their
+        objects stand on the command line (code.obj's islands are keyed the same way, gen_code.py). A section's
+        address is where its offset 0 stands in the original: the base every verified place of it gives
+        (place_sections: a listed function's address; for a section of EH funclets and handler stubs, each placed
+        piece's address minus its offset). A kept section with no place takes a key that sorts after every address,
+        .text$~<n> (the rule for a modified build: a new piece moves nothing before it); one whose places name
+        several bases keeps its compiler's name, which sorts after every key too, until it is split. Returns counts;
+        self.key_rows lists every key (addresses and names only)."""
+        stats = collections.Counter()
+        self.key_rows, self.unkeyed_rows, self.split_rows = [], [], []
+        by_key = collections.defaultdict(list)
+        later = 0
+        keyed = []
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if not sec.flags & coff_lib.IMAGE_SCN_CNT_CODE or sec.flags & SKIP_SECTION or \
+                        sec.index in obj.remove or not len(sec.data):
+                    continue
+                places = obj.places.get(sec.index, ())
+                bases = {a - s for s, e, a, ok in places}
+                sizes = [obj.listed[obj.original_name(x.index)] for x in sec.symbols
+                         if obj.original_name(x.index) in obj.listed and x.value == 0]
+                listed = bool(sizes)
+                kind = ('listed function' if listed else 'EH funclets and handler stubs (.text$x)'
+                        if sec.name.startswith('.text$x') else 'other code at a verified place')
+                if listed and not any(len(sec.data) == size or (len(sec.data) > size and bytes(
+                        sec.data[size:]) == self.prog.read(a + size, len(sec.data) - size)) for a, size in sizes):
+                    # (bytes past the recipe's size that are the original's fill there change nothing:
+                    # UVController::UpdateUVTransform's section is 574 bytes, the recipe's function 573)
+                    # (a modified build: a changed function keeps its key, its original address, and takes the
+                    # compiler's 16, docs/milestone3_plan.md, "The rule for a modified build", 3)
+                    kind = 'listed function of another size than the recipe\'s (changed)'
+                pieces = self.split_plan(obj, sec, stats) if sec.index in obj.assoc else None
+                if pieces:              # one section per piece: each live verified piece at its own address
+                    obj.splits[sec.index] = []
+                    for lo, hi, a in pieces:
+                        row = [lo, hi, None, 1]             # a dead piece: removed (its island owns the address)
+                        if a is None:                       # (restore_dead_pieces may have given them back)
+                            obj.drop_rel[sec.index] |= {n for n, (off, si, typ) in enumerate(sec.relocs)
+                                                        if lo <= off < hi}
+                        if isinstance(a, int):
+                            keyed.append((a, obj, sec, 'EH piece of a split section', row))
+                        elif a == 'live':                   # live, but where the original has it is not known
+                            later += 1
+                            row[2:] = ['.text$~%05d' % later, 16]
+                        what = 'keyed' if isinstance(a, int) else a or 'dead: removed'
+                        stats['split pieces: %s' % what] += 1
+                        stats['split pieces: %s, bytes' % what] += hi - lo
+                        obj.splits[sec.index].append(row)
+                        self.split_rows.append(dict(object=obj.rel, section=sec.index, piece=[lo, hi],
+                                                    address=hx(a) if isinstance(a, int) else a))
+                    stats['split: sections'] += 1
+                    continue
+                if len(bases) != 1:
+                    why = 'several original bases' if bases else 'no original address'
+                    stats['%s: %s, sections' % (why, kind)] += 1
+                    stats['%s: %s, bytes' % (why, kind)] += len(sec.data)
+                    self.unkeyed_rows.append(dict(object=obj.rel, section=sec.index, name=sec.name, bytes=len(sec.data),
+                                                  kind=kind, why=why, bases=sorted(hx(b) for b in bases)[:8]))
+                    if not bases:       # (a modified build's new piece: after every original one)
+                        later += 1
+                        obj.keys[sec.index] = ('.text$~%05d' % later, 16)
+                    continue
+                keyed.append((bases.pop(), obj, sec, kind, None))
+        # the keyed sections' own spans join the original's pieces for the alignment rule: a recipe EH tail can
+        # cover several funclet sections, and only the sections show where each one ends
+        size_of = lambda sec, row: row[1] - row[0] if row else len(sec.data)
+        self.original_code_pieces(extra=[(a, a + size_of(sec, row)) for a, obj, sec, kind, row in keyed] +
+                                  [(s, e) for s, e, m in (self.islands.islands() if self.islands else ())])
+        for base, obj, sec, kind, row in keyed:
+            align = self.code_alignment(base) if 'changed' not in kind else 16
+            if align is None:
+                stats['bases with no original piece ending before them (aligned 16)'] += 1
+                align = 16
+            key = '.text$%08x' % base
+            if row is None:
+                obj.keys[sec.index] = (key, align)
+            else:                       # a piece of a split section (Obj.write splits, then names it)
+                row[2:] = [key, align]
+            by_key[key].append((obj, sec.index))
+            stats['keyed: %s, sections' % kind] += 1
+            stats['keyed: %s, bytes' % kind] += size_of(sec, row)
+            stats['alignment %d' % align] += 1
+            self.key_rows.append((base, align, obj.rel, sec.index, sec.name if row is None else
+                                  '%s +%d' % (sec.name, row[0]), size_of(sec, row), kind))
+        stats['keys that two or more sections carry'] = sum(1 for v in by_key.values() if len(v) > 1)
+        self.key_dups = {k: ['%s #%d' % (o.rel, s) for o, s in v] for k, v in by_key.items() if len(v) > 1}
+        self.key_rows.sort()
+        return stats
+
     def undo_kept_set(self):
         """Give back what plan_kept_set removed and deleted (before deciding again with more roots)."""
         for (oid, secn), (removed, dropped) in self.removed_marks.items():
@@ -3195,6 +3587,7 @@ class Linker:
         parent) and unplaced pieces of plain data sections (a variable the decomp adds that nothing reads) that no
         live relocation reaches, neither inside the object nor by name from anywhere (ext_live)."""
         out, live_sections = {}, set()
+        self.live_piece_starts = {}         # (oid, associative section) -> starts of its live pieces (plan_keys)
         for obj in self.objs:
             coff = obj.coff
             assoc = [s for s in obj.assoc if (obj.oid, s) in reach and s not in obj.drop]
@@ -3206,16 +3599,22 @@ class Linker:
             cuts = {}
             for s in cand:
                 sec = coff.sections[s]
-                cuts[s] = sorted({0, len(sec.data)} | {x.value for x in sec.symbols if x.value < len(sec.data)})
+                cuts[s] = sorted({0, len(sec.data)} | {x.value for x in sec.symbols if x.value < len(sec.data)
+                                                        and x.storage != LABEL})    # (a label starts no piece)
             live = set()                # (section, piece start) reached by a live relocation
             for s in plain:             # placed data exists in the original; a name something uses is live
                 c = cuts[s]
                 for start in c[:-1]:
                     if obj.site(s, start)[0] is not None:
                         live.add((s, start))
+            for s in cand:              # a piece another object reaches by name is live too: an EH piece that owns its
+                c = cuts[s]             # address for the copies of other units (code_piece_owner, promoted)
                 for x in coff.sections[s].symbols:
                     if obj.storage_of(x.index) == 2 and obj.name_of(x.index) in ext_live:
                         live.add((s, c[bisect.bisect_right(c, x.value) - 1]))
+                for start in getattr(self, 'identity_pieces', {}).get((obj.oid, s), ()):
+                    if start in c:      # (a verified piece that owns its original address: plan_kept_set)
+                        live.add((s, start))
             pending = [s for s in range(1, len(coff.sections)) if (obj.oid, s) in reach and s not in cuts
                        and s not in obj.drop]
             done_pieces = set()
@@ -3259,6 +3658,8 @@ class Linker:
                 if ns:
                     out[(obj.oid, s)] = ns
             live_sections.update((obj.oid, s) for s, start in live)
+            for s in assoc:
+                self.live_piece_starts[(obj.oid, s)] = {start for x, start in live if x == s}
         return out, live_sections
 
     def reach_path(self, node, limit=12):
@@ -3374,10 +3775,11 @@ def write_res(img, path):
 MAP_LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
 
 
-def check_exe(exe, mapfile, original, removed, tls_names=None):
+def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=()):
     """What can be checked without running it: the headers and imports against the original's, the entry point,
-    the TLS template against the original's (its bytes, and every name in it at the original's offset), and that no
-    section the kept set removed is in the image (none of its symbols in the map, from its object)."""
+    the TLS template against the original's (its bytes, and every name in it at the original's offset), that no
+    section the kept set removed is in the image (none of its symbols in the map, from its object), and that nothing
+    reaches a placeholder (placeholder_references)."""
     from pe_info import Image, imports, tls
     out = collections.OrderedDict()
     new, old = Image(exe), Image(original)
@@ -3425,6 +3827,7 @@ def check_exe(exe, mapfile, original, removed, tls_names=None):
             off = sorted(n for n, a in placed.items() if symbols[n][0] - lo != a - olo)
             out['tls'].update(names_checked=len(placed), names_at_another_offset=len(off), examples=off[:5])
     out['rva0'] = rva0_references(new, symbols)
+    out['placeholders'] = placeholder_references(new, symbols, placeholders)
     for d in ('LOAD_CONFIG', 'RESOURCE', 'BASERELOC', 'TLS', 'DEBUG'):
         out['directory_' + d.lower()] = bool(new.dir(d)[0])
     # A section the kept set removed (IMAGE_SCN_LNK_REMOVE, relocations deleted) must not be in the image: under
@@ -3440,6 +3843,59 @@ def check_exe(exe, mapfile, original, removed, tls_names=None):
     out['removed_code_in_image'] = len(leaked.get('code', []))
     out['removed_sections_checked'] = dict(sections=len(removed), with_symbols=sum(1 for r in removed if r[2]))
     return out
+
+
+def placeholder_references(img, symbols, placeholders):
+    """Stage 3b1's placeholders (INT3 where stage 3b2's code goes, code.obj's ?fnvph_<address>@@) are never reached: no
+    base relocation's target and no rel32 call or jump target lies inside one. The rel32 fields come from decoding the
+    image's .text from each symbol the map places there to the next (tools/x86_len.py; a base relocation at an
+    instruction boundary is a jump table, where decoding stops, and so does an opcode it does not know)."""
+    from gen_code import placeholder_name
+    from x86_len import decode_one
+    if not placeholders:
+        return dict(placeholders=0, of=0, ok=True)
+    spans = sorted((symbols[placeholder_name(s)][0], symbols[placeholder_name(s)][0] + e - s)
+                   for s, e, what in placeholders if placeholder_name(s) in symbols)
+    starts = [x[0] for x in spans]
+
+    def inside(v):
+        i = bisect.bisect_right(starts, v) - 1
+        return i >= 0 and spans[i][0] <= v < spans[i][1]
+    base = img.base
+    rva, size = img.dir('BASERELOC')
+    end, sites = rva + size, []
+    while rva < end:
+        page, block = struct.unpack_from('<II', img.data, img.off(rva))
+        if block < 8:
+            break
+        sites += [base + page + (e & 0xfff) for e in struct.unpack_from('<%dH' % ((block - 8) // 2), img.data,
+                                                                          img.off(rva) + 8) if e >> 12 == 3]
+        rva += block
+    relocs = ['0x%08x' % s for s in sites if inside(struct.unpack_from('<I', img.data, img.off(s - base))[0])]
+    text = next(s for s in img.sections if s['name'] == '.text')
+    lo, n_text = base + text['rva'], min(text['vsize'], text['rawsize'])
+    raw = img.data[text['rawptr']:text['rawptr'] + n_text]
+    site_set = set(sites)
+    code = sorted({a for a, o in symbols.values() if lo <= a < lo + n_text and not inside(a)})
+    rel, decoded = [], 0
+    for a, b in zip(code, code[1:] + [lo + n_text]):
+        i = a - lo
+        while i < b - lo:
+            if lo + i in site_set:
+                break
+            try:
+                k, br = decode_one(raw, i)
+            except DecodeError:
+                break
+            if br and br[1] == 4:
+                f = i + br[0]
+                if inside(lo + i + k + int.from_bytes(raw[f:f + 4], 'little', signed=True)):
+                    rel.append('0x%08x' % (lo + i))
+            i += k
+            decoded += k
+    return dict(placeholders=len(spans), of=len(placeholders), base_relocations_into=len(relocs), rel32_into=len(rel),
+                bytes_decoded=decoded, examples=(relocs + rel)[:8],
+                ok=len(spans) == len(placeholders) and not relocs and not rel)
 
 
 def rva0_references(img, symbols):
@@ -3567,6 +4023,10 @@ def main():
     ap.add_argument('--no-original-rtti', action='store_true',
                     help="keep the decomp's RTTI hierarchies (to measure them with tools/rtti_classes.py)")
     ap.add_argument('--no-link', action='store_true', help='plan and write the inputs, do not run link.exe')
+    ap.add_argument('--no-placeholders', dest='placeholders', action='store_false',
+                    help='milestone 3, stage 3b1: leave out the INT3 placeholders keyed at the original addresses of the '
+                         'code stage 3b2 provides (the runtime, import thunks, NVAPI\'s stubs, DirectInput\'s data), which '
+                         'keep every keyed piece at its original address plus K (to measure their effect)')
     args = ap.parse_args()
     out_dir = os.path.abspath(args.out_dir)
     if os.path.normcase(out_dir).startswith(os.path.normcase(ROOT)):
@@ -3640,7 +4100,7 @@ def main():
             aliases[WINMAIN] = winmain[0]
         # realize the generated code and storage that kept sections and aliases still name
         result['realized'] = L.realize(referenced | set(aliases.values()))
-        rounds = 0
+        rounds, identity = 0, level < 4
         while True:     # islands point at data and code; generated data points at code only islands provide
             rounds += 1
             if L.islands is not None:
@@ -3650,6 +4110,11 @@ def main():
             gl.code_targets = {}
             gl.build()
             gstats = gl.emit(os.path.join(out_dir, 'globals.obj'))
+            if L.islands is not None and not L.islands.pending and not identity:
+                # once everything that references code has said what it needs: the original's code nothing
+                # references and nothing provides (stage 3b1), then a round more for what those islands need
+                result['identity islands'] = dict(L.identity_islands())
+                identity = True
             if L.islands is None or not L.islands.pending or rounds > 8:
                 break
         compared, relocs, symbols, bad = gl.verify(os.path.join(out_dir, 'globals.obj'))
@@ -3659,7 +4124,8 @@ def main():
                                  relocations=gstats['relocations'], verified_bytes=compared, rounds=rounds)
         generated = [os.path.join(out_dir, 'globals.obj')]
         if L.islands is not None:
-            cstats = L.islands.emit(os.path.join(out_dir, 'code.obj'), getattr(L, 'init_table', None), L.thunks)
+            cstats = L.islands.emit(os.path.join(out_dir, 'code.obj'), getattr(L, 'init_table', None), L.thunks,
+                                    L.placeholder_spans() if args.placeholders else ())
             result['code_islands'] = dict(cstats, refused=len(L.islands.refused), unresolved=len(L.islands.unresolved))
             generated.append(os.path.join(out_dir, 'code.obj'))
         elif L.thunks:      # before the code step, code.obj holds only the runtime-name thunks
@@ -3689,6 +4155,8 @@ def main():
             json.dump(dict(note='tools/link.py: code copied from the owner\'s image into code.obj (debt: each range '
                                 'should become source). Addresses and names only; gitignored.',
                            summary=dict(cstats), islands=L.islands.manifest(),
+                           placeholders=[dict(start=hx(s), end=hx(e), bytes=e - s, what=w)
+                                         for s, e, w in getattr(L.islands, 'placeholders', [])],
                            refused={hx(k): v for k, v in L.islands.refused.items()},
                            unresolved=L.islands.unresolved, thunks=[[n, t[0]] for n, t in L.thunks]), f, indent=1)
     with open(os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'), 'w', encoding='utf-8') as f:
@@ -3730,6 +4198,17 @@ def main():
                                 'tools/layout_diff.py. Addresses and names only; gitignored.',
                            objects=L.places_record(),
                            library_twins={hx(a): n for a, n in sorted(L.lib_twin.items())}), f, indent=0)
+        # 6. the keys: every kept code section named by its original address (milestone 3, stage 3b1)
+        result['keys'] = dict(L.plan_keys())
+        L.log('keys: %s' % result['keys'])
+        with open(os.path.join(ROOT, 'tools', 'out', 'link_keys.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(note='tools/link.py: every kept code section of the objects by its key (.text$<original '
+                                'address>) and alignment, and the kept code sections left without one, for '
+                                'tools/layout_diff.py. Addresses and names only; gitignored.',
+                           keys=[dict(address=hx(a), align=al, object=rel, section=n, name=nm, bytes=size, kind=k)
+                                 for a, al, rel, n, nm, size, k in L.key_rows],
+                           unkeyed=L.unkeyed_rows, splits=L.split_rows, duplicate_keys=L.key_dups,
+                           owner_rebinds=L.owner_rebind_rows()), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
@@ -3799,11 +4278,15 @@ def main():
         if code == 0 and os.path.exists(exe):
             result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image,
                                          [L.removed_info[n] for n in sorted(getattr(L, 'removed_nodes', ()))],
-                                         L.tls_names)
+                                         L.tls_names, getattr(L.islands, 'placeholders', ()))
             if not result['checks']['rva0']['ok']:      # a gate: the image must not be run
                 gate_failed = True
                 L.log('link.py: GATE FAILED: references to RVA 0 outside the runtime\'s own (a name bound to a removed '
                       'definition?): %s' % json.dumps(result['checks']['rva0']))
+            if not result['checks']['placeholders']['ok']:     # a gate too: INT3 where stage 3b2's code goes
+                gate_failed = True
+                L.log('link.py: GATE FAILED: something reaches a placeholder: %s'
+                      % json.dumps(result['checks']['placeholders']))
             listed = [(obj.name_of(si), size, os.path.basename(obj.rel).lower())
                       for a, (obj, si, size) in L.code_owner.items()]
             with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:
