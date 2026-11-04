@@ -84,5 +84,6 @@ this (`docs/image_diff/ghidra.md`, `tools/image_diff/ghidra_run.py`).
   The two-run analysis of the plain image runs 35 analyzers in about 1,150 s on 8 cores. The table of
   `C:\fnv-toolchain\ghidra_relink\analyze_original.log` is the reference.
 - The export starts with `"compiler":"visualstudio:unknown"` and `"analyzed":true` (`analyze_image.ps1` checks both).
-- Counts from the same procedure (W3's export, `C:\fnv-toolchain\ghidra_relink\export\original\meta.tsv`): 79,112
-  functions, 12,491 of them exception funclets.
+- Counts: 79,112 functions, 12,489 of them named `Unwind@`, `Catch@` or `Catch_All@`; 3,269 vftables. The analysis of
+  2026-11-04 (`C:\fnv-toolchain\ghidra_v2`) and W3's (`C:\fnv-toolchain\ghidra_relink\export\original\`) are
+  identical file for file (`docs/ghidra_reanalysis.md`).
