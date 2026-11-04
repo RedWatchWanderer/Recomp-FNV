@@ -53,6 +53,8 @@ is `C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe`. The decomp clone is r
             "unit": "fallout/tes/tesworldspace.cpp", "orig_size": 2184, "relink_addr": "0x...", "relink_size": 68,
             "class": "A", "detail": "one sentence, no byte dumps", "severity": "stop|debt|note"}]}
 `kind` is one of function, island, vftable, descriptor, rtti, static, data, table, string, iat, inittab, tls.
+The keys above are required; extra keys are allowed and the compile step preserves them (for example
+`declared_size`, or `relink_storage` with one of relaid, declared, copy for an item the link lays out).
 Severity: stop = the game would call or read the wrong thing; debt = known, recorded in docs/link.md The debt;
 note = everything else. Addresses as hex strings, sizes in bytes, nothing copied from the original beyond names.
 
