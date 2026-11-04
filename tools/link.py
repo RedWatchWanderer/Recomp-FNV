@@ -398,6 +398,8 @@ class Globals(Generator):
             c = L.canon(v)
             if c is None:
                 continue
+            if LITERAL.match(c[0]):     # (rule 7: the original's bytes, never a literal that starts alike)
+                c = (self.add_storage(v), 0)
             obj.redirect[(secn, n)] = (obj.ext(c[0]), (c[1] - field) & 0xffffffff)
             L.offset_done.add((obj.oid, secn, n))
             L.past_storage_sites.append((obj.rel, hx(a), hx(v), obj.name_of(si), c[0]))
@@ -483,6 +485,8 @@ class Globals(Generator):
             return None
         if L.level >= 1 and v in L.lib_data_at and L.lib_data_at[v].startswith('??_R0'):
             return L.lib_data_at[v], 0      # a runtime class's descriptor: the runtime's (rule 3)
+        if v in L.moved_at:                 # an external COMDAT variable given the original's layout (rule 6)
+            return L.moved_at[v], 0
         if v in L.rtti_copy:            # the original's hierarchy of every placed class (plan_original_rtti)
             return None
         if L.level >= 1 and v == getattr(L, 'type_info_vftable', None):
@@ -559,6 +563,7 @@ class Linker:
                 self.placed_names_at[a].append(name)
         self.rtti_other = {}             # RTTI records whose placement is not the original's -> the one used instead
         self.vft_starts, self.vft_extent_at, self.vft_whole, self.vft_owner = set(), {}, {}, {}   # rule 2
+        self.moved_at = {}               # original address -> the name an external COMDAT variable moved to (rule 6)
         self.tls_template = None         # the original's TLS template [start, end), from its TLS directory
         self.tls_island = None           # ... the part globals.obj provides (plan_tls)
         self.tls_names = {}              # names that resolve into the template -> original address
@@ -875,9 +880,15 @@ class Linker:
             # (rule 2: an alias onto something at a vftable's address that is not a complete copy of it, a literal
             # whose bytes spell the first slot's address among them, follows the vftable's one storage)
             stray = a in self.vft_owner and g.aliases[r['name']] not in self.vft_whole[a]
+            # (rule 7: an alias onto a literal names the original's bytes unless the literal holds them there: the
+            # double the original reads as 256.0 at 0x010231d8 was ?DAT_010231d8@@3NA onto __real@4069000000000000,
+            # 200.0; the writable "CELL:" buffer at 0x011872b4 was an alias onto the string literal "CELL:")
+            lit = LITERAL.match(g.aliases[r['name']]) and not self.literal_holds(g.aliases[r['name']], a)
+            stray = stray or lit
+            self.realiased_literal = getattr(self, 'realiased_literal', 0) + bool(lit)
             if a in self.short_vft or self.inside_vft_run(a) or copied or stray:
                 del g.aliases[r['name']]
-                if stray and self.vft_owner[a] and a not in self.short_vft:
+                if stray and self.vft_owner.get(a) and a not in self.short_vft:
                     g.aliases[r['name']] = self.vft_owner[a]
                 else:
                     g.add_named(r['name'], a)
@@ -1276,6 +1287,8 @@ class Linker:
         if self.tls_island and self.tls_island[0] <= a < self.tls_island[1]:
             # a per-thread variable: its one storage in the original's template (plan_tls)
             return ('_fnv_data_%08x' % a, 0) if dry else (g.add_storage(a), 0)
+        if a in self.moved_at:          # an external COMDAT variable given the original's layout (plan_layout)
+            return self.moved_at[a], 0
         if a in getattr(self, 'vft_owner', ()):     # a vftable: its one storage with the original's extent
             if self.vft_owner[a]:
                 return self.vft_owner[a], 0
@@ -1354,18 +1367,35 @@ class Linker:
         # found the message pool empty (launch 27). The static becomes an external name (renamed if taken) that
         # globals.obj provides at its original address. (Each function-local static is a COMDAT section of its own;
         # a static is private to its object, so no other object's copy of that COMDAT can stand in for it.)
+        # Rule 6 (R9, one storage per writable address): whatever section the decomp gives it, a const static included
+        # (hkp3axissweep.cpp's `static const _sweepBias[4]` for a 32-byte item the original writes: 6 of 9 references
+        # reached an island cut at the declaration's 16 bytes, the other 3 the object's const copy).
         for obj in self.objs:
             for s in list(obj.coff.symbols.values()):
                 if s.storage != 3 or s.section <= 0 or s.aux or s.index in obj.undefine:
                     continue
                 sec = obj.coff.sections[s.section]
                 kind = section_kind(sec)
-                if kind not in ('data', 'bss') or s.name == sec.name or s.name.startswith('$'):
+                if kind not in ('data', 'bss', 'rdata') or s.name == sec.name or s.name.startswith('$') or \
+                        LITERAL.match(s.name):
                     continue
                 a = self.def_address(obj, s.index)
-                if a is None or self.sv.region(a) not in ('data', 'bss') or a in self.lib_data_at:
+                if a is None or a in self.lib_data_at:
                     continue
                 nxt = min([t.value for t in sec.symbols if t.value > s.value] or [len(sec.data or b'')])
+                if self.sv.region(a) in ('rdata', 'const'):
+                    # Rule 7 (R6, read-only bytes): at an address of the original's read-only data a static stays only
+                    # with the original's bytes, as an external does (launch 19). blk_00680000_od.cpp declares
+                    # `static const float NEG_INFINITY_69B = -NI_INFINITY_69B;`, which VC9 initialises at run time
+                    # through the object's own .CRT$XCU entry; the link runs the original's initialiser table and drops
+                    # the objects' registrations, so the static stayed 0.0 and PathBounds read 0.0 where the original
+                    # reads the constant -FLT_MAX (0x01015f5c)
+                    if s.name.startswith(('__', '??_')) or sec.name.startswith('.xdata') or a in self.vft_owner or (
+                            kind != 'bss' and nxt > s.value and self.same_structure(sec, s.value, a, nxt - s.value)):
+                        continue
+                    kind = 'read-only (other bytes than the original\'s, %s in the object)' % kind
+                elif self.sv.region(a) not in ('data', 'bss'):
+                    continue
                 if sec.is_comdat:
                     # the symbol names its COMDAT section and must stay (LNK1143): the object's references to it
                     # are pointed at the name globals.obj provides instead, and the section is left to /OPT:REF
@@ -1395,15 +1425,19 @@ class Linker:
         # threads waited on the old one, never ran the navmesh tasks a cell load waits for, and `coc` hung (launch 54).
         # Every object's references to such a name go to a name globals.obj provides at its original address; the
         # COMDAT definitions stay, unreferenced, for /OPT:REF (an undefined COMDAT symbol gives LNK1143).
+        # (Rule 6: a const COMDAT the original writes too, such as the two template instances' `static const NiPointer
+        # kNull` of NiTObjectArray::Set at 0x012024f0, or a `const char str_011b1f3c[]` buffer; never a literal, which
+        # every unit using the same text shares.)
         moved = {}
         for name, ds in sorted(self.definitions().items()):
-            if name in self.moved_names or name in self.sv.libdefs or name.startswith('??_R'):
+            if name in self.moved_names or name in self.sv.libdefs or name.startswith('??_R') or LITERAL.match(name):
                 continue                # (type descriptors are writable COMDATs too: the RTTI rules own them)
             addrs, ends, fits = set(), set(), True
             for obj, si in ds:
                 s = obj.sym(si)
                 sec = obj.coff.sections[s.section]
-                if not sec.is_comdat or section_kind(sec) not in ('data', 'bss') or s.aux or obj.name_of(si) != name:
+                if not sec.is_comdat or section_kind(sec) not in ('data', 'bss', 'rdata') or s.aux or \
+                        obj.name_of(si) != name:
                     fits = False
                     break
                 a = self.def_address(obj, si)
@@ -1415,7 +1449,21 @@ class Linker:
             if not fits or len(addrs) != 1:
                 continue
             a = addrs.pop()
-            if self.sv.region(a) not in ('data', 'bss') or a in self.lib_data_at:
+            if a in self.lib_data_at:
+                continue
+            if self.sv.region(a) in ('rdata', 'const'):
+                # (rule 7: a COMDAT at an address of the original's read-only data stays only with the original's
+                # bytes in every object's copy: a unit's `const double DAT_010231d8 = 200.0` where the original reads
+                # 256.0; never a vftable, which rule 2 owns)
+                if name.startswith(('__', '??_')) or a in self.vft_owner or all(
+                        section_kind(o.coff.sections[o.sym(i).section]) != 'bss' and self.same_structure(
+                            o.coff.sections[o.sym(i).section], o.sym(i).value, a,
+                            min([t.value for t in o.coff.sections[o.sym(i).section].symbols if t.value > o.sym(i).value]
+                                or [len(o.coff.sections[o.sym(i).section].data or b'')]) - o.sym(i).value)
+                        for o, i in ds):
+                    continue
+                stats['COMDAT constants at read-only addresses with other bytes: the original\'s'] += 1
+            elif self.sv.region(a) not in ('data', 'bss'):
                 continue
             moved[name] = '%s$fnv%08x' % (name, a)
             g.add_named(moved[name], a)
@@ -1438,6 +1486,15 @@ class Linker:
                     if new:
                         obj.redirect[(secn, n)] = (obj.ext(new), tgt[1])
                         stats['references to them, pointed at the original layout'] += 1
+        # (rule 6: nothing else reaches the COMDAT definitions left behind: an A1.4 alias onto one follows the moved
+        # name, as ?DAT_011b1bd0@@3T__m128@@A onto magicQuad had kept the object's copy, and canon() answers the moved
+        # name for its address, which code.obj's copies of atexit destructors bind through, as kNull's had)
+        for k, v in list(g.aliases.items()):
+            if v in moved:
+                g.aliases[k] = moved[v]
+                stats['A1.4 aliases following a moved COMDAT variable'] += 1
+        names = set(moved.values())
+        self.moved_at.update({int(r['address'], 16): r['name'] for r in g.storage if r['name'] in names})
         return stats
 
     def placement_false_ends(self):
@@ -1892,7 +1949,8 @@ class Linker:
                         if res == a and not self.unify(name, a):
                             stats['bound by name'] += 1
                             continue
-                        if res is None and self.trusted(name, a) and not self.vft_stray(name, a):
+                        if res is None and self.trusted(name, a) and not self.vft_stray(name, a) and \
+                                not self.call_elsewhere(name, a, how):
                             stats['trusted by name'] += 1
                             continue
                     c = self.canon(a, code_only=sec.is_code and typ == REL32, dry=True)
@@ -1990,11 +2048,26 @@ class Linker:
         c = self.canon(v, dry=True)
         if c is None:
             return False
+        if LITERAL.match(c[0]):         # (rule 7: never a literal that happens to start alike: the hkp byte table at
+            c = ('_fnv_data_%08x' % v, 0)   # 0x010cb448, indexed as 16 bytes, met an 8-byte double placed there)
         obj.redirect[(sec.index, n)] = (obj.ext(c[0]), (c[1] - field) & 0xffffffff)
         stats['rebound (image, past the storage its name has)'] += 1
         self.rebound[(obj.name_of(si), c[0])] += 1
         self.past_storage_sites.append((obj.rel, hx(a), hx(v), obj.name_of(si), c[0]))
         return True
+
+    def call_elsewhere(self, name, a, how):
+        """Rule 5 (R7, calls and code pointers by original address): at a verified site a call, jump or code pointer
+        whose original target has a storage in the relink binds to it, never to a name trusted to resolve somewhere
+        else. Units name runtime functions for game code and the reverse: HashString calls `_tolower` (libcmt's
+        __tolower, which lowercases every character) where the original calls tolower, so the hash of any string with a
+        lowercase letter or a digit differed; 119 calls went to libcmt's _sprintf_s where the original calls the game's
+        wrapper (0x00406d00), 71 to a decomp `memset` where it calls libcmt's, others to another compile of an inline
+        template (W5, W8). True when the reference must follow the original's target."""
+        if how != 'image' or self.sv.region(a) != 'text':
+            return False
+        c = self.canon(a, code_only=True, dry=True)
+        return c is not None and c[0] != name
 
     def vft_stray(self, name, a):
         """True when a is the start of an original vftable and name does not name a complete copy of it (rule 2)."""
@@ -2302,6 +2375,10 @@ class Linker:
         if ((a - 4) in prog.site_set and self.sv.region(prog.u32(a - 4)) == 'rdata' and first is not None
                 and self.sv.region(first) == 'text'):
             self.fake_vftables.add(a)
+
+    def literal_holds(self, name, a):
+        """The literal an object defines under name holds the original's bytes at a (literal_is_original)."""
+        return any(self.literal_is_original(o, o.sym(i), a) for o, i in (self.defs.get(name) or ())[:1])
 
     def literal_is_original(self, obj, t, a):
         """The literal t of obj holds what the original has at a: the same bytes, in read-only data, no pointer."""
@@ -3042,6 +3119,7 @@ def main():
         'another placement there' if v else "the original's copy" for v in L.rtti_other.values())
     result['placement ends that are not the original\'s'] = len(L.false_ends)
     result['A1.4 aliases at a short vftable, given the original\'s bytes'] = L.realiased
+    result['A1.4 aliases onto a literal of other bytes, given the original\'s (rule 7)'] = getattr(L, 'realiased_literal', 0)
     result['islands and offsets (rule 4)'] = dict(
         references_past_their_storage_bound_by_address=len(getattr(L, 'past_storage_sites', [])),
         island_rounds=getattr(L, 'island_rounds', None), gap_and_table_starts_added_last=getattr(L, 'island_gap_starts', None))
