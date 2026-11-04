@@ -91,9 +91,13 @@ SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
 SCN_MEM_WRITE = 0x80000000                      # IMAGE_SCN_MEM_WRITE: a writable section
 SCN_ALIGN_MASK, SCN_ALIGN_1 = 0x00F00000, 0x00100000    # IMAGE_SCN_ALIGN_*: the field, and 1-byte alignment
 WINMAIN = '_WinMain@16'
+# The original's /OPT: it was linked with /DEBUG and no /OPT (its CodeView record), so link.exe's defaults for /DEBUG,
+# /OPT:NOREF,NOICF: it pruned nothing (every listed function is in it, 2,799 that nothing reaches) and folded nothing
+# (1,101 byte-identical functions at distinct addresses). docs/milestone3_plan.md, Part 2. The kept set is link.py's
+# (plan_kept_set): link.exe keeps every section it is given and only lays them out.
 LINK_OPTIONS = ['/NOLOGO', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS', '/BASE:0x400000', '/FIXED:NO', '/DYNAMICBASE:NO',
                 '/NXCOMPAT:NO', '/LARGEADDRESSAWARE:NO', '/ENTRY:WinMainCRTStartup', '/SAFESEH:NO', '/INCREMENTAL:NO',
-                '/OPT:REF', '/OPT:ICF', '/RELEASE', '/MANIFEST:NO']
+                '/OPT:NOREF', '/OPT:NOICF', '/RELEASE', '/MANIFEST:NO']
 
 
 def kind_of_section(sec):
@@ -2927,7 +2931,7 @@ def main():
     ap.add_argument('--out-dir', default=TOOLCHAIN + '/link')
     ap.add_argument('--report', default=os.path.join(ROOT, 'tools', 'out', 'link.json'))
     ap.add_argument('--manifest', default=os.path.join(ROOT, 'tools', 'out', 'code_islands.json'))
-    ap.add_argument('--pdb', action='store_true', help='also write a PDB (/DEBUG /OPT:REF /OPT:ICF)')
+    ap.add_argument('--pdb', action='store_true', help='also write a PDB (/DEBUG; the /OPT stays NOREF,NOICF)')
     ap.add_argument('--no-original-rtti', action='store_true',
                     help="keep the decomp's RTTI hierarchies (to measure them with tools/rtti_classes.py)")
     ap.add_argument('--no-link', action='store_true', help='plan and write the inputs, do not run link.exe')
