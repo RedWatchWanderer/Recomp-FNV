@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""Milestone 3 (byte-identical relink): how far a relink's layout is from the original's, measured one way for every
+stage of docs/milestone3_plan.md.
+
+Reads your plain image, a relink and its map, the recipe (fnv_decomp/build/units.json), the A1.3 inventory
+(tools/out/out_of_scope.json), the objects' manifest (C:/fnv-toolchain/obj/objs.json) and the link's records
+(code_islands.json, link_globals_map.json). Writes tools/out/layout_diff.json and prints a table. Everything it writes
+is addresses, names, sizes and counts, never a byte of the game; the JSON stays in tools/out/ (gitignored) all the same.
+
+What it measures (one key of the JSON each):
+  headers      the PE header fields and the 16 data directories, original against relink
+  sections     each section's place and size, and its raw bytes compared at the same address with no masking: equal
+               bytes, the equal prefix, the first difference, the longest equal run. These are the acceptance numbers.
+  file         the whole file compared at the same offset, the link's time stamp and checksum (8 bytes) set aside
+  groups       the relink's section groups from its map, and the original's .text groups (.text, .text$x, .text$yc,
+               .text$yd) inferred from the inventory: the original has no map
+  functions    every listed address of the recipe against the relink's address of the listed function's own symbol:
+               at the original address; the displacement; runs of one displacement (blocks laid out right relative to
+               each other); the longest subsequence already in the original's order and the inversions of the order;
+               the first function whose displacement differs from its predecessor's and what the relink places in
+               between; the original group against the relink's
+  islands      code.obj's islands (their _fnv_code_<address> exports) at their original addresses
+  runtime      the runtime library members, the original's against the relink's, and each section's place
+  data         every data symbol with a known original address (globals.obj's names, an object's names through its
+               unit's map, _fnv_data_<address>): at the original address by original section, runs, the first break
+  fill         the original .text's INT3 fill between pieces: alignment of the next piece (16 bytes or less) or a hole
+  relocations  the base relocation sets, both ways, by section
+  imports      the import address table slot by slot (DLL order, function order, slot address)
+  resources    each resource's data address and size, and the resource directory's own layout
+  debug, tls   the debug directory (CodeView record) and the TLS directory
+
+The order measures, defined: placed listed functions are taken in original address order with d = relink address -
+original address. A run is a maximal stretch of consecutive functions with one d (zero for the ones in place). LIS is
+the longest subsequence whose relink addresses rise (functions already in the original's relative order; n - LIS is
+the fewest that must move). Inversions count the pairs in the opposite order (0 when the order is the original's).
+
+usage: python tools/layout_diff.py [--relink C:/fnv-toolchain/link/FalloutNV_relink.exe] [--map <relink>.map]
+           [--image <plain exe>] [--islands tools/out/code_islands.json] [--globals-map tools/out/link_globals_map.json]
+           [--objs C:/fnv-toolchain/obj] [--out tools/out/layout_diff.json] [--label <name>]
+"""
+import argparse
+import bisect
+import collections
+import json
+import os
+import re
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from pe_info import Image, imports, tls as tls_directory, debug as debug_directory   # noqa: E402
+
+TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
+IMAGE = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
+RELINK = TOOLCHAIN + '/link/FalloutNV_relink.exe'
+GROUP_LINE = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+(\S+)\s+(CODE|DATA)\s*$', re.I)
+SYM_LINE = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+(\S+)\s+([0-9a-f]{8})\s+(f\s+)?(i\s+)?(\S+)\s*$', re.I)
+ADDRESS_SUFFIX = re.compile(r'^(.*?\$[A-Za-z]*?)([0-9a-f]{8})$')     # .text$fnv00401460, .rdata$G00fdf1bc
+GENERATED = re.compile(r'^_fnv_(code|data)_([0-9a-f]{8})$')
+HEADER_FIELDS = ('linker_version', 'size_of_code', 'size_of_initialized_data', 'size_of_uninitialized_data',
+                 'entry_point', 'base_of_code', 'base_of_data', 'image_base', 'section_alignment', 'file_alignment',
+                 'os_version', 'image_version', 'subsystem_version', 'size_of_image', 'size_of_headers', 'checksum',
+                 'subsystem', 'dll_characteristics_raw', 'stack_reserve', 'stack_commit', 'heap_reserve',
+                 'heap_commit', 'number_of_directories')
+
+
+def hx(v):
+    return None if v is None else '0x%08x' % v
+
+
+def family(name):
+    """A section group's family: .text$fnv00401460 -> .text$fnv (one row for all the islands)."""
+    m = ADDRESS_SUFFIX.match(name)
+    return m.group(1) if m else name
+
+
+# -- inputs -----------------------------------------------------------------------------------------------------------
+
+def read_map(path, img):
+    """(groups [(start VA, length, name)], symbols [(name, VA, object, static, function)], entry point VA)."""
+    groups, syms, entry = [], [], None
+    static = False
+    with open(path, encoding='latin-1') as f:
+        for line in f:
+            if line.startswith(' Static symbols'):
+                static = True
+                continue
+            if line.startswith('  entry point at'):
+                sec, off = line.split()[-1].split(':')
+                entry = img.base + img.sections[int(sec, 16) - 1]['rva'] + int(off, 16)
+                continue
+            m = GROUP_LINE.match(line)
+            if m:
+                sec = int(m.group(1), 16)
+                if 0 < sec <= len(img.sections):
+                    groups.append((img.base + img.sections[sec - 1]['rva'] + int(m.group(2), 16), int(m.group(3), 16),
+                                   m.group(4)))
+                continue
+            m = SYM_LINE.match(line)
+            if m and int(m.group(1), 16) > 0:
+                syms.append((m.group(3), int(m.group(4), 16), m.group(7), static, bool(m.group(5))))
+    return groups, syms, entry
+
+
+def base_relocations(img):
+    """The VA of every HIGHLOW base relocation."""
+    rva, size = img.dir('BASERELOC')
+    out = set()
+    end = rva + size
+    while rva < end:
+        page, block = struct.unpack_from('<II', img.data, img.off(rva))
+        if block < 8:
+            break
+        o = img.off(rva) + 8
+        for i in range((block - 8) // 2):
+            e, = struct.unpack_from('<H', img.data, o + 2 * i)
+            if e >> 12 == 3:
+                out.add(img.base + page + (e & 0xfff))
+        rva += block
+    return out
+
+
+def resource_tree(img):
+    """[(path, data VA, size, entry VA)] for every resource, and the directory's own extents."""
+    rva, size = img.dir('RESOURCE')
+    out, tables, strings = [], [], []
+    if not rva:
+        return out, dict(size=0)
+
+    def label(ident):
+        if ident & 0x80000000:
+            o = img.off(rva + (ident & 0x7fffffff))
+            n, = struct.unpack_from('<H', img.data, o)
+            strings.append((rva + (ident & 0x7fffffff), 2 + 2 * n))
+            return img.data[o + 2:o + 2 + 2 * n].decode('utf-16-le', errors='replace')
+        return ident
+
+    def walk(table_rva, path):
+        o = img.off(table_rva)
+        nnamed, nid = struct.unpack_from('<HH', img.data, o + 12)
+        tables.append((table_rva, 16 + 8 * (nnamed + nid)))
+        for i in range(nnamed + nid):
+            ident, offset = struct.unpack_from('<II', img.data, o + 16 + 8 * i)
+            p = path + (label(ident),)
+            if offset & 0x80000000:
+                walk(rva + (offset & 0x7fffffff), p)
+            else:
+                data_rva, length, codepage, _ = struct.unpack_from('<IIII', img.data, img.off(rva + offset))
+                out.append((p, img.base + data_rva, length, img.base + rva + offset))
+    walk(rva, ())
+    data = sorted((a, n) for _, a, n, _ in out)
+    entries = sorted(e for _, _, _, e in out)
+    pads = [b - (a + n) for (a, n), (b, _) in zip(data, data[1:])]
+    layout = dict(directory=hx(img.base + rva), directory_size=size, tables=len(tables),
+                  table_bytes=sum(n for _, n in tables), strings=len(strings), string_bytes=sum(n for _, n in strings),
+                  data_entries=len(entries), first_data_entry=hx(entries[0]) if entries else None,
+                  first_data=hx(data[0][0]) if data else None, data_bytes=sum(n for _, n in data),
+                  padding_between_data=sum(pads), end_of_last_data=hx(data[-1][0] + data[-1][1]) if data else None)
+    return out, layout
+
+
+def compare_bytes(a, b):
+    """Equal bytes, the equal prefix, the first difference (index) and the longest equal run of two buffers."""
+    n = min(len(a), len(b))
+    equal = longest = run = run_start = best_start = 0
+    first = None
+    block = 4096
+    for s in range(0, n, block):
+        x, y = a[s:min(s + block, n)], b[s:min(s + block, n)]
+        if x == y:
+            if run == 0:
+                run_start = s
+            run += len(x)
+            equal += len(x)
+            if run > longest:
+                longest, best_start = run, run_start
+            continue
+        for i in range(len(x)):
+            if x[i] == y[i]:
+                if run == 0:
+                    run_start = s + i
+                run += 1
+                equal += 1
+                if run > longest:
+                    longest, best_start = run, run_start
+            else:
+                if first is None:
+                    first = s + i
+                run = 0
+    return dict(compared=n, equal=equal, prefix=first if first is not None else n, first_difference=first,
+                longest_run=longest, longest_run_at=best_start)
+
+
+# -- the order measures -----------------------------------------------------------------------------------------------
+
+def lis_length(values):
+    tails = []
+    for v in values:
+        i = bisect.bisect_left(tails, v)
+        if i == len(tails):
+            tails.append(v)
+        else:
+            tails[i] = v
+    return len(tails)
+
+
+def inversions(values):
+    """Pairs i < j with values[i] > values[j] (a Fenwick tree over the ranks)."""
+    ranks = {v: i + 1 for i, v in enumerate(sorted(set(values)))}
+    tree = [0] * (len(ranks) + 1)
+    count = 0
+    for k, v in enumerate(values):
+        r = ranks[v]
+        seen, i = 0, r
+        while i > 0:
+            seen += tree[i]
+            i -= i & -i
+        count += k - seen
+        i = r
+        while i < len(tree):
+            tree[i] += 1
+            i += i & -i
+    return count
+
+
+def order_measures(rows, label_of, between):
+    """rows: [(original address, relink address or None, size, label)] in original order. The at-address count, the
+    displacement, runs of one displacement, LIS, inversions and the first break."""
+    placed = [r for r in rows if r[1] is not None]
+    deltas = collections.Counter()
+    for a, r, n, _ in placed:
+        d = r - a
+        deltas['0' if d == 0 else ('-' if d < 0 else '+') + ('<4K' if abs(d) < 4096 else '<64K' if abs(d) < 65536
+                                                              else '<1M' if abs(d) < 1 << 20 else '>=1M')] += 1
+    runs = []
+    for a, r, n, lab in placed:
+        d = r - a
+        if runs and runs[-1]['delta'] == d:
+            runs[-1]['n'] += 1
+            runs[-1]['bytes'] += n
+            runs[-1]['end'] = a + n
+        else:
+            runs.append(dict(start=a, end=a + n, delta=d, n=1, bytes=n, first=lab))
+    longest = sorted(runs, key=lambda x: -x['bytes'])[:5]
+    rel = [r for _, r, _, _ in placed]
+    at = sum(1 for a, r, _, _ in placed if a == r)
+    first_off = next((i for i, (a, r, n, lab) in enumerate(rows) if r != a), None)
+    first_break = None
+    if first_off is not None:
+        a, r, n, lab = rows[first_off]
+        first_break = dict(index=first_off, address=hx(a), name=lab, relink=hx(r),
+                           delta=None if r is None else r - a, in_place_before=first_off,
+                           at_its_original_address_in_the_relink=between(a))
+    first_jump = None       # the first change of displacement between two placed neighbours
+    for (a0, r0, n0, l0), (a1, r1, n1, l1) in zip(placed, placed[1:]):
+        if r1 - a1 != r0 - a0:
+            first_jump = dict(after=hx(a0), after_name=l0, at=hx(a1), name=l1, delta_before=r0 - a0,
+                              delta_after=r1 - a1, relink_between=between(r0 + n0, r1) if r1 > r0 else None)
+            break
+    return dict(listed=len(rows), placed=len(placed), not_placed=len(rows) - len(placed), at_original_address=at,
+                at_original_bytes=sum(n for a, r, n, _ in placed if a == r), displacement=dict(sorted(deltas.items())),
+                runs=len(runs), runs_of_2_or_more=sum(1 for x in runs if x['n'] > 1),
+                longest_runs=[dict(start=hx(x['start']), end=hx(x['end']), functions=x['n'], bytes=x['bytes'],
+                                   delta=x['delta'], first=x['first']) for x in longest],
+                lis=lis_length(rel), must_move=len(rel) - lis_length(rel), inversions=inversions(rel),
+                inversion_share=round(inversions(rel) / max(1, len(rel) * (len(rel) - 1) // 2), 4),
+                first_break=first_break, first_displacement_change=first_jump)
+
+
+# -- the comparison ---------------------------------------------------------------------------------------------------
+
+class Layout:
+    def __init__(self, args):
+        self.args = args
+        self.orig, self.new = Image(args.image), Image(args.relink)
+        self.groups, self.syms, self.entry = read_map(args.map, self.new)
+        self.by_name = collections.defaultdict(list)
+        self.at = collections.defaultdict(list)
+        for name, va, obj, static, fn in self.syms:
+            self.by_name[name].append((va, obj, static))
+            self.at[va].append((name, obj))
+        self.at_sorted = sorted(self.at)
+        self.group_starts = sorted((g[0], g[0] + g[1], g[2]) for g in self.groups if g[1])
+        with open(os.path.join(ROOT, 'fnv_decomp', 'build', 'units.json'), encoding='utf-8') as f:
+            self.units = json.load(f)['units']
+        with open(os.path.join(args.objs, 'objs.json'), encoding='utf-8') as f:
+            manifest = json.load(f)['units']
+        self.unit_object = {e['unit']: os.path.basename(e['object']).lower() for e in manifest}
+        with open(args.scope, encoding='utf-8') as f:
+            self.scope = json.load(f)
+        self.islands = self.load(args.islands)
+        self.gmap = self.load(args.globals_map)
+
+    @staticmethod
+    def load(path):
+        if path and os.path.exists(path):
+            with open(path, encoding='utf-8') as f:
+                return json.load(f)
+        return None
+
+    def relink_group(self, va):
+        i = bisect.bisect_right(self.group_starts, (va, 0xffffffff, '')) - 1
+        if i >= 0 and self.group_starts[i][0] <= va < self.group_starts[i][1]:
+            return family(self.group_starts[i][2])
+        return None
+
+    def between(self, lo, hi=None):
+        """What the relink's map has at lo (or in [lo, hi)): a few names with their objects, and the group."""
+        if hi is None:
+            hi = lo + 1
+        i = bisect.bisect_left(self.at_sorted, lo)
+        names = []
+        for va in self.at_sorted[i:i + 4]:
+            if va >= hi:
+                break
+            names += ['%s %s (%s)' % (hx(va), n, o) for n, o in self.at[va][:2]]
+        return dict(group=self.relink_group(lo), names=names[:6])
+
+    def section_of(self, img, va):
+        s = img.section_of(va - img.base)
+        return s['name'] if s else None
+
+    # -- headers and sections -------------------------------------------------------------------------------------
+    def headers(self):
+        o, n = self.orig, self.new
+        fields = {k: dict(original=o.optional_header[k], relink=n.optional_header[k],
+                          equal=o.optional_header[k] == n.optional_header[k]) for k in HEADER_FIELDS}
+        for k in ('sections', 'timestamp', 'characteristics_raw'):
+            fields['file.' + k] = dict(original=o.file_header[k], relink=n.file_header[k],
+                                       equal=o.file_header[k] == n.file_header[k])
+        dirs = []
+        for (name, ra, rs), (_, na, ns) in zip(o.directories, n.directories):
+            dirs.append(dict(name=name, original=[hx(o.base + ra) if ra and name != 'SECURITY' else ra, rs],
+                             relink=[hx(n.base + na) if na and name != 'SECURITY' else na, ns],
+                             original_section=self.section_of(o, o.base + ra) if ra and name != 'SECURITY' else None,
+                             relink_section=self.section_of(n, n.base + na) if na and name != 'SECURITY' else None,
+                             equal=(ra, rs) == (na, ns)))
+        return dict(fields=fields, directories=dirs, map_entry_point=hx(self.entry))
+
+    def sections(self):
+        o, n = self.orig, self.new
+        rows = []
+        names = [s['name'] for s in o.sections] + [s['name'] for s in n.sections if s['name'] not in
+                                                   {x['name'] for x in o.sections}]
+        for name in names:
+            so = next((s for s in o.sections if s['name'] == name), None)
+            sn = next((s for s in n.sections if s['name'] == name), None)
+
+            def desc(img, s):
+                return None if s is None else dict(va=hx(img.base + s['rva']), virtual_size=s['vsize'],
+                                                   raw_size=s['rawsize'], raw_pointer=hx(s['rawptr']),
+                                                   characteristics=hx(s['characteristics']))
+            row = dict(name=name, original=desc(o, so), relink=desc(n, sn))
+            if so and sn:
+                lo = max(so['rva'], sn['rva'])
+                hi = min(so['rva'] + so['rawsize'], sn['rva'] + sn['rawsize'])
+                row['bytes'] = dict(compared=0, equal=0, prefix=0, first_difference=hx(o.base + so['rva']),
+                                    longest_run=0, longest_run_at=None, from_va=None, of_original_raw=so['rawsize'])
+                if hi > lo:
+                    c = compare_bytes(o.data[so['rawptr'] + lo - so['rva']:so['rawptr'] + hi - so['rva']],
+                                      n.data[sn['rawptr'] + lo - sn['rva']:sn['rawptr'] + hi - sn['rva']])
+                    base = o.base + lo
+                    c.update(first_difference=hx(base + c['first_difference']) if c['first_difference'] is not None
+                             else None, longest_run_at=hx(base + c['longest_run_at']), from_va=hx(base),
+                             of_original_raw=so['rawsize'])
+                    row['bytes'] = c
+                row['same_place_and_size'] = (so['rva'], so['vsize'], so['rawsize'], so['rawptr']) == \
+                    (sn['rva'], sn['vsize'], sn['rawsize'], sn['rawptr'])
+            rows.append(row)
+        return rows
+
+    def file(self):
+        a, b = bytearray(self.orig.data), bytearray(self.new.data)
+        for img, buf in ((self.orig, a), (self.new, b)):
+            p, = struct.unpack_from('<I', buf, 0x3c)
+            buf[p + 8:p + 12] = bytes(4)
+            buf[p + 88:p + 92] = bytes(4)
+        c = compare_bytes(bytes(a), bytes(b))
+        c.update(original_bytes=len(a), relink_bytes=len(b), first_difference=hx(c['first_difference']),
+                 longest_run_at=hx(c['longest_run_at']), note='file offsets; time stamp and checksum zeroed')
+        return c
+
+    # -- the original's .text groups ----------------------------------------------------------------------------
+    def text_pieces(self):
+        """[(start, end, kind, label)] of the original .text: listed functions and EH tails, inventory items."""
+        out = []
+        for ui, u in enumerate(self.units):
+            for fn in u['functions']:
+                a = int(fn['address'], 16)
+                out.append((a, a + fn['size'], 'listed', fn['symbol']))
+            for t in u.get('eh_tails', []):
+                a = int(t['address'], 16)
+                out.append((a, a + t['size'], 'eh', 'tail of %s' % u['source']))
+        for it in self.scope['items']:
+            kind = it['cls']
+            if kind == 'library':
+                kind = 'library' + (it.get('section', '.text').replace('.text', '') or '')
+            out.append((int(it['start'], 16), int(it['end'], 16), kind, it['provider']))
+        out.sort()
+        return out
+
+    def original_groups(self, pieces):
+        """The original's .text groups from anchors: EH (.text$x), initialisers (.text$yc), atexit (.text$yd), and the
+        library sections of each name. The rest of .text before .text$x is the plain .text group."""
+        anchors = collections.defaultdict(list)
+        for a, e, kind, _ in pieces:
+            g = {'eh': '.text$x', 'library$x': '.text$x', 'initializer': '.text$yc', 'library$yc': '.text$yc',
+                 'atexit': '.text$yd', 'library$yd': '.text$yd'}.get(kind)
+            if g:
+                anchors[g].append((a, e))
+        text_lo = self.orig.base + self.orig.sections[0]['rva']
+        text_hi = text_lo + self.orig.sections[0]['vsize']
+        # A group holds the objects' contributions, then the libraries': its last anchor (a library section of that
+        # name) ends it, and the next group starts there. Listed functions between two anchors of different groups
+        # (the generated initialisers after the last funclet) belong to the next group.
+        x_lo = min(a for a, e in anchors['.text$x'])
+        x_hi = max(e for a, e in anchors['.text$x'])
+        yc_hi = max(e for a, e in anchors['.text$yc'])
+        bounds = [('.text', text_lo, x_lo), ('.text$x', x_lo, x_hi), ('.text$yc', x_hi, yc_hi),
+                  ('.text$yd', yc_hi, text_hi)]
+        # an anchor outside its own group's bounds would mean the groups interleave: report it
+        stray = collections.Counter()
+        for g, spans in anchors.items():
+            lo, hi = next((b[1], b[2]) for b in bounds if b[0] == g)
+            stray[g] = sum(1 for a, e in spans if not lo <= a < hi)
+        return bounds, dict(stray)
+
+    def original_group(self, bounds, va):
+        for name, lo, hi in bounds:
+            if lo <= va < hi:
+                return name
+        return None
+
+    # -- functions --------------------------------------------------------------------------------------------------
+    def find(self, name, objname, address, other_objects=False):
+        """The relink's address of a listed function's own symbol in its unit's object (link.py renames a second
+        unit's function of the same name <name>$fnv<address>); with other_objects, of the name in any object (a
+        COMDAT link.exe kept from another object that defines the same name)."""
+        for n in (name, '%s$fnv%08x' % (name, address)):
+            for va, obj, static in self.by_name.get(n, ()):
+                if obj.lower() == objname or (other_objects and not static):
+                    return va
+        return None
+
+    def functions(self, bounds):
+        listed = collections.defaultdict(list)
+        for ui, u in enumerate(self.units):
+            for fn in u['functions']:
+                listed[int(fn['address'], 16)].append((ui, fn['symbol'], fn['size']))
+        rows, matrix, other_name, other_object = [], collections.Counter(), 0, 0
+        for a in sorted(listed):
+            va, size, label = None, listed[a][0][2], listed[a][0][1]
+            for other in (False, True):
+                for ui, sym, n in listed[a]:
+                    va = self.find(sym, self.unit_object.get(ui, ''), a, other)
+                    if va is not None:
+                        size, label = n, sym
+                        break
+                if va is not None:
+                    other_object += other
+                    break
+            if va is None and a in self.at:
+                other_name += 1
+            rows.append((a, va, size, label))
+            matrix['%s -> %s' % (self.original_group(bounds, a), self.relink_group(va) if va else 'not placed')] += 1
+        self.listed_vas = {va for a, va, n, lab in rows if va is not None}
+        out = order_measures(rows, None, self.between)
+        out['breaks'] = self.breaks(rows)
+        # folds: one relink address standing for two listed addresses (identical-code folding, or one copy kept for
+        # two listed functions); the original's own are the addresses two units list (one function, two names)
+        shared = collections.defaultdict(list)
+        for a, va, n, lab in rows:
+            if va is not None:
+                shared[va].append(a)
+        folds = {va: v for va, v in shared.items() if len(v) > 1}
+        out['folds'] = dict(relink_addresses_with_two_or_more_listed_addresses=len(folds),
+                            listed_addresses_folded=sum(len(v) for v in folds.values()),
+                            examples=[[hx(va)] + [hx(a) for a in v[:3]] for va, v in sorted(folds.items())[:8]],
+                            original_addresses_listed_by_two_units=sum(1 for v in listed.values() if len(v) > 1))
+        out['placed_through_another_objects_copy_of_the_name'] = other_object
+        out['not_placed_but_some_symbol_at_the_original_address'] = other_name
+        out['groups'] = dict(sorted(matrix.items(), key=lambda kv: -kv[1]))
+        return out
+
+    def islands_measure(self):
+        if not self.islands:
+            return None
+        rows = []
+        for it in self.islands['islands']:
+            a = int(it['start'], 16)
+            name = '_fnv_code_%08x' % a
+            va = next((v for v, obj, st in self.by_name.get(name, ())), None)
+            rows.append((a, va, it['bytes'], name))
+        rows.sort()
+        out = order_measures(rows, None, self.between)
+        out['by_class'] = dict(collections.Counter(it['cls'] for it in self.islands['islands']))
+        return out
+
+    def breaks(self, rows):
+        """Every change of displacement between two placed listed neighbours (original order), by its cause: what the
+        original has between them that the relink lacks, or what the relink has there that the original lacks. The
+        causes, tried in this order: the second is placed before the first (out of order); the original has a listed
+        function there the relink does not place; the original has an inventory item there (an island, a runtime
+        section, an import thunk); the relink has other symbols in between (code the original does not have there);
+        the shift is under 16 bytes with nothing in between (alignment); else other."""
+        starts = [p[0] for p in self.pieces]
+        placed_at = {a for a, va, n, lab in rows if va is not None}
+        causes, shift, examples = collections.Counter(), collections.Counter(), collections.defaultdict(list)
+        placed = [r for r in rows if r[1] is not None]
+        for (a0, r0, n0, l0), (a1, r1, n1, l1) in zip(placed, placed[1:]):
+            d0, d1 = r0 - a0, r1 - a1
+            if d0 == d1:
+                continue
+            i = bisect.bisect_left(starts, a0 + n0)
+            between = []
+            while i < len(self.pieces) and self.pieces[i][0] < a1:
+                p = self.pieces[i]
+                if p[0] >= a0 + n0 and not (p[2] == 'listed' and p[0] in placed_at):
+                    between.append(p)
+                i += 1
+            kinds = {p[2] for p in between}
+            if r1 < r0:
+                cause = 'out of order'
+            elif 'listed' in kinds:
+                cause = 'a listed function the relink does not place is there in the original'
+            elif kinds:
+                cause = 'the original has an item there: ' + ','.join(sorted(kinds))
+            else:
+                j = bisect.bisect_right(self.at_sorted, r0 + n0 - 1)
+                extra = j < len(self.at_sorted) and self.at_sorted[j] < r1
+                if extra:
+                    cause = 'the relink has other symbols in between'
+                elif abs(d1 - d0) < 16:
+                    cause = 'alignment (under 16 bytes, nothing in between)'
+                else:
+                    cause = 'other'
+            causes[cause] += 1
+            shift[cause] += abs(d1 - d0)
+            if len(examples[cause]) < 4:
+                examples[cause].append(dict(after=hx(a0), at=hx(a1), name=l1, delta_change=d1 - d0,
+                                            original_between=['%s..%s %s %s' % (hx(p[0]), hx(p[1]), p[2], p[3][:60])
+                                                              for p in between[:3]],
+                                            relink_between=self.between(r0 + n0, r1)['names'][:3] if r1 > r0 else []))
+        return dict(total=sum(causes.values()), by_cause=dict(causes.most_common()), shift_bytes=dict(shift),
+                    examples=dict(examples))
+
+    def code_attribution(self):
+        """The relink's code groups by what the map names there: a listed function's own symbol, code.obj (islands,
+        thunks, trap), a runtime member, an import thunk, or another symbol of an object (EH funclets in .text$x, and
+        code the original does not have: decomp-only functions, renamed duplicate copies). Each symbol's bytes run to
+        the next symbol of its group (alignment padding counts with the symbol before it)."""
+        syms = sorted((va, name, obj) for name, va, obj, static, fn in self.syms
+                      if (self.relink_group(va) or '').startswith('.text'))
+        out = collections.defaultdict(collections.Counter)
+        examples = collections.defaultdict(list)
+        ends = {}
+        for va, end, name in self.group_starts:
+            if name.startswith('.text'):
+                ends[(va, end)] = family(name)
+        bounds = sorted(ends)
+        for i, (va, name, obj) in enumerate(syms):
+            j = bisect.bisect_right(bounds, (va, 0xffffffff)) - 1
+            gend = bounds[j][1] if j >= 0 else va
+            nxt = syms[i + 1][0] if i + 1 < len(syms) else gend
+            size = max(0, min(nxt, gend) - va)
+            g = self.relink_group(va)
+            o = obj.lower()
+            if va in self.listed_vas:
+                cls = 'listed function'
+            elif o == 'code.obj':
+                cls = 'code.obj'
+            elif ':' in o and o.split(':')[0] in ('libcmt', 'libcpmt', 'oldnames'):
+                cls = 'runtime'
+            elif ':' in o:
+                cls = 'import thunk'
+            elif '$fnvdup' in name:
+                cls = 'object: a renamed duplicate copy'
+            else:
+                cls = 'object: another symbol'
+            out[g][cls] += size
+            if cls == 'object: another symbol' and len(examples[g]) < 5 and size >= 16:
+                examples[g].append('%s %s (%s) %d' % (hx(va), name, obj, size))
+        return dict(bytes={g: dict(c) for g, c in out.items()}, examples=dict(examples),
+                    totals={cls: sum(c[cls] for c in out.values()) for cls in
+                            sorted({k for c in out.values() for k in c})})
+
+    # -- runtime ----------------------------------------------------------------------------------------------------
+    def runtime(self):
+        """The original's members are those with code in its .text (the inventory places code only); the relink's are
+        compared the same way, members with code in a .text group, and the members with data only are counted."""
+        original = {m['member'].lower(): m for m in self.scope['library_members']}
+        relink, data_only = collections.defaultdict(list), collections.defaultdict(list)
+        for name, va, obj, static, fn in self.syms:
+            if ':' in obj and obj.split(':')[0].lower() in ('libcmt', 'libcpmt', 'oldnames'):
+                lib, member = obj.split(':', 1)
+                key = '%s.lib(%s)' % (lib.lower(), member.lower())
+                ((relink if (self.relink_group(va) or '').startswith('.text') else data_only)[key]).append(va)
+        data_only = {k: v for k, v in data_only.items() if k not in relink}
+        rows = []
+
+        def member_of(obj):
+            """libcmt:crt0dat.obj -> libcmt.lib(crt0dat.obj); a member linked as an object (crt0dat.obj) -> its name."""
+            if ':' in obj:
+                return '%s.lib(%s)' % tuple(x.lower() for x in obj.split(':', 1))
+            return obj.lower()
+        for it in self.scope['items']:
+            if it['cls'] != 'library':
+                continue
+            member = it['provider'].lower()
+            base = member.split('(', 1)[1].rstrip(')')
+            vas = [va for n in it['names'] for va, obj, st in self.by_name.get(n, ())
+                   if member_of(obj) in (member, base)]
+            rows.append((int(it['start'], 16), min(vas) if vas else None, int(it['end'], 16) - int(it['start'], 16),
+                         '%s %s' % (it['provider'], (it['names'] or ['?'])[0])))
+        rows.sort()
+        out = order_measures(rows, None, self.between)
+        extracted = {m for m in original if m.split('(', 1)[1].rstrip(')') in
+                     {obj.lower() for name, va, obj, static, fn in self.syms if ':' not in obj}}
+        out['original_members_linked_as_objects'] = len(extracted)
+        lo = min(int(r[0], 16) for m in original.values() for r in [m['ranges'].get('.text')] if r)
+        hi = max(int(r[1], 16) for m in original.values() for r in [m['ranges'].get('.text')] if r)
+        text_vas = [va for vas in relink.values() for va in vas if self.relink_group(va) == '.text']
+        out.update(members_original=len(original), members_relink=len(relink),
+                   only_original=sorted(set(original) - set(relink)), only_relink=sorted(set(relink) - set(original)),
+                   members_relink_with_data_only=sorted(data_only),
+                   original_text_span=[hx(lo), hx(hi)],
+                   relink_text_span=[hx(min(text_vas)), hx(max(text_vas))] if text_vas else None)
+        return out
+
+    # -- data -------------------------------------------------------------------------------------------------------
+    def data(self):
+        unit_maps = collections.defaultdict(dict)
+        for ui, u in enumerate(self.units):
+            unit_maps[self.unit_object.get(ui, '')].update({k: int(v, 16) for k, v in u['symbols'].items()})
+        gsyms = (self.gmap or {}).get('symbols', {})
+        data_sections = {s['name'] for s in self.orig.sections if not s['characteristics'] & 0x20}
+        rows = collections.defaultdict(list)
+        unknown = collections.Counter()
+        seen = set()
+        for name, va, obj, static, fn in self.syms:
+            if fn or self.section_of(self.new, va) in (None, '.text'):
+                continue
+            ol = obj.lower()
+            a = None
+            m = GENERATED.match(name)
+            if m:
+                a = int(m.group(2), 16)
+            elif ol == 'globals.obj' and name in gsyms:
+                a = int(gsyms[name]['address'], 16)
+            elif ol in unit_maps and name in unit_maps[ol]:
+                a = unit_maps[ol][name]
+            if a is None:
+                unknown[self.section_of(self.new, va)] += 1
+                continue
+            sec = self.section_of(self.orig, a)
+            if sec not in data_sections or (a, name) in seen:
+                continue
+            seen.add((a, name))
+            rows[sec].append((a, va, 0, '%s (%s)' % (name, obj)))
+        out = {}
+        for sec, rs in sorted(rows.items()):
+            rs.sort()
+            # one row per original address: the first name the relink places there
+            one = []
+            for r in rs:
+                if one and one[-1][0] == r[0]:
+                    continue
+                one.append(r)
+            sized = [(a, va, (one[i + 1][0] - a) if i + 1 < len(one) else 0, lab) for i, (a, va, _, lab) in enumerate(one)]
+            m = order_measures(sized, None, self.between)
+            m.pop('at_original_bytes')
+            out[sec] = m
+        out['symbols_without_a_known_original_address'] = dict(unknown)
+        if self.gmap:
+            spans = collections.Counter()
+            for isl in self.gmap['islands']:
+                spans[isl['kind']] += int(isl['end'], 16) - int(isl['start'], 16)
+            out['globals_obj_islands'] = dict(islands=len(self.gmap['islands']), bytes_by_kind=dict(spans))
+        return out
+
+    # -- fill -------------------------------------------------------------------------------------------------------
+    def fill(self, pieces):
+        merged = []
+        for a, e, kind, lab in pieces:
+            if merged and a <= merged[-1][1]:
+                if e > merged[-1][1]:
+                    merged[-1][1] = e
+                continue
+            merged.append([a, e, kind])
+        classes = collections.Counter()
+        count = collections.Counter()
+        holes = []
+        for (a0, e0, k0), (a1, e1, k1) in zip(merged, merged[1:]):
+            gap = a1 - e0
+            if gap <= 0:
+                continue
+            align = 16
+            while align > 1 and a1 % align:
+                align //= 2
+            if gap < align:
+                cls = 'alignment of the next piece to %d' % align
+            else:
+                cls = 'hole (more than the next piece\'s alignment)'
+                holes.append((gap, e0, a1, k1))
+            classes[cls] += gap
+            count[cls] += 1
+        holes.sort(reverse=True)
+        return dict(fill_bytes=sum(classes.values()), inventory_int3_fill=self.scope['summary']['int3_fill_bytes'],
+                    by_class=dict(classes), gaps_by_class=dict(count), holes=len(holes),
+                    hole_bytes=sum(h[0] for h in holes),
+                    largest_holes=[dict(bytes=g, start=hx(s), end=hx(e), next=k) for g, s, e, k in holes[:12]])
+
+    # -- relocations, imports, resources ----------------------------------------------------------------------------
+    def relocations(self):
+        a, b = base_relocations(self.orig), base_relocations(self.new)
+        by = collections.defaultdict(collections.Counter)
+        for va in a:
+            by[self.section_of(self.orig, va)]['original'] += 1
+            by[self.section_of(self.orig, va)]['both' if va in b else 'only original'] += 1
+        for va in b - a:
+            by[self.section_of(self.new, va)]['only relink'] += 1
+        return dict(original=len(a), relink=len(b), both=len(a & b), only_original=len(a - b), only_relink=len(b - a),
+                    by_section={k: dict(v) for k, v in sorted(by.items(), key=lambda kv: str(kv[0]))})
+
+    def imports(self):
+        def slots(img):
+            out = collections.OrderedDict()
+            for d in imports(img):
+                for x in d['functions']:
+                    out[int(x['iat'], 16)] = (d['dll'].lower(), x.get('name') or '#%d' % x['ordinal'])
+            return out
+        a, b = slots(self.orig), slots(self.new)
+        fa = collections.Counter(v for v in a.values())
+        fb = collections.Counter(v for v in b.values())
+        ia, ib = (min(x) if x else 0 for x in (a, b))
+        rel_b = {k - ib: v for k, v in b.items()}
+        return dict(original=len(a), relink=len(b), same_slot=sum(1 for k, v in a.items() if b.get(k) == v),
+                    same_slot_from_the_iat_start=sum(1 for k, v in a.items() if rel_b.get(k - ia) == v),
+                    dll_order_original=list(collections.OrderedDict.fromkeys(v[0] for v in a.values())),
+                    dll_order_relink=list(collections.OrderedDict.fromkeys(v[0] for v in b.values())),
+                    only_original=sorted('%s!%s' % k for k in fa if k not in fb),
+                    only_relink=sorted('%s!%s' % k for k in fb if k not in fa),
+                    first_iat=[hx(min(a)) if a else None, hx(min(b)) if b else None],
+                    import_directory=[hx(self.orig.base + self.orig.dir('IMPORT')[0]),
+                                      hx(self.new.base + self.new.dir('IMPORT')[0])])
+
+    def resources(self):
+        ra, la = resource_tree(self.orig)
+        rb, lb = resource_tree(self.new)
+        bpath = {p: (va, n) for p, va, n, e in rb}
+        rows = []
+        for p, va, n, e in ra:
+            other = bpath.get(p)
+            rows.append(dict(resource='/'.join(map(str, p)), original=[hx(va), n],
+                             relink=[hx(other[0]), other[1]] if other else None,
+                             same_size=bool(other and other[1] == n),
+                             same_offset=bool(other and other[0] - lb_base(self.new) == va - lb_base(self.orig))))
+        return dict(original=la, relink=lb, resources=len(ra), resources_relink=len(rb),
+                    same_size=sum(r['same_size'] for r in rows), same_offset_in_rsrc=sum(r['same_offset'] for r in rows),
+                    rows=rows)
+
+    def run(self):
+        pieces = self.pieces = self.text_pieces()
+        bounds, stray = self.original_groups(pieces)
+        groups = collections.OrderedDict()
+        for va, n, name in sorted(self.groups):
+            f = family(name)
+            g = groups.setdefault(f, dict(start=va, end=va + n, sections=0, bytes=0))
+            g['end'] = max(g['end'], va + n)
+            g['sections'] += 1
+            g['bytes'] += n
+        out = collections.OrderedDict(
+            label=self.args.label, relink=self.args.relink, headers=self.headers(), sections=self.sections(),
+            file=self.file(),
+            groups=dict(relink=[dict(name=k, start=hx(v['start']), end=hx(v['end']), sections=v['sections'],
+                                     bytes=v['bytes']) for k, v in groups.items()],
+                        original_text=[dict(name=n, start=hx(lo), end=hx(hi), bytes=hi - lo) for n, lo, hi in bounds],
+                        original_anchors_outside_their_group=stray),
+            functions=self.functions(bounds), code=self.code_attribution(), islands=self.islands_measure(),
+            runtime=self.runtime(),
+            data=self.data(), fill=self.fill(pieces), relocations=self.relocations(), imports=self.imports(),
+            resources=self.resources(),
+            debug=dict(original=debug_directory(self.orig), relink=debug_directory(self.new)),
+            tls=dict(original=tls_directory(self.orig), relink=tls_directory(self.new)))
+        return out
+
+
+def lb_base(img):
+    return img.base + img.dir('RESOURCE')[0]
+
+
+def summary(r):
+    """The table printed after every measurement (and the plan's per-stage numbers)."""
+    lines = []
+    lines.append('%-10s %10s %10s %10s | %10s %10s %10s | %s' % ('section', 'orig va', 'vsize', 'raw', 'relink va',
+                                                              'vsize', 'raw', 'raw bytes equal at the same address'))
+    for s in r['sections']:
+        o, n, b = s['original'], s['relink'], s.get('bytes')
+        lines.append('%-10s %10s %10s %10s | %10s %10s %10s | %s' % (
+            s['name'], o['va'] if o else '-', o['virtual_size'] if o else '-', o['raw_size'] if o else '-',
+            n['va'] if n else '-', n['virtual_size'] if n else '-', n['raw_size'] if n else '-',
+            ('%d of %d, prefix %d, longest run %d at %s' % (b['equal'], b['compared'], b['prefix'], b['longest_run'],
+                                                          b['longest_run_at'])) if b else '-'))
+    f = r['file']
+    lines.append('file: %d of %d bytes equal at the same offset (relink %d bytes), equal prefix %d, first difference '
+                 'at offset %s' % (f['equal'], f['original_bytes'], f['relink_bytes'], f['prefix'],
+                                    f['first_difference']))
+    fn = r['functions']
+    lines.append('listed functions: %d addresses, %d placed by their own symbol, %d at the original address (%d bytes); '
+                 '%d runs of one displacement (%d of 2+), longest %d functions / %d bytes; LIS %d (must move %d); '
+                 'inversions %d (%.4f of pairs)' % (
+                     fn['listed'], fn['placed'], fn['at_original_address'], fn['at_original_bytes'], fn['runs'],
+                     fn['runs_of_2_or_more'], fn['longest_runs'][0]['functions'] if fn['longest_runs'] else 0,
+                     fn['longest_runs'][0]['bytes'] if fn['longest_runs'] else 0, fn['lis'], fn['must_move'],
+                     fn['inversions'], fn['inversion_share']))
+    if fn['first_break']:
+        b = fn['first_break']
+        lines.append('  first function not in place: %s %s (relink %s), %d in place before it; the relink has there: %s'
+                     % (b['address'], b['name'], b['relink'], b['in_place_before'],
+                        b['at_its_original_address_in_the_relink']))
+    lines.append('  displacement changes by cause: %s' % fn['breaks']['by_cause'])
+    lines.append('  original group -> relink group: %s' % fn['groups'])
+    lines.append('  folds: %d relink addresses carry %d listed addresses (the recipe lists %d addresses twice); %d placed '
+                 'through another object\'s copy of the name' % (
+                     fn['folds']['relink_addresses_with_two_or_more_listed_addresses'],
+                     fn['folds']['listed_addresses_folded'], fn['folds']['original_addresses_listed_by_two_units'],
+                     fn['placed_through_another_objects_copy_of_the_name']))
+    lines.append('relink code by what the map names (bytes): %s' % r['code']['totals'])
+    i = r['islands']
+    if i:
+        lines.append('code islands: %d, %d placed, %d at the original address' % (i['listed'], i['placed'],
+                                                                                 i['at_original_address']))
+    rt = r['runtime']
+    lines.append('runtime: members %d original, %d relink (only original %d, only relink %d); sections %d, %d at the '
+                 'original address; .text span original %s, relink %s' % (
+                     rt['members_original'], rt['members_relink'], len(rt['only_original']), len(rt['only_relink']),
+                     rt['listed'], rt['at_original_address'], rt['original_text_span'], rt['relink_text_span']))
+    for sec, d in r['data'].items():
+        if isinstance(d, dict) and 'listed' in d:
+            lines.append('data %-7s %6d addresses with a known name, %6d at the original address, %5d runs, LIS %d, '
+                         'inversions %d' % (sec, d['listed'], d['at_original_address'], d['runs'], d['lis'],
+                                            d['inversions']))
+    fl = r['fill']
+    lines.append('fill: %d bytes between pieces of the original .text (inventory INT3 fill %d): %s; %d holes, %d bytes'
+                 % (fl['fill_bytes'], fl['inventory_int3_fill'], fl['by_class'], fl['holes'], fl['hole_bytes']))
+    rl = r['relocations']
+    lines.append('base relocations: original %d, relink %d, at the same address %d (only original %d, only relink %d)'
+                 % (rl['original'], rl['relink'], rl['both'], rl['only_original'], rl['only_relink']))
+    im = r['imports']
+    lines.append('imports: %d slots original, %d relink, %d the same import at the same slot (%d counted from the IAT '
+                 'start); missing %s; extra %s' % (im['original'], im['relink'], im['same_slot'],
+                                                   im['same_slot_from_the_iat_start'], im['only_original'],
+                                                   im['only_relink']))
+    lines.append('  DLL order: original %s; relink %s' % (','.join(d.split('.')[0] for d in im['dll_order_original']),
+                                                          ','.join(d.split('.')[0] for d in im['dll_order_relink'])))
+    lines.append('runtime order: %d runs, LIS %d of %d placed sections, inversions %d' % (
+        rt['runs'], rt['lis'], rt['placed'], rt['inversions']))
+    rs = r['resources']
+    lines.append('resources: %d, %d of the same size, %d at the same offset in .rsrc; directory: original %s, relink %s'
+                 % (rs['resources'], rs['same_size'], rs['same_offset_in_rsrc'],
+                    {k: rs['original'][k] for k in ('table_bytes', 'string_bytes', 'first_data', 'data_bytes',
+                                                     'padding_between_data')},
+                    {k: rs['relink'][k] for k in ('table_bytes', 'string_bytes', 'first_data', 'data_bytes',
+                                                   'padding_between_data')}))
+    lines.append('debug directory: original %d entries, relink %d' % (len(r['debug']['original']),
+                                                                     len(r['debug']['relink'])))
+    return '\n'.join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--image', default=IMAGE)
+    ap.add_argument('--relink', default=RELINK)
+    ap.add_argument('--map', help='the relink\'s map (default: next to the relink)')
+    ap.add_argument('--scope', default=os.path.join(ROOT, 'tools', 'out', 'out_of_scope.json'))
+    ap.add_argument('--islands', default=os.path.join(ROOT, 'tools', 'out', 'code_islands.json'))
+    ap.add_argument('--globals-map', default=os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'))
+    ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
+    ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'layout_diff.json'))
+    ap.add_argument('--label', default=None)
+    args = ap.parse_args()
+    args.map = args.map or os.path.splitext(args.relink)[0] + '.map'
+    r = Layout(args).run()
+    os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(r, f, indent=1)
+    print(summary(r))
+    print('wrote', args.out)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
