@@ -332,7 +332,25 @@ def put_back(folder, before, source, keep, skip=()):
             os.rmdir(os.path.join(folder, d))
         except OSError:
             pass
-    return restored, moved, tree(folder, skip) == [files0, sorted(dirs0)]
+    now = tree(folder, skip)
+    if now != [files0, sorted(dirs0)]:              # a sync client (Steam Auto-Cloud's exit sync, OneDrive) can show a
+        print('  %s differs from its digests: %s; listing it again in 2 s' % (folder, differences(now, before)))
+        time.sleep(2)                               # passing state: one more look before calling it changed
+        now = tree(folder, skip)
+    return restored, moved, now == [files0, sorted(dirs0)]
+
+
+def differences(now, before):
+    """What a listing (of tree) shows that the digests of before do not, by name, for the log."""
+    (files1, dirs1), (files0, dirs0) = now, before
+    out = []
+    for rel in sorted(set(files0) | set(files1)):
+        a, b = files0.get(rel), files1.get(rel)
+        if a != b:
+            out.append('%s %s' % (rel, 'new' if a is None else 'gone' if b is None else 'other ' + '/'.join(
+                n for n, x, y in zip(('size', 'time', 'attributes', 'hash'), a, b) if x != y)))
+    out += ['folder %s %s' % (d, 'new' if d in dirs1 else 'gone') for d in sorted(set(dirs0) ^ set(dirs1))]
+    return ', '.join(out[:10]) + (' and %d more' % (len(out) - 10) if len(out) > 10 else '') if out else 'no entry'
 
 
 class OwnerFiles:

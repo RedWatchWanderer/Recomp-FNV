@@ -133,7 +133,8 @@ buffer (6), lock owners, the C runtime's times and handles. 0.29 % of the fields
 ## Stage 2: original against relink
 
 An item differs when a field is stable over every run of the original, stable over every run of the relink, and
-different between them.
+different between them. The mask union and the third (at p1 also a fourth) original run were applied: a field is
+masked when either program's runs vary there, and what only the extra original runs caught is counted apart below.
 
 | point | runs (original, relink) | items compared | fields | masked by the original's runs | of them only by a 3rd/4th run | varying in the relink only | items differing | fields differing |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -314,19 +315,78 @@ original's runs' range widened by its own spread.
 | your autosave (`autosave.fos`, the only one of your saves with exactly the ten installed plugins: level 1, Doc Mitchell's house) loaded and saved at once | 1,770,702 / 1,770,517 / 1,770,873 bytes; 3,893 change forms; 7,545 | 1,777,764 / 1,778,092 bytes; 4,283 change forms; 7,935 |
 
 Header (version 48, form version 27, 512x288, level, location), the ten plugins and every global-data table agree.
-What differs (21 class E items, keyed `fos:<run>:<element>`): **the relink marks base forms as changed that the
-original does not.** Matching the records by form ID: the round trip of your autosave keeps all 3,893 of the
-original's records and adds **390**, every one of change-form type 0 with only change flag 0x1 (the form's flags) and
-a 5-byte payload holding flags 0x9, and the form ID array grows by the same 390. In the Goodsprings save type 0 grows
-from 205 to **2,271** records: 2,047 new ones carry only change flag 0x1 with form flags 0x9 (1,870) or 0x8009 (195),
-2,661 of the 2,966 new records name forms of `FalloutNV.esm`, and the form ID array grows by 2,040. (Matched the same
-way, the original's two Goodsprings saves differ by about 300 references moved by physics, all type 1.) Smaller: type
-0 records with flag 28 (102 against 47), type 2 with flag 0 (3 against 7). Milestone 2 read the relink's 8,477 form IDs
-against the original's 5,830 (launches 66 and 69) as two walks touching different parts of the town; with no walking
-at all the gap stays, so it is this. The format stays the original's (the original loads the relink's saves, launch
-71), but every relink save carries them, and some code of the relink marks a form's flags as changed where the
-original's does not: the next thing to watch (a write watchpoint on the change flags of one such form, `Caps001`
-0x0000000f is among them, armed at its lookup).
+What differs (21 class E items, keyed `fos:<run>:<element>`): **the relink records flag changes of placed references
+that the original does not.** Matching the records by form ID (a record's 3-byte reference is a 1-based index into
+the save's form ID array; matched against `FalloutNV.esm`, change-form type 0 holds placed objects, 1 placed NPCs, 2
+placed creatures, 7 cells, 8 dialogue responses): the round trip of your autosave keeps all 3,893 of the original's
+records and adds **390**, the same 390 in all four relink round trips and none of them in your autosave, every one a
+placed reference (`REFR`) of `FalloutNV.esm`, type 0 with only change flag 0x1 (the form's flags) and a 5-byte payload
+holding flags 0x9; the form ID array grows by the same 390. In the Goodsprings save type 0 grows from 205 to **2,271**
+records: 2,071 new records, all of `FalloutNV.esm`, nearly all type 0 with only change flag 0x1 and form flags 0x9
+(1,865 to 1,867) or 0x8009 (201), 6 of the original's records missing, and the form ID array grows by 2,040. (Matched
+the same way, the original's two Goodsprings saves differ by 4 and 2 records.) Smaller: type 0 records with flag 28
+(102 against 47), type 2 with flag 0 (3 against 7). Milestone 2 read the relink's 8,477 form IDs against the
+original's 5,830 (launches 66 and 69) as two walks touching different parts of the town; with no walking at all the
+gap stays, so it is this. The format stays the original's (the original loads the relink's saves, launch 71), but
+every relink save carries them; where the two programs part is traced in the next section.
+
+## Where the changed forms part (follow-up: seven runs, no fix)
+
+Two questions: where the relink and the original part for the extra records, and whether `hkpBvTreeStreamAgent`'s
+deleting destructor, which stores a 4-slot static vftable, runs at all.
+
+One of the 390, `0x00103e19` (a placed reference of `FalloutNV.esm`), followed through the round trip of your
+autosave in each program (runs F3): every `NotifyFormIDChanged` (0x0084a690) for it, the calling thread's save-load
+flag word read where each program's code keeps it, the call chain, and `ShouldSaveForm`'s answer (`al` where
+`NotifyFormIDChanged` resumes after the call, +0x18).
+
+| | original | relink |
+|---|---|---|
+| the call | 71.78 s, the 142nd `NotifyFormIDChanged` of the run, flags 0x1, force 0 | 71.82 s, the 142nd, flags 0x1, force 0 |
+| chain (the same addresses) | `TESForm::MarkAsModified`+0x26 < `MarkForDeletion`+0x3e < 0x00564930+0x79 < the reference loader 0x0055af90+0x890 < ... < `TESDataHandler::LoadForm`+0x20 < 0x00467bd0+0x994 | the same |
+| the thread's word, bit 0 "changes disallowed" | TLS+0x294: 1 | where the setter writes (TLS+0xc07c): 1; where the getter reads (TLS+0x12074): 0 |
+| `ShouldSaveForm` answers | 0: refused | 1: recorded |
+
+It happens once, during the load, in both programs: the reference loader calls `MarkForDeletion` on the form (the
+flags saved afterwards, 0x9, carry no deleted bit), which reports a flags change, inside a stretch that a caller
+further up has bracketed with `SetThreadAllowChanges(false)` (0x004623f0) and its restore, so that loading records
+nothing. The two programs part at one instruction: `GetThreadAllowChanges` (0x00462480; `ShouldSaveForm` asks it
+through `GetAllowChanges` 0x00570f00, which also asks `BGSSaveLoadGame`+0x244) reads the word at +0x16, `mov
+eax,[edx+0x294]` in the original, `mov eax,[edx+0x12074]` in the relink (0x00c5c956), while the relink's setter writes
+`mov [edx+0xc07c],ecx` (0x00903dd4).
+In the original all six users of the word reach TLS offset 0x294; in the relink each unit has its own copy of the
+decomp's TLS block and the six users reach six offsets, so none of its readers reads what a writer wrote:
+
+| bit | written by (original, relink) | read by (original, relink) | relink offset written / read |
+|---|---|---|---|
+| 0x1 changes disallowed | `SetThreadAllowChanges` 0x004623f0, 0x00903d90 | `GetThreadAllowChanges` 0x00462480, 0x00c5c940 | 0xc07c / 0x12074 |
+| 0x2 (set around `FormReconstructionMap`'s rebuild) | 0x00849c00, 0x00764390 | 0x00469570, 0x00c5c970 | 0x1dfc / 0x1230c |
+| 0x4 saving (set for the whole of `SaveGame`) | `SetFlag4` 0x00843c10, 0x0075ebb0 | 0x004121b0, 0x007c78f0 | 0x1b60 / 0x2a1c |
+
+The finding it correlates with is **the TLS split** (stop): the 32 call sites of `SetThreadAllowChanges` (14
+functions: cell loading 0x00550500 and 0x00542d40, `InitReference` 0x0055d760, `RemoveNonPersistentRefs`,
+`DeleteObject`, `TESNPC` 0x006047c0, `ApplyUnloadedChanges` and others) all mean "record nothing here", and the relink
+records it. Not the wrong-class casts, not a constant or a mask, not an island cut short: the code is the same bytes
+and the call the same call; only the word the check reads is another. Bits 0x2 and 0x4 are hidden from their readers
+the same way; what that changes was not traced.
+
+The other runs of the follow-up: F1 (the same round trip in both programs, from the 60 s attach) and F2 (the relink
+from launch to the main menu) followed `0x000d76a2`, which is not one of the 390: my first decoder read a record's
+reference as a 0-based index, one entry off (the counts were not affected; the form names and the Goodsprings
+matches were, corrected above). F2 still shows the start-up case: a reference load notifies with both of the relink's
+words clear, and `ShouldSaveForm` refuses for another reason than the thread word.
+
+**The destructor** of `hkpBvTreeStreamAgent` that stores the 4-slot vftable: the store is `mov dword ptr [esi],
+vftable` at +0x3 of the function at 0x00d2eae0, original 0x00d2eae3, relink 0x00b67723. **Not measured yet:** my
+breakpoint went to +0x5 (0x00d2eae5, which the probe placed at relink 0x00b67725), the first byte of that
+instruction's immediate, where an INT3 is never executed. So the five runs that armed it (F1 in both programs, the
+milestone's Goodsprings play with its walk, save and quit in both, F2) say nothing about whether the destructor runs.
+Had it run, the store would have written a vftable pointer with that byte changed into an object being destroyed; no
+run crashed.
+
+**The counts one lower at p2** (stage 2): the trace shows no object whose creation fails or is deferred in the relink
+(its difference is a record in the change map), so it does not account for them; the destructor's breakpoint, above,
+answers nothing yet.
 
 ## The environment: the compatibility layer (A/B)
 
@@ -337,6 +397,18 @@ random generator, the audio manager, two function pointers at 0x0126f0dc), 14 at
 fields; against the snapshot-folder play whose save succeeded). A double-click user without the layer gets exactly
 that; for milestone 4's kit, a test of a rebuilt executable must give it the same compatibility treatment as the
 original (or none to both), or the comparison measures Windows.
+
+**Your Saves folder is synced by two clients.** Documents is redirected into OneDrive, and Steam Auto-Cloud (app 22380,
+rule `*.fos` under `My Games/FalloutNV/Saves`) syncs the same folder each time the game exits, whichever program it
+was: Steam's `logs/cloud_log.txt` has an exit sync seconds after the end of every run of this check (00:18:23, 00:20:34,
+00:23:55, 00:27:15, 00:29:57 for five of them), each reading the 34 saves, uploading and downloading none, and
+repeating "over quota. Removing from cloud" for the same 14 (cloud copies; the log goes back to 2026-11-03 only). One
+run's post-run check of the folder failed in the very second of that sync, `[2026-11-04 00:29:57] [AppID 22380]
+Starting sync (up,AC Exit,)`: the probe's put-back had just found every file equal to its digest and a read-only
+re-check afterwards found all 72 files equal (size, time, attributes, SHA-256), so the check saw a passing state, not a
+changed save (the hard stop held all runs until the manager cleared it). For the kit: a user's Saves folder can sit
+under OneDrive and Steam Cloud; a test must keep its own saves elsewhere (`sLocalSavePath`, as the probe does), and a
+check of the folder must expect it to be read, and listed differently for a moment, by the sync clients at each exit.
 
 ## Acceptance (spec)
 
@@ -355,8 +427,11 @@ original (or none to both), or the comparison measures Windows.
 Two findings are layout faults a static check can see once it knows where to look: an unnamed stretch between two
 islands of one table (zeros in the relink where the original has bytes and relocations), and two islands adjacent in
 the original placed at another distance (an array the decomp declares as a pointer). Both come from globals.obj
-covering only what is named. The other runtime-only findings (the changed-form marks in the saves, the second wide
-stream, the counts and the play-state values) have no static counterpart.
+covering only what is named. The changed-form marks in the saves have one too, the TLS split: a thread-local
+variable's users reach one offset in the original and one per unit in the relink, which the displacement of the access
+after each load of the thread's block (`mov reg,[__tls_index]`, `mov reg,fs:[0x2c]`, `mov reg,[reg+reg*4]`) shows
+(six for the save-load flag word, traced above). The other
+runtime-only findings (the second wide stream, the counts and the play-state values) have no static counterpart.
 
 ## Files and how to repeat it
 
@@ -369,10 +444,13 @@ python tools/image_diff/runtime.py mask --point p1 o1 o2                        
 python tools/image_diff/runtime.py compare                                        # tools/out/image_diff_runtime.json
 python tools/image_diff/runtime.py ab --point p2 --mode play                      # the compatibility layer's share
 python tools/image_diff/fos_diff.py A.fos B.fos                                   # two saves by structure
+python tools/image_diff/runtime.py run --image relink --mode owner --label F3 --owner-save autosave.fos --follow-form 0x00103e19
 ```
 
 Each run takes 1 minute (p1) to 4 (a play), puts your files back and checks them; every run of this check reported
-"your files: as they were". Dumps, play scripts, saves and pictures stay in `C:\fnv-toolchain\image_diff\runtime\`,
+"your files: as they were" except one, a passing state during Steam's exit sync (the environment section). Since then
+the probe's check looks twice: on a mismatch it logs what that listing showed and lists the folder again after 2 s
+(`put_back` in `tools/launch_probe.py`, the one change this check made to the probe, allowed by the manager). Dumps, play scripts, saves and pictures stay in `C:\fnv-toolchain\image_diff\runtime\`,
 `C:\fnv-toolchain\link\saves\` and `C:\fnv-toolchain\link\shots\`. `tools/out/image_diff_runtime.json` follows the
 spec's format; `w6.details` has per E item its declaration in the unit, whether the relink's code names its copy, its
 category, its severity's reason and the differing fields by offset and kind (no values); `w6.saves` the save elements,
@@ -388,3 +466,16 @@ range is classed as an address of it (floats such as 1.0 sit where some DLL is m
 compare like with like. A name's room in the relink is measured to the next name of the map, an upper bound of an
 object's storage, so a decomp variable declared shorter than the room is not seen as class A here. Items with no relink
 storage (899) are counted, not compared.
+
+## Corrections to other documents
+
+What this check measured against what a document of the repository says (the owner of each document carries the
+change; `docs/link.md` is the manager's).
+
+| document | says | measured here |
+|---|---|---|
+| `docs/link.md`, "Compared with your original" (launches 66-71) | the relink's save has 8,477 form IDs against the original's 5,830, "from walks that touched different parts of the town" | the gap stays with no walking at all (7,853 against 5,813) and on a load/save round trip of your autosave (7,935 against 7,545): the relink records flag changes of placed references that the original refuses (change flag 0x1; 390 on the round trip, 2,071 in a Goodsprings save), because of the TLS split below (traced in "Where the changed forms part") |
+| `docs/link.md`, "Hazards", TLS | each object's copy of the decomp's TLS block is "harmless, but each thread copies it" | not harmless: the users of one thread-local variable in different units reach different copies. The save-load flag word's six users read and write six offsets (0x2a1c, 0xc07c, 0x12074, 0x1230c, 0x1b60, 0x1dfc where the original has 0x294 everywhere), so "changes disallowed" set by one never reaches the check in another: measured on one reference's flags change during a load, refused by the original (its word 1), recorded by the relink (the setter's word 1, the getter's 0) |
+| `docs/link.md`, "Checks of the executable", Imports | 272 functions against 280; kernel32 adds `GetFullPathNameW` | the snapshot's relink imports 271; nothing in addition; the 9 slots of the original it lacks are the whole difference |
+| `docs/image_diff/spec.md`, acceptance 2 | "the 8 missing imports" | 9 import slots absent (2 kernel32, 6 user32, wsock32 #12), class D |
+| `docs/link.md`, "Hazards", Copies of data | names at an address a unit's static owns are copies, "right for constants, wrong if written" | the C and C++ runtime's state at the original's addresses is such a copy, never written by the relink, while the libraries keep the live state in their own variables (equal to the original's); a copied initialiser even builds a second `std::wcout` at the original's address |
