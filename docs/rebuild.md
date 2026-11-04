@@ -596,10 +596,13 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 | `fnv_decomp/` | the upstream clone, on its patch branch | no (cloned by `setup.ps1`, ignored by git) |
 | `tools/out/` | JSON the tools write: addresses, names and counts only | no (ignored by git) |
 | `FNV_TOOLCHAIN` (an environment variable) | the toolchain root: every folder below lies under it; when it is not set, the root is `C:\fnv-toolchain`, the one the rows name (section 3) | no (set per shell, or stored by `toolchain_env.ps1 -Persist`) |
-| `C:\fnv-toolchain\iso`, `sp1`, `rtm`, `vc8` | the compiler ISOs and unpacked trees | no |
+| `C:\fnv-toolchain\iso`, `sp1`, `rtm`, `vc8` | the compiler ISOs (2.8 GB) and unpacked trees (0.75 GB) | no |
+| `C:\fnv-toolchain\work\` | `get_compilers.ps1`'s unpacking scratch, 2.5 GB, not needed once the digests match | no |
 | `C:\fnv-toolchain\image\` | your plain executable and its `_oep.exe` copy | no, never |
 | `C:\fnv-toolchain\obj\` | the 2,988 objects | no, never |
-| `C:\fnv-toolchain\link\` | the relink, its map, `globals.obj`, `code.obj`, `aliases.obj`, `original.res`; the probe's `prefs_backup\`, `owner_saves\`, `saves\` and `shots\` | no, never |
+| `C:\fnv-toolchain\ghidra_v2\` | the Ghidra project of your image (step 6, 0.4 GB) | no, never |
+| `C:\fnv-toolchain\link\` | the relink, its map, `globals.obj`, `code.obj`, `aliases.obj`, `original.res`; the probe's `prefs_backup\`, `owner_saves\` (a verified copy of your Saves folder), `saves\` and `shots\` | no, never |
+| the run's save folder | `C:\fnv-toolchain\link\saves\<time>\`, or `--saves`: on the drive of your Documents folder (step 8) | no, never |
 | `C:\fnv-toolchain\link_nortti\` | the second link, for the RTTI work list (section 5) | no, never |
 | `C:\fnv-toolchain\results\` | build-and-match results | no |
 | `C:\fnv-toolchain\image_diff\`, `C:\fnv-toolchain\ghidra_relink\` | the checks' snapshot, the runtime check's dumps, the Ghidra projects | no, never |
