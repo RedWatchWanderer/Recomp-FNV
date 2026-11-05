@@ -105,6 +105,7 @@ SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
 SCN_MEM_WRITE = 0x80000000                      # IMAGE_SCN_MEM_WRITE: a writable section
 SCN_ALIGN_MASK, SCN_ALIGN_1 = 0x00F00000, 0x00100000    # IMAGE_SCN_ALIGN_*: the field, and 1-byte alignment
 REMOVED_VALUE = 0x7fff0000      # a removed section's symbols' value: the map lists them past the image (Obj.write)
+REMOVED_SECTION = '.fnvrm'      # a removed section's name: in no group of the image (Obj.write, stage 3c1)
 WINMAIN = '_WinMain@16'
 # The original's /OPT: it was linked with /DEBUG and no /OPT (its CodeView record), so link.exe's defaults for /DEBUG,
 # /OPT:NOREF,NOICF: it pruned nothing (every listed function is in it, 2,799 that nothing reaches) and folded nothing
@@ -154,6 +155,8 @@ class Obj:
         self.remove = set()             # sections that leave the image (IMAGE_SCN_LNK_REMOVE: the kept set's rule)
         self.keys = {}                  # code section -> (.text$<original address>, alignment): Linker.plan_keys
         self.splits = {}                # code section -> [[start, end, key or None (a dead piece: removed), alignment]]
+        self.trims = {}                 # data section -> (lo, hi): the bytes it keeps (stage 3c1, Linker.data_shapes)
+        self.late_defs = []             # (name, section, value): public names defined after the trims and splits
         self.weak_default = {}          # weak external -> the symbol index its default becomes (Linker.plan_kept_set)
         self.comdat_sym, self.assoc = {}, {}
         for s in self.coff.symbols.values():
@@ -277,7 +280,7 @@ class Obj:
         return bool(self.rename or self.undefine or self.promote or self.new_ext or self.redirect or self.drop
                     or self.extra_defs or self.selection or any(self.drop_rel.values()) or self.added
                     or self.constants or self.section_names or self.remove or self.weak_default or self.keys
-                    or self.splits)
+                    or self.splits or self.trims or self.late_defs)
 
     def write(self, path):
         with open(self.path, 'rb') as f:
@@ -320,6 +323,13 @@ class Obj:
             # discarded they pad nothing (an emptied 8-aligned group moved _tls_end from 0x2c4 to 0x2c8)
             flags = self.coff.sections[sec].flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1
             ed.set_flags(sec, flags | (coff_lib.IMAGE_SCN_LNK_REMOVE if sec in self.remove else 0))
+            if sec in self.remove:
+                # Stage 3c1: a removed section leaves its group by name too. link.exe gives a group the attributes of
+                # the first contribution it meets, a removed one included: a removed .CRT$XCU met first made the
+                # .CRT group "read, removed" (0x40000840), which link.exe then would not merge into .rdata, and the
+                # CRT tables became an image section of their own after .data (LNK4254). Named REMOVED_SECTION, it is
+                # in no group the image has
+                ed.set_section_name(sec, REMOVED_SECTION)
         for sec, (name, align) in sorted(self.keys.items()):   # kept code only: never a TLS or removed section
             ed.set_section_name(sec, name)
             ed.set_alignment(sec, align)
@@ -332,25 +342,45 @@ class Obj:
             if s.storage in (2, 3) and s.index not in self.undefine and self.section_of(s.index) in self.remove \
                     and s.name != self.coff.sections[s.section].name:
                 ed.set_value(s.index, REMOVED_VALUE)
+        # stage 3c1: a data section keeps only the original's item (Linker.data_shapes): a vftable's slot -1 that is
+        # the end of the item before it in the original, slots past the original's run (the trap's referents)
+        for sec, (lo, hi) in sorted(self.trims.items()):
+            ed.trim_section(sec, lo, hi)
         # last, as it renumbers relocations: one section per piece (Linker.plan_keys). A dead piece leaves the image
         # as a removed section does (its relocations were deleted above, its symbols lie past the image, an external
         # definition in it defines nothing); every other piece takes its key
+        piece_of = {}                   # (section, offset) of a split: its piece's section and offset
         for sec, rows in sorted(self.splits.items()):
             flags = self.coff.sections[sec].flags
             news = ed.split_section(sec, [lo for lo, hi, key, align in rows[1:]])
+            piece_of[sec] = [(lo, hi, s) for (lo, hi, key, align), s in zip(rows, [sec] + news)]
             for (lo, hi, key, align), s in zip(rows, [sec] + news):
                 if key is None:
                     ed.set_flags(s, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1 | coff_lib.IMAGE_SCN_LNK_REMOVE)
+                    ed.set_section_name(s, REMOVED_SECTION)
                 else:
                     ed.set_section_name(s, key)
                     ed.set_alignment(s, align)
             for x in self.coff.sections[sec].symbols:
                 row = next((r for r in rows if r[0] <= x.value < r[1]), rows[-1])
-                if row[2] is None and x.storage in (2, 3) and x.name != self.coff.sections[sec].name:
+                # (not a name step 1 or plan_layout made a reference: an undefined external with a value is a COMMON
+                # definition, and REMOVED_VALUE made one of 2 GB, LNK1248 in stage 3c1's first split of data)
+                if row[2] is None and x.storage in (2, 3) and x.name != self.coff.sections[sec].name and \
+                        x.index not in self.undefine:
                     i = ed.moved.get(x.index, x.index)          # (split_section moved it to a new record)
                     ed.set_value(i, REMOVED_VALUE)
                     if self.storage_of(x.index) == 2:
                         ed.rename(i, '%s$fnvrm%d_%d' % (self.name_of(x.index), self.oid, x.index))
+        # stage 3c1: public names of a piece the link owns at its original address (the start's own name where it has
+        # none; a name globals.obj stored there before), defined in the piece itself, after its trim or split
+        for name, sec, value in self.late_defs:
+            s, v = sec, value
+            if sec in self.trims:
+                v = value - self.trims[sec][0]
+            elif sec in piece_of:
+                lo, hi, s = next(p for p in piece_of[sec] if p[0] <= value < p[1])
+                v = value - lo
+            ed.add_definition(name, s, v, 0)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         ed.write(path)
 
@@ -366,20 +396,112 @@ class Globals(Generator):
     def add_named(self, name, a):
         """A name an object defined, provided here at its original address instead (Linker.plan_layout)."""
         row = dict(name=name, kind='data', resolution='storage', address=hx(a), refs=0, moved=True)
-        self.storage.append(row)
+        self.keep_row(row)
         self.rows.append(row)
 
-    def add_storage(self, a):
+    def add_storage(self, a, hole=None):
         if a not in self.extra:
             name = '_fnv_data_%08x' % a
             row = dict(name=name, kind='data', resolution='storage', address=hx(a), refs=0, pointer_root=True)
+            if hole:
+                row['hole'] = hole          # (stage 3c1: a row of the manager's G1 for a hole, hole_starts)
+                self.__dict__.setdefault('hole_rows', {})[a] = hole
             self.extra[a] = name
-            self.storage.append(row)
+            self.keep_row(row)
             self.rows.append(row)
         return self.extra[a]
 
+    def hole_starts(self):
+        """Stage 3c1, the manager's G1 rows: every run of the original's bytes in the keyed groups of .rdata (G, r, x)
+        that no owned piece, island or runtime piece holds gets storage, so that the next round's islands hold it and
+        nothing after it moves (zero displacement: a hole left the following pieces off their original addresses, and
+        an aligned SSE load in hkRotation::set faulted at launch 113). A run's storage starts at its first byte the
+        alignment rule cannot reach from the piece before (zeros before it it can reach are that rule's), and every
+        address inside it something points at starts storage too, so the ranges touch and merge into one island, which
+        also merges with an island it touches (an island extended back). A run of zeros only is the alignment rule's
+        when the next piece's address allows it. Returns [(address, 'referenced' or 'identity')]: referenced when an
+        original pointer names an address inside the run."""
+        L, prog = self.linker, self.prog
+        spans = sorted([(s, e) for s, e in getattr(self, 'owned', ())] +
+                       [(i['start'], i['end']) for i in self.islands])
+        starts = [s for s, e in spans]
+        tried = self.__dict__.setdefault('hole_tried', set())
+        out = []
+        for lo, hi, g in L.data_groups():
+            if g not in L.DATA_PREFIX:
+                continue
+            i, at, gaps = max(0, bisect.bisect_right(starts, lo) - 1), lo, []
+            while i < len(spans) and spans[i][0] < hi:
+                s, e = spans[i]
+                if e > at:
+                    if s > at:
+                        gaps.append((at, s))
+                    at = e
+                i += 1
+            if at < hi:
+                gaps.append((at, hi))
+            for glo, ghi in gaps:
+                data = prog.read(glo, ghi - glo) or bytes(ghi - glo)
+                z = len(data) - len(data.lstrip(b'\0'))
+                if z == len(data):
+                    if ghi - glo < 16 and L.data_alignment(ghi, ghi - glo) is not None:
+                        continue
+                    start = glo
+                else:
+                    start = max(glo, (glo + z) & ~3)
+                    if start > glo and L.data_alignment(start, start - glo) is None:
+                        start = glo
+                why = 'referenced' if any(v in prog.refs for v in range(start, ghi)) else 'identity'
+                j = bisect.bisect_right(self.fine_bounds, start)
+                inner = []
+                while j < len(self.fine_bounds) and self.fine_bounds[j] < ghi:
+                    inner.append(self.fine_bounds[j])
+                    j += 1
+                for a in [start] + inner:
+                    if (a, ghi) not in tried:
+                        tried.add((a, ghi))
+                        out.append((a, why))
+        return out
+
+    def keep_row(self, row):
+        """A storage row joins the generator's, unless (stage 3c1) a piece an object or the runtime owns at its
+        original address holds that address: then the name is that piece's, defined there (Linker.owned_moves)."""
+        if hasattr(self, 'storage_all'):
+            self.storage_all.append(row)
+            if self.linker.owned_piece(int(row['address'], 16)) is not None:
+                self.linker.owned_moves[row['name']] = int(row['address'], 16)
+                return
+        self.storage.append(row)
+
     def build(self):
         L = self.linker
+        if L.level >= 4:
+            if not hasattr(self, 'storage_all'):
+                self.storage_all = list(self.storage)
+            # Stage 3c1: a storage name inside the IAT or the CRT tables, groups link.exe lays out at the original's
+            # places, is an absolute symbol at its address, not an island of its own outside them (two in stage 3b2's
+            # link, neither referenced: ?DAT_00fdf1bc@@3P6GJPCJJJ@ZA, an IAT slot the decomp declares as a function
+            # pointer, whose island held the slot's unbound file bytes; ?DAT_00ffffff@@3HA, the mask 0x00ffffff)
+            inside = [r for r in self.storage_all if L.data_group(int(r['address'], 16)) in ('IAT', 'CRT')]
+            for r in inside:
+                self.absolutes[r['name']] = int(r['address'], 16)
+                self.storage_all.remove(r)
+            if inside:
+                L.absolute_storage = sorted(set(getattr(L, 'absolute_storage', [])) | {r['name'] for r in inside})
+            # Stage 3c1, one owner per address (the manager's order at G1: the runtime's own item, an object's verified
+            # section, globals.obj's island): the pieces objects and the runtime own at their original addresses
+            # (Linker.data_shapes) hold the original's bytes there, so no island copies them, and a storage name there
+            # is that piece's (Linker.owned_moves; plan_data_keys defines it in the piece)
+            owned = L.data_owned()
+            self.owned = [(o[0], o[1]) for o in owned]
+            L.owned_moves = {}
+            self.storage = []
+            for r in self.storage_all:
+                a = int(r['address'], 16)
+                if L.owned_piece(a) is not None:
+                    L.owned_moves[r['name']] = a
+                else:
+                    self.storage.append(r)
         if L.level >= 2:
             # Rule 2 (slot -1): a copy of a vftable begins at its locator slot. RTTI reads vftable[-1] for typeid and
             # dynamic_cast, and an island that began at the vftable itself left 0 there, or the last dword of the
@@ -444,6 +566,11 @@ class Globals(Generator):
                                                  and self.sv.region(a) in ('rdata', 'data', 'bss', 'const')]
                 if not more:            # (the islands have settled: references past their name's island)
                     more = self.offset_references()
+                if not more and getattr(L, 'hold_holes', False):    # (stage 3c1: then every hole held)
+                    holes = self.hole_starts()
+                    for a, why in holes:
+                        self.add_storage(a, hole=why)
+                    more = [a for a, why in holes]
             if not more:
                 L.island_rounds = rounds
                 break
@@ -541,14 +668,25 @@ class Globals(Generator):
         self.island_starts = [x['start'] for x in self.islands]
         self.straddling = [hx(s) for x in self.islands for s in self.prog.sites_in(x['end'] - 3, x['end'])]
 
+    def island_name(self, isl):
+        """Stage 3c1: a read-only island's key carries the prefix of the group of .rdata the original has it in
+        (Linker.plan_data_keys: .rdata$G, .rdata$r, .xdata$x), and CONST's island is named CONST."""
+        key = getattr(self.linker, 'data_island_keys', {}).get(isl['start'])
+        return key[0] if key else super().island_name(isl)
+
     def island_frame(self, isl):
         """The template's island starts at its own first byte, unaligned: right after tlssup.obj's 1-byte _tls_start,
         at offset 1 of .tls, so every variable keeps the original's offset (code.obj's copies of the original's code
-        read some as plain numbers)."""
+        read some as plain numbers). Stage 3c1: a keyed read-only island starts at its own first byte too, aligned by
+        the data rule (Linker.data_alignment), where the 16-byte frame's zeros before it would lie over the end of the
+        original's item before it."""
         if isl['kind'] == 'tls' and self.linker.tls_island:
             return isl['start'], 1
         if isl['kind'] == 'text' and self.linker.level >= 4:   # DirectInput's tables: keyed and aligned as code is
             return isl['start'], self.linker.code_alignment(isl['start']) or 16
+        key = getattr(self.linker, 'data_island_keys', {}).get(isl['start'])
+        if key and isl['kind'] == 'rdata':
+            return isl['start'], key[1]
         return super().island_frame(isl)
 
     def data_target(self, v):
@@ -560,6 +698,10 @@ class Globals(Generator):
         descriptor: Havok's class registration read its name from there (launch 20). A pointer there gets the
         original's bytes."""
         L = self.linker
+        if L.level >= 4:            # (stage 3c1: a piece an object or the runtime owns there, Linker.data_shapes)
+            o = L.owned_at(v)
+            if o is not None:
+                return o
         if L.level >= 1 and (v in L.short_vft or v in L.fake_literal_at or L.inside_vft_run(v)):
             return None
         if L.level >= 1 and v in L.lib_data_at and L.lib_data_at[v].startswith('??_R0'):
@@ -1679,7 +1821,8 @@ class Linker:
         if a in self.short_vft:         # every object's copy of this vftable is shorter than the original's
             if dry:
                 return '_fnv_data_%08x' % a, 0
-            g.add_storage(a - 4)        # its complete-object locator pointer: RTTI reads vftable[-1]
+            if self.locator_before(a):  # its complete-object locator pointer: RTTI reads vftable[-1]
+                g.add_storage(a - 4)    # (stage 3c1: a class without RTTI has none; the dword is the item before's)
             return g.add_storage(a), 0
         if self.inside_vft_run(a):      # a vftable inside a run (no RTTI): the original's bytes from there on
             self.vft_run_refs.add(a)
@@ -1999,7 +2142,9 @@ class Linker:
                 if self.islands is not None and self.islands.need(a, 'bound by an object'):
                     made += 1
             else:
-                if a in self.short_vft or a in self.fake_vftables:
+                # (slot -1 of a vftable: its locator where the original has one; stage 3c1: a class without RTTI has
+                # none, and a storage name there, inside the item before, ended that item early in the checks' view)
+                if (a in self.short_vft or a in self.fake_vftables) and self.locator_before(a):
                     self.generator.add_storage(a - 4)
                 self.generator.add_storage(a)
                 made += 1
@@ -2855,6 +3000,8 @@ class Linker:
             stats['literal, what the original points at'] += 1
             # (the kept set: the literal's section has an original address, the one the original points at)
             self.literal_places[(obj.oid, t.section)].add((t.value, a))
+            # (stage 3c1: which sites a literal's name serves at which original address, plan_literal_addresses)
+            self.__dict__.setdefault('literal_sites', []).append((obj.name_of(si), obj, sec.index, n, a))
             return
         c = self.canon(a, dry=True)
         if c is None:
@@ -3820,6 +3967,9 @@ class Linker:
         added = self.add_data_only_members(game | gen_defs | member_defs | set(aliases) | set(galias),
                                            member_refs | objects_refs)
         stats['data-only members extracted as candidates'] = len(added)
+        by_bytes = self.add_data_only_members_by_bytes()
+        stats['data-only members found by their bytes (stage 3c1b)'] = len(by_bytes)
+        self.member_rows['data-only members found by their bytes in your image (stage 3c1b)'] = list(by_bytes)
         mdefs = collections.defaultdict(list)       # name -> [(obj, section)] in line order
         children = collections.defaultdict(list)
         for obj in members:
@@ -3975,6 +4125,7 @@ class Linker:
                 if verified(rsec, b):
                     data_places[r] = b
                     work_places.append((r, b))
+        self.member_data_places = data_places       # (stage 3c1: their keys, plan_data_keys)
         stats['runtime data sections at an address the placed code gives, verified'] = len(data_places)
         stats.update(self.bind_member_relocations(places, resolve, data_places))
         for obj in members:             # (the public names given to folded statics resolve like the others)
@@ -4012,7 +4163,8 @@ class Linker:
         while True:
             more = [obj for obj in members if getattr(obj, 'data_only', False) and obj.label not in
                     self.original_members and (any((obj.oid, s.index) in reach for s in obj.coff.sections[1:]) or any(
-                        s.storage == 2 and s.section == -1 and s.name in outside for s in obj.coff.symbols.values()))]
+                        s.storage == 2 and s.section == -1 and s.name in outside for s in obj.coff.symbols.values())
+                        or getattr(obj, 'found_by_bytes', False))]
             if not more:
                 break
             for obj in more:
@@ -4023,6 +4175,8 @@ class Linker:
                 for sec in obj.coff.sections[1:]:
                     if not sec.is_comdat and not sec.flags & SKIP_SECTION and not sec.name.startswith('.debug$'):
                         add((obj.oid, sec.index), 'root: no COMDAT (a data-only member)')
+                for secn in getattr(obj, 'byte_roots', ()):
+                    add((obj.oid, secn), 'root: found by its bytes in a hole of your image (stage 3c1b)')
             follow()
         for oid, secn, n in table_drops:
             self.objs_by_oid[oid].drop_rel[secn].add(n)
@@ -4143,17 +4297,92 @@ class Linker:
             chosen.append(label)
             defined |= set(defs)
             want += sorted(refs - defined)
+        self.extract_data_only(chosen)
+        return chosen
+
+    def extract_data_only(self, labels, by_bytes=False):
+        """Extract library members as data-only members of the link (add_data_only_members)."""
         first = 1 + max(o.oid for o in self.objs_by_oid.values())
-        for i, label in enumerate(chosen):
+        for i, label in enumerate(labels):
             lib, base = label[:-1].split('(', 1)
             rel = '%s/%s' % (lib.replace('.lib', ''), base)
             with open(os.path.join(self.rt_dir, rel), 'wb') as f:
                 f.write(self.library_members[label][0])
             obj = Obj(first + i, dict(object=rel, unit=None), self.rt_dir, dict(functions=[], symbols={}))
-            obj.label, obj.data_only = label, True
+            obj.label, obj.data_only, obj.found_by_bytes = label, True, by_bytes
             obj.map_name = '%s:%s' % (lib.replace('.lib', ''), base)
             self.members.append(obj)
             self.objs_by_oid[obj.oid] = obj
+
+    def add_data_only_members_by_bytes(self):
+        """Stage 3c1b: a member the original links for its data only that nothing on the line names: undname.obj, whose
+        name table and strings stand in the original's .rdata while its code COMDATs are gone (the original's /OPT:REF
+        pruned them; the inventory, which places code, does not name it). Every member of both libraries not linked,
+        whose code sections are all COMDATs (so its code can leave), and one of whose read-only sections of 16 bytes or
+        more the original's .rdata holds exactly once (relocated fields aside, a key of 12 unrelocated bytes at least),
+        is extracted as a data-only member found by its bytes; plan_runtime_members keeps its sections that are no
+        COMDAT and what they reach, and member_data_bases places them. Returns the labels added."""
+        have = {o.label for o in self.members}
+        rdata = next(s for s in self.prog.img.sections if s['name'] == '.rdata')
+        blob = bytes(self.prog.img.data[rdata['rawptr']:rdata['rawptr'] + rdata['rawsize']])
+        chosen, roots = [], {}
+        for label, copies in sorted(self.library_members.items()):
+            if label in have or len(copies) != 1:
+                continue
+            try:
+                o = coff_lib.CoffObject(copies[0], label)
+            except ValueError:
+                continue
+            if any(sec.flags & coff_lib.IMAGE_SCN_CNT_CODE and len(sec.data) and not sec.flags & SKIP_SECTION
+                   and not sec.is_comdat for sec in o.sections[1:]):
+                continue
+            # (pure data: what it keeps points only at its own read-only data, undname.obj's table at its strings;
+            # tmpfile.obj's and wtempnam.obj's data reach code, which link.exe then pulled from your libraries)
+            own = {s.index for s in o.symbols.values() if 0 < s.section < len(o.sections) and
+                   self.readonly_data(o.sections[s.section])}
+
+            def pure(sec):
+                return all(si in own for off, si, typ in sec.relocs)
+            if any(not sec.is_comdat and not sec.flags & SKIP_SECTION and sec.relocs and
+                   not sec.name.startswith('.debug') and not (self.readonly_data(sec) and pure(sec))
+                   for sec in o.sections[1:]):
+                continue
+            matched = []
+            for sec in o.sections[1:]:
+                if not self.readonly_data(sec) or len(sec.data) < 16 or not pure(sec):
+                    continue
+                mask, best, i, n = sec.mask(), (0, 0), 0, len(sec.data)
+                while i < n:
+                    j = i
+                    while j < n and not mask[j]:
+                        j += 1
+                    if j - i > best[0]:
+                        best = (j - i, i)
+                    i = j + 1
+                size, k0 = best
+                key = bytes(sec.data[k0:k0 + size])
+                if size < 12 or not key.strip(b'\0'):
+                    continue
+                hits, at = [], blob.find(key)
+                while at >= 0 and len(hits) < 2:
+                    off = at - k0
+                    if 0 <= off and off + n <= len(blob) and all(
+                            mask[x] or blob[off + x] == sec.data[x] for x in range(n)):
+                        hits.append(self.prog.base + rdata['rva'] + off)
+                    at = blob.find(key, at + 1)
+                # (and where nothing else holds the original's bytes: a hole, no owned piece and no island; the same
+                # strings in an object's piece or an island are the game's own: assert.obj's, tmpfile.obj's)
+                if len(hits) == 1 and not any(self.owned_piece(x) is not None or
+                                              self.generator.island_containing(x) is not None
+                                              for x in (hits[0], hits[0] + n - 1)):
+                    matched.append(sec.index)
+            if matched:
+                chosen.append(label)
+                roots[label] = matched
+        self.extract_data_only(chosen, by_bytes=True)
+        for obj in self.members:        # (the kept set roots the sections found: assert.obj's are COMDAT strings)
+            if obj.label in roots:
+                obj.byte_roots = roots[obj.label]
         return chosen
 
     def bind_member_relocations(self, places, resolve, data_places=None):
@@ -4311,11 +4540,1071 @@ class Linker:
             best = next((s.name for s in obj.coff.symbols.values() if s.storage == 2 and s.section == -1), None)
         if best is None:        # (only statics kept, xmbtowc.obj's: its placed section takes a public name)
             placed = sorted((a, secn) for (oid, secn), a in self.member_places.items() if oid == obj.oid)
+            if not placed:      # (stage 3c1b: a data-only member found by its bytes: its placed data, assert.obj's)
+                placed = sorted((a, secn) for (oid, secn), a in getattr(self, 'member_owner_bases', {}).items()
+                                if oid == obj.oid and secn not in obj.remove)
             if placed:
                 best = next((d[0] for d in obj.extra_defs if d[1] == placed[0][1]), '__fnvrt_%08x' % placed[0][0])
                 if not any(d[0] == best for d in obj.extra_defs):
                     obj.extra_defs.append((best, placed[0][1], 0, 0x20))
         return best
+
+    # -- the data keys (milestone 3, stage 3c1) -----------------------------------------------------------------------
+    # The prefix of the group of the original's .rdata a key carries, so that link.exe sorts the piece into that group
+    # (docs/milestone3_plan.md, Part 2, "Section-name sorting": a group's plain contributions come before its keyed
+    # ones, and the groups follow in link.exe's own order). The original's plain .rdata, between the debug directory and
+    # the TLS directory, is .rdata$G<address> (globals.obj's islands were always named so); its RTTI records, after the
+    # CodeView record, .rdata$r<address>; its EH tables and throw infos, after the .rtc pointers, .xdata$x<address>.
+    DATA_PREFIX = {'G': '.rdata$G', 'r': '.rdata$r', 'x': '.xdata$x'}
+
+    def data_groups(self):
+        """[(start, end, group)] of the original's .rdata as link.exe laid it out, read from your image's directories
+        and the inventory: the IAT (.idata$5), the CRT tables (.CRT$X*: the inventory's initialiser tables), the debug
+        directory (link.exe's own, at the head of plain .rdata), the plain data ('G'), the TLS directory (tlssup.obj's
+        .rdata$T), the CodeView record (link.exe's .rdata$debug), the RTTI records ('r'), the .rtc pointers (libcmt's
+        _initsect_.obj), the EH tables ('x') and the import directory with its lookup tables and names (.idata$2..6)."""
+        if getattr(self, '_data_groups', None) is None:
+            img, sv = self.prog.img, self.sv
+
+            def span(d):
+                rva, size = img.dir(d)
+                return img.base + rva, img.base + rva + size
+            iat, dbg, tls, imp = span('IAT'), span('DEBUG'), span('TLS'), span('IMPORT')
+            tables = sv.scope_summary['init_tables'].values()
+            crt = (min(int(lo, 16) for lo, hi, n in tables), max(int(hi, 16) for lo, hi, n in tables) + 4)
+            size, rva = struct.unpack_from('<II', img.data, img.off(dbg[0] - img.base) + 16)   # SizeOfData, its RVA
+            record = (img.base + rva, img.base + rva + size)
+            rtc = sorted(a for a, n, name, member in sv.lib_data if member.endswith('(_initsect_.obj)'))
+            if not rtc:
+                raise SystemExit('link.py: the inventory places no .rtc pointer (_initsect_.obj): the groups of .rdata '
+                                 'cannot be told apart')
+            rtc = (rtc[0], rtc[-1] + 4)
+            rdata = next(s for s in img.sections if s['name'] == '.rdata')
+            end = img.base + rdata['rva'] + rdata['vsize']
+            self._data_groups = [(iat[0], iat[1], 'IAT'), (crt[0], crt[1], 'CRT'), (dbg[0], dbg[1], 'debug directory'),
+                                 (dbg[1], tls[0], 'G'), (tls[0], tls[1], 'TLS directory'),
+                                 (record[0], record[1], 'record'), (record[1], rtc[0], 'r'), (rtc[0], rtc[1], 'rtc'),
+                                 (rtc[1], imp[0], 'x'), (imp[0], end, 'imports')]
+        return self._data_groups
+
+    def data_group(self, a):
+        for lo, hi, g in self.data_groups():
+            if lo <= a < hi:
+                return g
+        return None
+
+    @staticmethod
+    def section_alignment(sec):
+        """A section's own alignment (its IMAGE_SCN_ALIGN_* field; none given is link.exe's 16)."""
+        field = (sec.flags & SCN_ALIGN_MASK) >> 20
+        return 1 << (field - 1) if field else 16
+
+    @staticmethod
+    def data_alignment(a, gap, own=16):
+        """The alignment rule for data (docs/milestone3_plan.md, Part 2, "Alignment and the INT3 fill", as for code):
+        a piece at original address a, gap bytes after the end of the original's previous piece, lands at a behind it
+        when its alignment divides a and exceeds the gap. Of those alignments, the piece's own (its compiler's, 16 for
+        an island) as far as a allows, never less than the smallest that exceeds the gap: a 16-byte SSE constant at a
+        16-aligned address stays 16-aligned wherever the pieces before it move (a modified build, a relink not yet in
+        place), where the smallest alignment the gap allows (1, behind a piece that ends at a) would let it slide to
+        any address. None when no alignment does it (a hole: a gap of 16 bytes or more, or more than a allows)."""
+        largest = min(a & -a, 16) if a else 16
+        if largest <= gap:
+            return None
+        smallest = next(al for al in (1, 2, 4, 8, 16) if al > gap and not a % al)
+        return max(smallest, min(own, largest))
+
+    @staticmethod
+    def readonly_data(sec):
+        """A section of read-only initialised data the image's .rdata takes as data of the original (not a CRT table,
+        the TLS directory, an import table piece or the .rtc pointers, which keep link.exe's own groups)."""
+        f = sec.flags
+        return bool(f & coff_lib.IMAGE_SCN_CNT_INITIALIZED_DATA) and not f & (
+            coff_lib.IMAGE_SCN_CNT_CODE | coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA | SCN_MEM_WRITE | SKIP_SECTION) \
+            and bool(sec.data) and not sec.name.startswith(('.CRT$', '.tls', '.idata', '.rtc$', '.debug', '.drectve',
+                                                             '.rdata$T'))
+
+    def data_items(self, obj, sec):
+        """[(start, end, original address)] of a read-only section's verified items, sorted: link.py's places (a
+        vftable to the end of the original's run) and its kept literals (each to its extent, literal_bytes). An item
+        that begins inside the one before it is left out (one piece per byte)."""
+        items = sorted({(s, e, a) for s, e, a, ok in obj.places.get(sec.index, ())} |
+                       {(v, v + self.literal_bytes(sec, v), a)
+                        for v, a in self.literal_places.get((obj.oid, sec.index), ())})
+        out = []
+        for s, e, a in items:
+            if out and s < out[-1][1]:
+                if s == out[-1][0] and a == out[-1][2] and e > out[-1][1]:
+                    out[-1] = (s, e, a)
+                continue
+            out.append((s, e, a))
+        return out
+
+    def data_shapes(self):
+        """Stage 3c1: what each kept read-only data section of the objects holds at the original's addresses, and
+        which piece owns each original item (one owner per address, the manager's order at G1: the runtime's own
+        item, an object's verified section, globals.obj's island).
+
+        A section's verified items (data_items) at one base whose bytes over their span are the original's, the bytes
+        between them included, make one piece: the section whole, or trimmed to that span: a vftable's slot -1 that in
+        the original is the end of the item before it (rule 2 gave it the original's dword: no RTTI there), and slots
+        past the original's vftable run, which held the trap. Otherwise each item is a piece of its own, and the bytes
+        between them are dead (the split): items of the decomp the original does not have there, the padding a /Od
+        unit puts between its $SG strings, items whose bytes are not the original's. A vftable longer than the
+        original's run is cut at its end whatever its bytes read as (the extent, not the bytes, decides).
+
+        Owners: the runtime's own literal (rule 7, runtime_literal_owner) first; then the objects' pieces by start,
+        the longest first, a COMDAT before a plain section, the first object. A piece inside an owner's span is a copy
+        and leaves (plan_data_keys binds its references to the owner); one that runs past it is a conflict, counted,
+        and leaves too. Returns (owned [(start, end, name, obj or None, section, lo)], shapes {(oid, section): [(lo,
+        hi, address or None)]}, copies [(obj, section, lo, hi, address, owner's (start, name))], stats)."""
+        stats = collections.Counter()
+        shapes, pieces = {}, []
+        cache = self.__dict__.setdefault('_section_rows', {})
+        runs = getattr(self, 'extent_runs', {})
+        copies = []
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or not self.readonly_data(sec):
+                    continue
+                key = (obj.oid, sec.index)
+                if key not in cache:            # (a section's items do not depend on the kept set: computed once)
+                    cache[key] = self.section_rows(obj, sec)
+                rows = cache[key]
+                if rows is None:
+                    stats['sections with no verified item'] += 1
+                    continue
+                shapes[key] = rows
+                several = sec.is_comdat and sum(1 for r in rows if r[2] is not None) > 1
+                for lo, hi, a in rows:
+                    if a is None:
+                        continue
+                    if several:
+                        # (a COMDAT holding items of several places cannot be split: globals.obj's copy of the
+                        # original owns each, the unit's section leaves and its references go there; the 2 SpeedTree
+                        # EH tables whose tail differs, the manager's G1 answer)
+                        copies.append((obj, sec.index, lo, hi, a, (a, None), 'several places'))
+                        stats['pieces of a COMDAT holding items of several places: globals.obj owns'] += 1
+                        continue
+                    if self.data_group(a) is None:
+                        # Rule 6 (one storage per writable address): an item the decomp declares const where the
+                        # original's is writable data is globals.obj's storage there, as plan_layout made it; its
+                        # read-only piece is dead (hkpExtendedMeshShape's _DAT_011b2e90: 6 sites read the object's
+                        # 20-byte copy in .rdata, with a zero where the original has an address)
+                        copies.append((obj, sec.index, lo, hi, a, (a, None), 'writable'))
+                        stats['pieces at a writable original address: dead in read-only data (rule 6)'] += 1
+                        continue
+                    pieces.append((a, a + hi - lo, 1, not sec.is_comdat, obj.oid, obj, sec.index, lo, hi))
+        for a, (name, data) in self.runtime_literal_owner.items():
+            pieces.append((a, a + len(data), 0, False, -1, None, name, 0, len(data)))
+        # (stage 3c1: the runtime members' read-only sections at their original address, once plan_runtime_members has
+        # placed them, Linker.member_owner_bases. What only a member defines there is the runtime's own item and owns
+        # first; a COMDAT an object defines under the same name follows stage 3b2's D3 as the original's linker applied
+        # it, objects first: wcerr.obj's ??_8basic_ostream<wchar_t> at 0x010a3190 is R8's unit's)
+        if getattr(self, 'member_owner_bases', None):
+            object_names = getattr(self, '_object_def_names', None)
+            if object_names is None:
+                object_names = self._object_def_names = {s.name for o in self.objs for s in o.coff.symbols.values()
+                                                         if s.storage == 2 and s.section > 0}
+            for (oid, secn), base in sorted(self.member_owner_bases.items()):
+                obj = self.objs_by_oid[oid]
+                sec = obj.coff.sections[secn]
+                if secn in obj.remove or not self.readonly_data(sec) or self.data_group(base) not in self.DATA_PREFIX:
+                    continue
+                lit = self.runtime_literal_owner.get(base)
+                if lit and any(s.name == lit[0] for s in sec.symbols):
+                    continue        # (rule 7's runtime literal: its piece above stands for this section already)
+                if sec.name.startswith('.rdata$r') and base in getattr(self, 'rtti_copy', {}):
+                    # (an RTTI record option A copies from the original for a placed class: the original's copy owns,
+                    # as every hierarchy record of a placed class does; the member's own string.obj and locale0.obj
+                    # records point at other base descriptors than the original's, W1's two stops at G1's first link)
+                    shapes[(oid, secn)] = [(0, len(sec.data), base)]
+                    copies.append((obj, secn, 0, len(sec.data), base, (base, None), 'rtti'))
+                    stats['runtime members\' RTTI records the original\'s copy owns (option A)'] += 1
+                    continue
+                # (the manager's G1 answer: a COMDAT name an object defines too follows stage 3b2's D3 as the original's
+                # linker applied it, objects first: the object's piece owns, the member's leaves, and where step 1 had
+                # given the name to the member, rebind_copies gives it to the owner's piece)
+                shared = sec.is_comdat and any(s.storage == 2 and s.name in object_names for s in sec.symbols)
+                pieces.append((base, base + len(sec.data), 2 if shared else 0, not sec.is_comdat, oid, obj, secn, 0,
+                               len(sec.data)))
+                shapes[(oid, secn)] = [(0, len(sec.data), base)]
+                stats['runtime members\' pieces: %s' % ('a COMDAT an object defines too (objects first)' if shared
+                                                        else 'the runtime\'s own item (first)')] += 1
+        # (the extent rule's runs end where another piece starts inside them: no other owner there)
+        if runs:
+            starts = sorted(p[0] for p in pieces)
+            for i, p in enumerate(pieces):
+                run = runs.get((p[4], p[6])) if p[5] is not None else None
+                if run is None or p[8] != run[1]:
+                    continue
+                inner, end = p[0] + run[0] - p[7], p[1]
+                j = bisect.bisect_left(starts, inner)
+                stop = starts[j] if j < len(starts) and starts[j] < end else end
+                if stop < end:
+                    hi = p[7] + stop - p[0]
+                    pieces[i] = p[:1] + (stop,) + p[2:8] + (hi,)
+                    key = (p[4], p[6])
+                    n = len(p[5].coff.sections[p[6]].data)
+                    shapes[key] = [r for r in shapes[key] if r[1] <= p[7]] + [(p[7], hi, p[0])] + \
+                        ([(hi, n, None)] if hi < n else [])
+                    stats['extent runs taken back at another piece'] += 1
+                if pieces[i][1] > inner:
+                    stats['extent runs: pieces past their last verified item'] += 1
+                    stats['extent runs, bytes'] += pieces[i][1] - inner
+        pieces.sort(key=lambda p: (p[0], -(p[1] - p[0]), p[2], p[3], p[4]))
+        owned, starts = [], []
+        for p in pieces:
+            i = bisect.bisect_right(starts, p[0]) - 1
+            if i >= 0 and owned[i][1] > p[0]:
+                o = owned[i]
+                if p[5] is not None:
+                    kind = 'copy' if p[1] <= o[1] else 'conflict'
+                    copies.append((p[5], p[6], p[7], p[8], p[0], (o[0], o[2]), kind))
+                    stats['%ss of another piece (%s)' % (kind, 'the runtime\'s' if o[3] is None else 'an object\'s')] += 1
+                continue
+            obj, secn, lo = p[5], p[6], p[7]
+            # (the name references from globals.obj use: the runtime's literal's own; for an object's piece one made up
+            # for its address, as a public name the piece may share with another unit's copy at another address,
+            # ??_R3FUN_009a5df0@@8 at 0x0111c3dc and 0x0111c5f8, cannot stand for one of them)
+            name = secn if obj is None else '__fnvd_%08x' % p[0]
+            owned.append((p[0], p[1], name, obj, secn, lo))
+            starts.append(p[0])
+        dead = {(o.oid, s, lo) for o, s, lo, hi, a, own, kind in copies}
+        for (oid, secn), rows in shapes.items():
+            shapes[(oid, secn)] = [(lo, hi, None if (oid, secn, lo) in dead else a) for lo, hi, a in rows]
+        for key, rows in shapes.items():
+            live = [r for r in rows if r[2] is not None]
+            shape = ('removed (a copy)' if not live else 'whole' if len(rows) == 1 else
+                     'trimmed' if len(live) == 1 and len(rows) <= 3 and (len(rows) == 1 or rows[0][2] is None or
+                                                                          rows[-1][2] is None) else 'split')
+            stats['sections: %s' % shape] += 1
+        return owned, shapes, copies, stats
+
+    def section_rows(self, obj, sec):
+        """[(lo, hi, original address or None)] covering a read-only data section: one live row for its items' span
+        where their bytes there are the original's (trimmed of what is not), else one row per item and dead rows
+        between them (data_shapes); None when the section has no verified item."""
+        n = len(sec.data)
+        items = self.data_items(obj, sec)
+        if not items:
+            return None
+        bases = {a - s for s, e, a in items}
+        parts = None
+        if len(bases) == 1:
+            base = next(iter(bases))
+            lo, hi = items[0][0], max(e for s, e, a in items)
+            # (the original's own bytes before the first item: a vftable's locator slot. Never rule 2's slot -1, a
+            # class the original compiled without RTTI: the dword there is the last slot of the vftable before it,
+            # whatever it reads as, and a piece that began there cut globals.obj's copy of that vftable one slot
+            # short (16 vftables at the stage's midpoint, ImageSpaceShaderBlur's among them: W1's stops))
+            if lo and self.structure_prefix(sec, 0, base, lo) >= lo:
+                if base + lo in self.vft_starts and self.locator_before(base + lo) is None:
+                    self.__dict__.setdefault('slot_minus_1_kept_out', set()).add((obj.oid, sec.index))
+                else:
+                    lo = 0
+            cut = self.vft_cut.get((obj.oid, sec.index))
+            if cut is not None:
+                hi = min(hi, cut)
+            if self.same_structure(sec, lo, base + lo, hi - lo):
+                # The extent rule (stage 3c1): the piece runs on past its last verified item over the object's own
+                # items, to a symbol's start or the section's end, where their bytes are the original's at the same
+                # base: the trim cuts at the original's extent, not at the last item the inventory names. zlib's
+                # crc32.obj holds crc_table[8][256] in one section, the inventory names its first table, and the code
+                # reads the other seven at +0x400 * k; zutil.obj's z_errmsg[10] was kept to its first four entries.
+                # data_shapes takes the run back to the start of any other piece inside it (no other owner there).
+                ends = sorted({x.value for x in sec.symbols if hi < x.value < n} | {n})
+                if cut is not None:
+                    ends = [e for e in ends if e <= cut]
+                if ends:
+                    k = self.structure_prefix(sec, hi, base + hi, ends[-1] - hi)
+                    run = max([e for e in ends if e <= hi + k] or [hi])
+                    if run > hi:
+                        self.__dict__.setdefault('extent_runs', {})[(obj.oid, sec.index)] = (hi, run)
+                        hi = run
+                parts = [(lo, hi, base + lo)]
+        if parts is None:
+            parts = items
+        rows, at = [], 0
+        for s, e, a in parts:
+            if s > at:
+                rows.append((at, s, None))
+            rows.append((s, e, a))
+            at = e
+        if at < n:
+            rows.append((at, n, None))
+        return rows
+
+    def rebind_copies(self, copies):
+        """D3 of gate G1: a copy leaves, and every reference to it goes to the owner of its original address (the
+        runtime's literal, an object's verified piece), as stage 3b1's bind_static sends a folded copy's references to
+        its owner: relocations of the copy's object that name a symbol in the copy or reach it through its section
+        symbol, and other objects' references by an external name the copy defined, which becomes the owner's (a
+        second public name of its piece, or an alias of the runtime's literal) while the copy's definition is renamed
+        away. Each rebound relocation at a verified site is checked there: the original's pointer names the original
+        address the copy stood for. Returns counts."""
+        stats = collections.Counter()
+        by_obj = collections.defaultdict(list)
+        for obj, secn, lo, hi, a, (ostart, oname), kind in copies:
+            by_obj[obj.oid].append((secn, lo, hi, a, ostart, oname))
+        owner_obj = {o[0]: o for o in getattr(self, 'data_owned_pieces', ())}
+        gnames = self.generator_names()
+        prog = self.prog
+        self.copy_rebinds = []
+        for oid, cs in by_obj.items():
+            obj = self.objs_by_oid[oid]
+            target, ranges = {}, collections.defaultdict(list)
+            for secn, lo, hi, a, ostart, oname in cs:
+                ranges[secn].append((lo, hi, a, ostart, oname))
+                for x in obj.coff.sections[secn].symbols:
+                    if not lo <= x.value < hi or x.storage not in (2, 3) or x.index in obj.undefine:
+                        continue
+                    at = a + x.value - lo
+                    target[x.index] = (oname, at - ostart, at, ostart)
+                    name = obj.name_of(x.index)
+                    if obj.storage_of(x.index) != 2 or name == oname:
+                        continue
+                    # (the copy's external name: the owner's from now on; its own definition renamed away)
+                    own = owner_obj.get(ostart)
+                    if own is not None and own[3] is not None and any(
+                            s.storage == 2 and s.section == own[4] and s.index not in own[3].rename and
+                            s.index not in own[3].undefine for s in own[3].coff.by_name.get(name, ())):
+                        stats['copies\' external names the owner defines already (a COMDAT both define)'] += 1
+                    elif own is not None and own[3] is not None:
+                        own[3].late_defs.append((name, own[4], own[5] + at - ostart))
+                        stats['copies\' external names given to the owner\'s piece'] += 1
+                    elif own is None and self.generator.island_containing(at) is not None:
+                        # (an owner that is globals.obj's island, which may begin before the name's address: the name
+                        # is globals.obj's at that address; left in the removed section, link.exe bound its 511
+                        # references in stage 3c1's first link of the holes to RVA 0, which the rva0 gate stopped)
+                        if name not in gnames:
+                            self.generator.add_named(name, at)
+                            gnames.add(name)
+                        stats['copies\' external names defined by globals.obj at their address'] += 1
+                    elif at == ostart:
+                        self.generator.aliases[name] = oname
+                        stats['copies\' external names made aliases of the runtime\'s literal'] += 1
+                    else:
+                        stats['copies\' external names inside the runtime\'s literal: left'] += 1
+                        continue
+                    obj.rename[x.index] = '%s$fnvrm%d_%d' % (name, oid, x.index)
+            sec_sym = {s.index: s.section for s in obj.coff.symbols.values() if s.storage == 3 and s.value == 0 and
+                       s.section in ranges and s.name == obj.coff.sections[s.section].name}
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or sec.index in obj.drop or sec.flags & SKIP_SECTION:
+                    continue
+                for n, (off, si0, typ) in enumerate(sec.relocs):
+                    if n in obj.drop_rel.get(sec.index, ()):
+                        continue
+                    si, delta = obj.target(sec.index, n)
+                    field = struct.unpack_from('<I', sec.data, off)[0] if typ in (DIR32, REL32) else 0
+                    hit = None
+                    if si in target:
+                        oname, k, at, ostart = target[si]
+                        hit = (oname, k, at + field + delta, ostart)
+                    elif si in sec_sym and typ == DIR32:
+                        v = (field + delta) & 0xffffffff        # (the offset in the copy's section)
+                        for lo, hi, a, ostart, oname in ranges[sec_sym[si]]:
+                            if lo <= v < hi:
+                                hit = (oname, a - lo - ostart, a + v - lo, ostart)
+                                break
+                    if hit is None:
+                        continue
+                    if typ != DIR32:
+                        stats['references to a copy that are not DIR32: left'] += 1
+                        continue
+                    oname, k, orig, ostart = hit     # (orig: the original address the reference stands for)
+                    obj.redirect[(sec.index, n)] = (obj.ext(oname), (delta + k) & 0xffffffff)
+                    self.__dict__.setdefault('owned_names_used', set()).add(ostart)
+                    stats['references to a copy bound to the owner'] += 1
+                    p, ok = obj.site(sec.index, off)
+                    if ok and p in prog.site_set:
+                        good = prog.u32(p) == orig & 0xffffffff
+                        stats['... checked at a verified site: %s' % ('the original\'s pointer names the address'
+                                                                      if good else 'MISMATCH')] += 1
+                        if not good:
+                            self.copy_rebinds.append((obj.rel, sec.name, hx(p), hx(orig), oname))
+                    else:
+                        stats['... at a site with no verified place'] += 1
+        return stats
+
+    def generator_names(self):
+        """The names globals.obj defines (its storage rows and added names), for not defining one twice."""
+        g = self.generator
+        return {r['name'] for r in g.storage} | set(g.extra.values()) | set(g.aliases)
+
+    def plan_literal_addresses(self):
+        """D4 of gate G1 (original bytes a unit's literal matches, placed by evidence): a literal COMDAT name that the
+        units' verified sites read at several original addresses has one storage per address, as the original had
+        (its units each emitted their own copy of FLT_MAX, 1.0f or "" into their own .rdata). The address most sites
+        read keeps the name. For each other address, the copy of one object whose own sites read it there, and only
+        there, is renamed <name>$fnvlit<address> (a COMDAT of its own), and every site whose original pointer names
+        that address is bound to it: the kept set keeps that copy, data_shapes places it at its address, and the
+        original's bytes there come from a unit, not an island. Before the kept set. Returns counts."""
+        stats = collections.Counter()
+        sites = collections.defaultdict(lambda: collections.defaultdict(list))
+        for name, obj, secn, n, a in getattr(self, 'literal_sites', ()):
+            sites[name][a].append((obj, secn, n))
+        holders = collections.defaultdict(lambda: collections.defaultdict(list))
+        for (oid, secn), pl in self.literal_places.items():
+            obj = self.objs_by_oid[oid]
+            sec = obj.coff.sections[secn]
+            if not sec.is_comdat or len({a - v for v, a in pl}) != 1:
+                continue
+            for x in sec.symbols:
+                if x.value == 0 and obj.storage_of(x.index) == 2 and LITERAL.match(obj.name_of(x.index)):
+                    for v, a in pl:
+                        holders[obj.name_of(x.index)][a].append((obj, x.index))
+        self.literal_copies = {}
+        for name, by_a in sorted(sites.items()):
+            if len(by_a) < 2:
+                continue
+            stats['literal names read at several original addresses'] += 1
+            keep = max(by_a, key=lambda a: (len(by_a[a]), -a))
+            for a, refs in sorted(by_a.items()):
+                if a == keep:
+                    continue
+                hs = holders.get(name, {}).get(a)
+                if not hs:
+                    stats['... addresses with no unit copy read there alone'] += 1
+                    continue
+                obj, si = min(hs, key=lambda h: h[0].oid)
+                new = '%s$fnvlit%08x' % (name, a)
+                obj.rename[si] = new
+                self.literal_copies[new] = (name, a, obj.rel)
+                for o, secn, n in refs:
+                    t, delta = o.target(secn, n)
+                    if o is obj and t == si:        # (its own sites name the copy already)
+                        continue
+                    o.redirect[(secn, n)] = (o.ext(new), delta)
+                stats['... addresses given a unit\'s own copy'] += 1
+                stats['... sites bound to it'] += len(refs)
+        return stats
+
+    def trap_referents(self):
+        """References to the trap (_fnv_unreachable) left in the kept sections of the objects: slots past the end of
+        an original item, which the extents rule takes away with their sections' excess (stage 3c1)."""
+        n = 0
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or sec.index in obj.drop or sec.flags & SKIP_SECTION:
+                    continue
+                gone = obj.drop_rel.get(sec.index, ())
+                n += sum(1 for k in range(len(sec.relocs)) if k not in gone and
+                         obj.name_of(obj.target(sec.index, k)[0]) == '_fnv_unreachable')
+        return n
+
+    def owned_names(self, owned):
+        """The names references use for the pieces objects own (data_shapes): a piece with no public name at its start
+        that a pointer of globals.obj names (owned_at) gets __fnvd_<address>, and every storage name globals.obj had at
+        an address inside a piece (owned_moves) is defined in the piece; inside the runtime's literal, an alias of its
+        name. Returns counts."""
+        stats = collections.Counter()
+        used = set(getattr(self, 'owned_names_used', set()))
+        by_start = {o[0]: o for o in owned}
+        # (a name handed out while the kept set was not yet final, rule 4's offset_references or code.obj's data
+        # pointers in an earlier round, may stand for a piece that is no longer owned: the island that covers its
+        # address now defines it)
+        handed = set()
+        for obj in self.objs:
+            handed |= {n for n in obj.new_ext if n.startswith('__fnvd_')}
+        code = getattr(self, 'code_obj_path', None)
+        if code and os.path.exists(code):
+            with open(code, 'rb') as f:
+                c = coff_lib.CoffObject(f.read(), code)
+            handed |= {s.name for s in c.symbols.values() if s.storage == 2 and s.section == 0
+                       and s.name.startswith('__fnvd_')}
+        for name in sorted(handed):
+            a = int(name[len('__fnvd_'):], 16)
+            if a in by_start and by_start[a][3] is not None:
+                used.add(a)
+            elif self.generator.island_containing(a) is not None:
+                self.generator.add_named(name, a)
+                stats['owned names handed out earlier, now an island\'s name'] += 1
+            elif self.owned_piece(a) is not None and self.owned_piece(a)[3] is not None:
+                # (stage 3c1b: the piece that owns the address since the islands were built again, inside it)
+                o = self.owned_piece(a)
+                o[3].late_defs.append((name, o[4], o[5] + a - o[0]))
+                stats['owned names handed out earlier, given to the piece that owns the address now'] += 1
+            elif self.owned_piece(a) is not None and self.owned_piece(a)[0] == a:
+                self.generator.aliases[name] = self.owned_piece(a)[2]      # (the runtime's literal there)
+                stats['owned names handed out earlier, aliases of the runtime\'s literal there'] += 1
+            else:
+                stats['owned names handed out earlier with no owner and no island: MISSING'] += 1
+        for start, end, name, obj, secn, lo in owned:
+            if obj is not None and name.startswith('__fnvd_') and start in used:
+                obj.late_defs.append((name, secn, lo))
+                stats['owned pieces given a name (__fnvd_<address>)'] += 1
+        for name, a in sorted(getattr(self, 'owned_moves', {}).items()):
+            o = self.owned_piece(a)
+            if o is None or by_start.get(o[0]) is None:
+                stats['storage names inside an owned piece that is no longer owned: MISSING'] += 1
+                continue
+            start, end, oname, obj, secn, lo = o
+            if obj is not None:
+                obj.late_defs.append((name, secn, lo + a - start))
+                stats['storage names defined in the owning object\'s piece'] += 1
+            elif a == start:
+                self.generator.aliases[name] = oname
+                stats['storage names made aliases of the runtime\'s literal'] += 1
+            else:
+                stats['storage names inside the runtime\'s literal: MISSING'] += 1
+        return stats
+
+    def define_late_handed(self, path):
+        """Stage 3c1b: the __fnvd_<address> names code.obj's last emit (after the data keys, when the trap goes)
+        handed out for owned pieces, defined in the piece that owns the address (owned_names ran before it). Counts."""
+        stats = collections.Counter()
+        with open(path, 'rb') as f:
+            c = coff_lib.CoffObject(f.read(), path)
+        done = {n for o in self.objs + self.members for n, s, v in o.late_defs} | self.generator_names()
+        for name in sorted(s.name for s in c.symbols.values() if s.storage == 2 and s.section == 0
+                           and s.name.startswith('__fnvd_')):
+            if name in done:
+                continue
+            a = int(name[len('__fnvd_'):], 16)
+            o = self.owned_piece(a)
+            if o is not None and o[3] is not None:
+                o[3].late_defs.append((name, o[4], o[5] + a - o[0]))
+                stats['names code.obj\'s last emit handed out, defined in the owning piece'] += 1
+            elif self.generator.island_containing(a) is not None:
+                self.generator.add_named(name, a)
+                stats['names code.obj\'s last emit handed out, an island\'s'] += 1
+            else:
+                stats['names code.obj\'s last emit handed out with no owner: MISSING'] += 1
+        return stats
+
+    def data_owned(self):
+        """The owned pieces of data_shapes for globals.obj's generator (Globals.build): [(start, end, name, obj,
+        section, lo)] sorted, recomputed from the current kept set each time."""
+        owned, shapes, copies, stats = self.data_shapes()
+        self.data_owned_pieces = owned
+        self.data_owned_starts = [o[0] for o in owned]
+        return owned
+
+    def owned_piece(self, v):
+        """The owned piece (data_owned) holding original address v, or None."""
+        starts = getattr(self, 'data_owned_starts', None)
+        if not starts:
+            return None
+        i = bisect.bisect_right(starts, v) - 1
+        if i >= 0 and v < self.data_owned_pieces[i][1]:
+            return self.data_owned_pieces[i]
+        return None
+
+    def owned_at(self, v):
+        """(name, offset) of the owned piece holding original address v (data_owned), or None; the piece's name is
+        then one a reference uses (plan_data_keys defines a made-up one, __fnvd_<address>, in the piece)."""
+        o = self.owned_piece(v)
+        if o is None:
+            return None
+        self.__dict__.setdefault('owned_names_used', set()).add(o[0])
+        return o[2], v - o[0]
+
+    @staticmethod
+    def literal_extent(name):
+        """The bytes of a literal its COMDAT name gives: ??_C@_0<n> (char) and ??_C@_1<n> (wchar_t) encode the
+        length with the terminator in MSVC's number encoding ('0'..'9' for 1..10, else hex digits 'A'..'P' ended by
+        '@'); __real@<hex> is 4 or 8 bytes, __xmm@<hex> 16. None for a name that does not say ($SG statics)."""
+        m = re.match(r'^\?\?_C@_[01]([0-9]|[A-P]+@)', name)
+        if m:
+            t = m.group(1)
+            return int(t) + 1 if t.isdigit() else int(''.join('%x' % (ord(c) - 65) for c in t[:-1]), 16)
+        m = re.match(r'^__(real|xmm)@([0-9a-f]+)(\$|$)', name)
+        if m:
+            return len(m.group(2)) // 2
+        return None
+
+    @staticmethod
+    def literal_bytes(sec, off):
+        """The extent of the literal at offset off of a section: its name's length where it says one, else a string
+        to its terminator (the alignment padding after it is not part of it, as literal_is_original reads it)."""
+        names = [x for x in sec.symbols if x.value == off and x.storage in (2, 3)]
+        for x in names:
+            n = Linker.literal_extent(x.name)
+            if n:
+                return n
+        end = min([x.value for x in sec.symbols if x.value > off] or [len(sec.data)])
+        return len(bytes(sec.data[off:end]).rstrip(b'\0')) + 1
+
+    def hole_census(self, holes, stats):
+        """What holds the original's bytes in each hole of the keyed layout: an object section not keyed (several
+        original places: the split; an extent not the original's), a removed section with an original address (stage
+        3a's deferred sections: nothing kept reaches them, and only the kept-set rule brings them back), or nothing
+        (the original's bytes no object provides and nothing references: an island kept for identity, the debt's
+        second kind). Bytes by class; the rows say per hole."""
+        held = []
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if not self.readonly_data(sec) and not (sec.index in obj.remove and sec.data and
+                                                        not sec.flags & (coff_lib.IMAGE_SCN_CNT_CODE | SCN_MEM_WRITE)):
+                    continue
+                node_keyed = sec.index in obj.keys
+                if node_keyed:
+                    continue
+                places = obj.places.get(sec.index, ())
+                lits = self.literal_places.get((obj.oid, sec.index), ())
+                label = ('a removed section with an original address' if sec.index in obj.remove else
+                         'an object section not keyed')
+                for s, e, a, ok in places:
+                    held.append((a, a + e - s, label))
+                for v, a in lits:
+                    held.append((a, a + self.literal_bytes(sec, v), label))
+        held.sort()
+        starts = [h[0] for h in held]
+        out = collections.Counter()
+        for row in holes:
+            lo, hi = row['hole']
+            cover = {}
+            i = max(0, bisect.bisect_left(starts, lo) - 64)
+            while i < len(held) and held[i][0] < hi:
+                s, e, label = held[i]
+                for x in range(max(s, lo), min(e, hi)):
+                    cover.setdefault(x, label)
+                i += 1
+            by = collections.Counter(cover.values())
+            nonzero = sum(1 for x in range(lo, hi) if x not in cover and (self.prog.read(x, 1) or b'\0') != b'\0')
+            by['nothing (bytes not zero)'] = nonzero
+            by['nothing (zeros)'] = hi - lo - len(cover) - nonzero
+            row['held'] = {k: v for k, v in by.items() if v}
+            for k, v in by.items():
+                out['holes: bytes held by %s' % k] += v
+        stats.update(out)
+        return out
+
+    def data_section_kind(self, obj, sec):
+        """What a read-only data section holds, for the census: an EH table (.xdata$x), an RTTI record (.rdata$r), a
+        literal COMDAT, a vftable, a plain section of the object (several items: a /Od unit's $SG strings among them),
+        or another COMDAT."""
+        names = [obj.original_name(s.index) for s in sec.symbols if s.storage in (2, 3)]
+        if sec.name.startswith('.xdata'):
+            return 'EH table (.xdata$x)'
+        if sec.name.startswith('.rdata$r'):
+            return 'RTTI record (.rdata$r)'
+        if sec.is_comdat and any(LITERAL.match(n) for n in names):
+            return 'literal COMDAT'
+        if any(n.startswith('??_7') for n in names):
+            return 'vftable'
+        if not sec.is_comdat:
+            return 'plain section (no COMDAT)'
+        return 'other COMDAT'
+
+    def member_data_bases(self):
+        """(oid, section) -> original address of the runtime members' kept read-only data: the 192 sections
+        plan_runtime_members verified from the placed code's pointers (data_places), and every other kept read-only
+        section a placed section's pointer reaches, a section without relocations too (a constant table, a string),
+        followed from data to data; each verified by its bytes there, relocated fields aside."""
+        out = dict(getattr(self, 'member_data_places', {}))
+        defs = {}
+        for obj in self.members:
+            for s in obj.coff.symbols.values():
+                if s.storage == 2 and s.section > 0 and s.section not in obj.remove and s.index not in obj.rename:
+                    defs.setdefault(s.name, (obj, s.section, s.value))
+
+        def verified(sec, base):
+            image = self.prog.read(base, len(sec.data))
+            mask = sec.mask()
+            return image is not None and all(mask[i] or sec.data[i] == image[i] for i in range(len(sec.data)))
+        def target_of(obj, secn, n, off, sec):
+            """(obj, section, value) a member's relocation names, and the field's addend."""
+            tsi, delta = obj.target(secn, n)
+            field = (struct.unpack_from('<I', bytes(sec.data), off)[0] + delta) & 0xffffffff
+            s = obj.sym(tsi)
+            if s is not None and s.section > 0 and obj.storage_of(tsi) in (2, 3) and tsi not in obj.rename:
+                return (obj, s.section, s.value), field
+            return defs.get(obj.name_of(tsi)), field
+
+        def forward(work):
+            while work:
+                (oid, secn), base = work.pop()
+                obj = self.objs_by_oid[oid]
+                sec = obj.coff.sections[secn]
+                for n, (off, si, typ) in enumerate(sec.relocs):
+                    if typ != DIR32 or n in obj.drop_rel.get(secn, ()):
+                        continue
+                    t = self.prog.u32(base + off)
+                    if t is None:
+                        continue
+                    tgt, field = target_of(obj, secn, n, off, sec)
+                    if tgt is None:
+                        continue
+                    tobj, tsecn, value = tgt
+                    node = (tobj.oid, tsecn)
+                    tsec = tobj.coff.sections[tsecn]
+                    if node in out or node in self.member_places or tsecn in tobj.remove or \
+                            not self.readonly_data(tsec):
+                        continue
+                    b = (t - field - value) & 0xffffffff
+                    if verified(tsec, b):
+                        out[node] = b
+                        work.append((node, b))
+        forward(sorted(self.member_places.items()) + sorted(out.items()))
+        # (a runtime name the objects' side reads where the original has the runtime's own item: its lib_data address)
+        named = {}
+        for a, size, name, member in self.sv.lib_data:
+            if name:
+                named.setdefault(name, a)
+        for name, (obj, secn, value) in defs.items():
+            node = (obj.oid, secn)
+            sec = obj.coff.sections[secn]
+            if node in out or node in self.member_places or name not in named or not self.readonly_data(sec):
+                continue
+            b = (named[name] - value) & 0xffffffff
+            if verified(sec, b):
+                out[node] = b
+        # (stage 3c1, the manager's G1 answer: a member's read-only section nothing places whose bytes the original's
+        # read-only data holds exactly once, relocated fields aside, stands at that one match, kept for identity:
+        # timeset.obj's day and month names at 0x01100854, _libm_error_.obj's table at 0x010f3100. A short one matches
+        # many places (ios.obj's ?_BADOFF, 0xffffffff): none)
+        rdata = next(s for s in self.prog.img.sections if s['name'] == '.rdata')
+        blob = bytes(self.prog.img.data[rdata['rawptr']:rdata['rawptr'] + rdata['rawsize']])
+        rbase = self.prog.base + rdata['rva']
+        for obj in self.members:
+            for sec in obj.coff.sections[1:]:
+                node = (obj.oid, sec.index)
+                if node in out or node in self.member_places or sec.index in obj.remove or \
+                        not self.readonly_data(sec) or len(sec.data) < 16:
+                    continue
+                mask = sec.mask()
+                runs, i, n = [], 0, len(sec.data)
+                while i < n:                    # (the longest run of unrelocated bytes is the key)
+                    j = i
+                    while j < n and not mask[j]:
+                        j += 1
+                    if j > i:
+                        runs.append((j - i, i))
+                    i = j + 1
+                if not runs or max(runs)[0] < 8:
+                    continue
+                size, k0 = max(runs)
+                key = bytes(sec.data[k0:k0 + size])
+                hits, at = [], blob.find(key)
+                while at >= 0 and len(hits) < 2:
+                    b = rbase + at - k0
+                    if verified(sec, b):
+                        hits.append(b)
+                    at = blob.find(key, at + 1)
+                if len(hits) == 1 and self.data_group(hits[0]) in self.DATA_PREFIX:
+                    out[node] = hits[0]
+                    self.__dict__.setdefault('member_unique_matches', {})[node] = hits[0]
+        # (stage 3c1b: the reverse of the pointers: a member's read-only section no pointer places whose relocations
+        # reach placed sections stands where the original holds those targets' addresses at the relocations' offsets,
+        # two of them agreeing and its bytes verified there: undname.obj's name table, all pointers, after the strings
+        # its unique matches placed; then the forward pass places what the table reaches, the short strings)
+        forward(sorted(out.items()))
+        while True:
+            placed = 0
+            for obj in self.members:
+                for sec in obj.coff.sections[1:]:
+                    node = (obj.oid, sec.index)
+                    if node in out or node in self.member_places or sec.index in obj.remove or \
+                            not self.readonly_data(sec) or not sec.relocs:
+                        continue
+                    votes = collections.Counter()
+                    for n, (off, si, typ) in enumerate(sec.relocs):
+                        if typ != DIR32 or n in obj.drop_rel.get(sec.index, ()):
+                            continue
+                        tgt, field = target_of(obj, sec.index, n, off, sec)
+                        if tgt is None:
+                            continue
+                        tobj, tsecn, value = tgt
+                        tb = out.get((tobj.oid, tsecn), self.member_places.get((tobj.oid, tsecn)))
+                        if tb is None:
+                            continue
+                        for site in self.prog.refs.get((tb + value + field) & 0xffffffff, ()):
+                            votes[site - off] += 1
+                    for b, k in votes.most_common(3):
+                        if k >= 2 and self.data_group(b) in self.DATA_PREFIX and verified(sec, b):
+                            out[node] = b
+                            self.__dict__.setdefault('member_reverse_places', {})[node] = b
+                            forward([(node, b)])
+                            placed += 1
+                            break
+            if not placed:
+                break
+        return out
+
+    def plan_data_keys(self):
+        """Stage 3c1 of docs/milestone3_plan.md: every kept read-only data piece named by its original address with
+        the prefix of the group the original has it in (data_groups), and aligned by data_alignment, so that link.exe
+        lays .rdata out in the original's order with the original's gaps: the objects' sections whose one original
+        base every verified place and kept literal gives and whose bytes are the original's over their whole extent,
+        the runtime members' (member_data_bases), and globals.obj's islands (the generator writes their names and
+        alignments, Globals.island_name and island_frame). Also: the CRT tables at the original's size (the objects'
+        and the members' registration sections whose every entry plan_code and plan_runtime_members deleted leave the
+        image: an emptied entry still takes a slot), and globals.obj's CONST island named CONST, which leaves .rdata.
+        Returns counts; self.data_rows lists every piece of the census (addresses and names only)."""
+        stats = collections.Counter()
+        rows = self.data_rows = []
+        groups = self.data_groups()
+        pieces = []                     # [start, end, own alignment, provider, (obj, section) or island start, kind]
+
+        def note(provider, kind, status, n, spans=(), **kw):
+            stats['%s: %s: %s, sections' % (provider, kind, status)] += 1
+            stats['%s: %s: %s, bytes' % (provider, kind, status)] += n
+            rows.append(dict(provider=provider, kind=kind, status=status, bytes=n, **kw))
+            if spans:           # (where its verified pieces stand in the original: what a hole may be)
+                rows[-1]['spans'] = [[hx(a), m] for a, m in sorted(spans)]
+        # 1. the CRT tables: an emptied registration still takes a slot of the table, so the sections whose every entry
+        # was deleted leave (the objects' .CRT$XCU, 42,112 bytes, and the members' .CRT$XCC in stage 3b2's relink); the
+        # bounds (__xc_a, __xc_z, ...) and the entries that stay are the original's
+        # (an object's .CRT$ section with no live entry at all leaves too: blk_00ac0000_od_ob1_variant.obj has a null
+        # .CRT$XCU entry of 4 bytes with no relocation; a member's without relocations is a bound, __xc_a and the rest)
+        for obj in self.objs + self.members:
+            for sec in obj.coff.sections[1:]:
+                if not sec.name.startswith('.CRT$') or sec.index in obj.remove:
+                    continue
+                if not sec.relocs and (obj in self.members or any(sec.data)):
+                    continue
+                gone = obj.drop_rel.get(sec.index, set())
+                if sec.relocs and sec.index not in obj.drop and len(gone) < len(sec.relocs):
+                    continue
+                if any(s.storage == 2 for s in sec.symbols):
+                    stats['CRT sections emptied but defining a name: kept'] += 1
+                    continue
+                obj.remove.add(sec.index)
+                stats['CRT sections emptied: removed (%s)' % ('members' if obj in self.members else 'objects')] += 1
+                stats['CRT bytes emptied: removed'] += len(sec.data)
+        # 2. the objects' read-only data, by the shapes and owners globals.obj's islands were built around
+        # (data_shapes): a section whole, trimmed to the original's item, or split one piece per item; a copy leaves
+        owned, shapes, copies, sstats = self.data_shapes()
+        stats.update(sstats)
+        if [(o[0], o[1]) for o in owned] != [(o[0], o[1]) for o in getattr(self, 'data_owned_pieces', ())]:
+            raise SystemExit('link.py: the owned data pieces differ from those globals.obj\'s islands were built around')
+        # (rule 6: a piece at a writable original address leaves read-only data, and its references go to the name
+        # globals.obj defines there, or to the name of globals.obj's island around it plus the offset; with neither,
+        # the piece stays where it was, unkeyed, and is counted)
+        store = {}
+        for r in self.generator.storage:
+            store.setdefault(int(r['address'], 16), r['name'])
+        writable, several_places = set(), set()
+        for k, c in enumerate(copies):
+            obj, secn, lo, hi, a, own, kind = c
+            if kind not in ('writable', 'several places', 'rtti'):
+                continue
+            at, name = a, store.get(a)
+            if name is None and self.generator.island_containing(a) is not None:
+                # (an island holds a, but no name stands there: an island a pointer started has none; a storage name
+                # at a, inside the island, is the one the copy's references take)
+                name = store[a] = self.generator.add_storage(a)
+            if name is None:
+                shapes[(obj.oid, secn)] = [(x, y, a if x == lo else b) for x, y, b in shapes[(obj.oid, secn)]]
+                copies[k] = None
+                stats['pieces at a writable original address with no storage of globals.obj there: left'] += 1
+                continue
+            copies[k] = (obj, secn, lo, hi, a, (at, name), kind)
+            if kind == 'writable':
+                writable.add((obj.oid, secn))
+            else:
+                several_places.add((obj.oid, secn))
+        copies = [c for c in copies if c is not None]
+        stats['vftables whose slot -1 reads as the original\'s but is the item before (rule 2): trimmed'] = len(
+            getattr(self, 'slot_minus_1_kept_out', ()))
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index not in obj.remove and not sec.flags & (coff_lib.IMAGE_SCN_CNT_CODE | SKIP_SECTION) and \
+                        sec.flags & SCN_MEM_WRITE and not sec.name.startswith(('.tls', '.CRT$')):
+                    # (writable data is stage 3d's: counted here for the plan's 520 sections of several places)
+                    wb = {a - s for s, e, a, ok in obj.places.get(sec.index, ())}
+                    if len(wb) > 1:
+                        stats['writable sections with several original places (stage 3d)'] += 1
+                        stats['writable sections with several original places (stage 3d), bytes'] += len(sec.data)
+                if sec.index in obj.remove or not self.readonly_data(sec):
+                    continue
+                kind = self.data_section_kind(obj, sec)
+                n = len(sec.data)
+                places = obj.places.get(sec.index, ())
+                where = dict(object=obj.rel, section=sec.index, name=sec.name)
+                # (for the census: the trap's referents a trim takes away, a vftable whose slot -1 rule 2 gave the
+                # original's dword, a class without RTTI in the original, which a trim takes away too)
+                traps = [off for k, (off, si, typ) in enumerate(sec.relocs) if k not in obj.drop_rel.get(sec.index, ())
+                         and obj.name_of(obj.target(sec.index, k)[0]) == '_fnv_unreachable']
+                if traps:
+                    where['trap_referents'] = len(traps)
+                if any((sec.index, s - 4) in obj.constants for s, e, a, ok in places):
+                    where['slot_minus_1'] = "the original's dword (rule 2: no RTTI in the original)"
+                shape = shapes.get((obj.oid, sec.index))
+                if shape is None:
+                    note('objects', kind, 'no verified item', n, **where)
+                    continue
+                live = [(i, r) for i, r in enumerate(shape) if r[2] is not None]
+                if not live:            # a copy of another owner, the whole of it: it leaves (rebind_copies)
+                    obj.remove.add(sec.index)
+                    if sec.relocs:
+                        obj.drop.add(sec.index)
+                    note('objects', kind, 'removed: writable in the original (rule 6: globals.obj\'s storage)'
+                         if (obj.oid, sec.index) in writable else
+                         'removed: items of several places, globals.obj\'s copies own them'
+                         if (obj.oid, sec.index) in several_places else 'removed: a copy of what another piece owns',
+                         n, **where)
+                    continue
+                if any(self.data_group(r[2]) not in self.DATA_PREFIX for i, r in live):
+                    note('objects', kind, 'outside the groups of keyed data', n, **where)
+                    continue
+                own = self.section_alignment(sec)
+                # (a trim drops bytes that define nothing: a vftable's slot -1, slots past its run; dead bytes with a
+                # name of their own, a decomp-only string after the item, are a piece of a split instead)
+                named_dead = any(lo <= x.value < hi for lo, hi, a in shape if a is None for x in sec.symbols
+                                 if x.storage in (2, 3) and x.index not in obj.undefine)
+                if len(shape) == 1:
+                    lo, hi, a = shape[0]
+                    status = 'whole'
+                    pieces.append([a, a + n, own, 'objects', (obj, sec.index), kind])
+                elif len(live) == 1 and (shape[0][2] is None or shape[-1][2] is None) and len(shape) <= 3 and \
+                        not named_dead:
+                    i, (lo, hi, a) = live[0]
+                    obj.trims[sec.index] = (lo, hi)
+                    # (the relocations a trim leaves behind are deleted up front, so nothing counts them as used: the
+                    # trap's referents and rule 2's slot -1)
+                    obj.drop_rel[sec.index] |= {k for k, (off, si, typ) in enumerate(sec.relocs)
+                                                if not (lo <= off and off + 4 <= hi)}
+                    status = 'trimmed to the original\'s item'
+                    stats['trimmed: bytes dropped before the item'] += lo
+                    stats['trimmed: bytes dropped after the item'] += n - hi
+                    stats['trimmed: relocations dropped'] += sum(1 for k, (off, si, typ) in enumerate(sec.relocs)
+                                                                 if not (lo <= off < hi) and
+                                                                 k not in obj.drop_rel.get(sec.index, ()))
+                    stats['trimmed: trap referents dropped'] += sum(1 for off in traps if not lo <= off < hi)
+                    if not self.same_structure(sec, lo, a, hi - lo):
+                        raise SystemExit('link.py: %s #%d trimmed to [%d, %d) is not the original\'s at %s'
+                                         % (obj.rel, sec.index, lo, hi, hx(a)))
+                    pieces.append([a, a + hi - lo, own, 'objects', (obj, sec.index), kind])
+                elif sec.is_comdat:
+                    # (a COMDAT holding several items is not split: none in the census at G1)
+                    note('objects', kind, 'a COMDAT holding items of several places (not split)', n, **where)
+                    continue
+                else:
+                    obj.splits[sec.index] = [[lo, hi, None, 1] for lo, hi, a in shape]
+                    obj.drop_rel[sec.index] |= {k for k, (off, si, typ) in enumerate(sec.relocs)
+                                                if any(lo <= off < hi for lo, hi, a in shape if a is None)}
+                    status = 'split'
+                    stats['split: pieces keyed'] += len(live)
+                    stats['split: pieces dead (removed)'] += len(shape) - len(live)
+                    stats['split: bytes dead (removed)'] += sum(hi - lo for lo, hi, a in shape if a is None)
+                    for i, (lo, hi, a) in live:
+                        pieces.append([a, a + hi - lo, own, 'objects', (obj, sec.index, i), kind])
+                stats['objects: sections %s' % status] += 1
+                if len(where) > 3:      # (the census lists what a trim or split took: trap referents, slot -1)
+                    rows.append(dict(provider='objects', kind=kind, status=status, bytes=n, **where))
+        stats.update(self.rebind_copies(copies))
+        stats.update(self.owned_names(owned))
+        # 3. the runtime members' read-only data
+        bases = getattr(self, 'member_owner_bases', None) or self.member_data_bases()
+        referenced = None
+        for obj in self.members:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or not self.readonly_data(sec):
+                    continue
+                kind = self.data_section_kind(obj, sec)
+                base = bases.get((obj.oid, sec.index))
+                where = dict(object=obj.label, section=sec.index, name=sec.name,
+                             names=sorted(s.name for s in sec.symbols if s.storage == 2)[:3])
+                shape = shapes.get((obj.oid, sec.index))
+                if base is not None and shape and shape[0][2] is None:
+                    # (a copy of a piece an object owns: a COMDAT both define, objects first; rebind_copies)
+                    obj.remove.add(sec.index)
+                    if sec.relocs:
+                        obj.drop.add(sec.index)
+                    note('members', kind, 'removed: a copy of what another piece owns', len(sec.data), **where)
+                    continue
+                if base is None:
+                    if referenced is None:      # (every name a live relocation of a kept section refers to)
+                        referenced = set()
+                        for o in self.objs + self.members:
+                            for s2 in o.coff.sections[1:]:
+                                if s2.index in o.remove or s2.index in o.drop or s2.flags & SKIP_SECTION:
+                                    continue
+                                gone = o.drop_rel.get(s2.index, ())
+                                for n, (off, si, typ) in enumerate(s2.relocs):
+                                    if n not in gone and (s2.index, n) not in o.redirect:
+                                        referenced.add(o.name_of(si))
+                    names = {s.name for s in sec.symbols if s.storage == 2}
+                    targets = {s.index for s in obj.coff.symbols.values() if s.section == sec.index}
+                    inner = any(si in targets for s2 in obj.coff.sections[1:]
+                                if s2.index != sec.index and s2.index not in obj.remove for off, si, typ in s2.relocs)
+                    if not names & referenced and not inner:
+                        # (the kept-set rule: no original address and nothing kept reaches it, ios.obj's ?_BADOFF)
+                        obj.remove.add(sec.index)
+                        note('members', kind, 'removed: no original address, nothing refers to it', len(sec.data),
+                             **where)
+                        continue
+                    note('members', kind, 'no original address', len(sec.data), **where)
+                    continue
+                group = self.data_group(base)
+                if group not in self.DATA_PREFIX:
+                    note('members', kind, 'outside the groups of keyed data (%s)' % group, len(sec.data), base=hx(base),
+                         **where)
+                    continue
+                pieces.append([base, base + len(sec.data), self.section_alignment(sec), 'members', (obj, sec.index),
+                               kind])
+        # 4. globals.obj's islands of read-only data (CONST's leaves .rdata: its own image section, as the original's)
+        gl = self.generator
+        self.data_island_keys = {}
+        for isl in gl.islands:
+            if isl['kind'] == 'const':
+                self.data_island_keys[isl['start']] = ('CONST', 16)
+                stats['globals.obj: the CONST island named CONST (its own image section)'] += 1
+                continue
+            if isl['kind'] != 'rdata':
+                continue
+            group = self.data_group(isl['start'])
+            if group not in self.DATA_PREFIX or self.data_group(isl['end'] - 1) != group:
+                note('globals.obj', 'island', 'outside the groups of keyed data (%s)' % group,
+                     isl['end'] - isl['start'], base=hx(isl['start']))
+                continue
+            pieces.append([isl['start'], isl['end'], 16, 'globals.obj', isl['start'], 'island'])
+        # 5. what keeps link.exe's own place: the end of the CRT tables, the debug directory, the TLS directory, the
+        # CodeView record, the .rtc pointers, the import directory (anchors: the keys around them are aligned to them)
+        anchors = [g for g in groups if g[2] not in self.DATA_PREFIX]
+        # 6. the alignment rule, in the original's order (which link.exe's group order follows: G, the TLS directory,
+        # the record, r, .rtc, x); a piece that overlaps the one before it, or comes after a hole, keeps its own
+        # alignment as far as its address allows (counted: an extent that is not the original's)
+        everything = sorted([[lo, hi, 16, 'anchor', g, g] for lo, hi, g in anchors] + pieces, key=lambda p: (p[0], p[1]))
+        prev_end, prev = None, None
+        self.data_key_rows = []
+        for p in everything:
+            start, end, own, provider, ref, kind = p
+            if provider != 'anchor':
+                gap = start - prev_end if prev_end is not None else 0
+                al = self.data_alignment(start, gap, own) if gap >= 0 else None
+                if gap < 0:
+                    stats['overlaps (%s over %s)' % (prev[3], provider)] += 1
+                    rows.append(dict(provider=provider, kind=kind, status='overlaps the piece before it', base=hx(start),
+                                     bytes=end - start, by=prev[3], by_kind=prev[5], by_base=hx(prev[0]),
+                                     by_bytes=prev[1] - prev[0]))
+                elif al is None:
+                    stats['holes before a piece (gap of 16 or more, or more than its address allows)'] += 1
+                    stats['holes, bytes'] += gap
+                    rows.append(dict(provider=provider, kind=kind, status='after a hole', base=hx(start), gap=gap,
+                                     bytes=end - start, after=prev[3], after_kind=prev[5], hole=[prev_end, start]))
+                if al is None:
+                    al = max(1, min(own, min(start & -start, 16)))
+                prefix = self.DATA_PREFIX[self.data_group(start)]
+                key = '%s%08x' % (prefix, start)
+                if provider == 'globals.obj':
+                    self.data_island_keys[ref] = (key, al)
+                elif len(ref) == 3:             # a piece of a split section (Obj.write splits, then names it)
+                    obj, secn, i = ref
+                    obj.splits[secn][i][2:] = [key, al]
+                else:
+                    obj, secn = ref
+                    obj.keys[secn] = (key, al)
+                stats['keyed: %s, %s (%s)' % (prefix, provider, kind)] += 1
+                stats['keyed bytes: %s' % provider] += end - start
+                stats['alignment %d' % al] += 1
+                self.data_key_rows.append((start, end, al, key, provider, kind,
+                                           ref if provider == 'globals.obj' else '%s #%d%s' % (
+                                               getattr(ref[0], 'label', ref[0].rel), ref[1],
+                                               ' piece %d' % ref[2] if len(ref) == 3 else '')))
+            if prev_end is None or end > prev_end:
+                prev_end, prev = end, p
+        stats['keys that two or more pieces carry'] = sum(
+            1 for k, v in collections.Counter(r[3] for r in self.data_key_rows).items() if v > 1)
+        holes = [r for r in rows if r['status'] == 'after a hole']
+        self.hole_census(holes, stats)
+        for r in holes:
+            r['hole'] = [hx(x) for x in r['hole']]
+        return stats
 
     def undo_kept_set(self):
         """Give back what plan_kept_set removed and deleted (before deciding again with more roots)."""
@@ -4592,6 +5881,7 @@ def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=()):
             out['tls'].update(names_checked=len(placed), names_at_another_offset=len(off), examples=off[:5])
     out['rva0'] = rva0_references(new, symbols)
     out['placeholders'] = placeholder_references(new, symbols, placeholders)
+    out['alignment'] = alignment_references(new, old, mapfile)
     for d in ('LOAD_CONFIG', 'RESOURCE', 'BASERELOC', 'TLS', 'DEBUG'):
         out['directory_' + d.lower()] = bool(new.dir(d)[0])
     # A section the kept set removed (IMAGE_SCN_LNK_REMOVE, relocations deleted) must not be in the image: under
@@ -4607,6 +5897,90 @@ def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=()):
     out['removed_code_in_image'] = len(leaked.get('code', []))
     out['removed_sections_checked'] = dict(sections=len(removed), with_symbols=sum(1 for r in removed if r[2]))
     return out
+
+
+# Packed SSE instructions whose memory operand must be 16-byte aligned (the second opcode byte after 0F, without a
+# prefix and with 66): movaps/movapd/movdqa and the packed arithmetic, logic, compare and shuffle forms. Not the
+# unaligned or scalar forms (movups, movdqu: F3 0F 6F; movss/movsd and the scalar arithmetic: F3/F2 prefixes).
+SSE_ALIGNED = {0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5c, 0x5d, 0x5e, 0x5f, 0xc2, 0xc6, 0x14, 0x15, 0x51,
+               0x52, 0x53, 0x5b}
+SSE_ALIGNED_66 = SSE_ALIGNED | {0x6f, 0x7f, 0xdb, 0xdf, 0xeb, 0xef, 0xfe, 0xfa, 0xd4, 0xfb, 0x66, 0x76, 0x72, 0x73,
+                                0x71, 0x62, 0x6a, 0x6c, 0x6d, 0x61, 0x69, 0x60, 0x68, 0x70}
+KEYED_DATA = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+(\.rdata\$[Gr]|\.xdata\$x)([0-9a-f]{8})\s+'
+                        r'DATA\s*$', re.I)
+
+
+def base_relocations(img):
+    """Every HIGHLOW base relocation of an image (the VA of the patched dword), in the table's order."""
+    out = []
+    rva, size = img.dir('BASERELOC')
+    end = rva + size
+    while rva < end:
+        page, block = struct.unpack_from('<II', img.data, img.off(rva))
+        if block < 8:
+            break
+        for i in range((block - 8) // 2):
+            e, = struct.unpack_from('<H', img.data, img.off(rva) + 8 + 2 * i)
+            if e >> 12 == 3:
+                out.append(img.base + page + (e & 0xfff))
+        rva += block
+    return out
+
+
+def alignment_references(new, old, mapfile):
+    """Stage 3c1 (the manager's gate after launch 113, exit 3 like rva0's): the relink keeps the original's data
+    alignment. Every packed SSE instruction of .text with an absolute operand (a relocated disp32, [disp32] or
+    [disp32 + index * scale]) whose target is 16-byte aligned in the original addresses a 16-aligned target in the
+    relink: .text is at the original addresses in both images, so the site is the same and the relink's target is its
+    dword there (launch 113: hkRotation::set's movaps at 0x00cb2da9 and 0x00cb2dd6 and xorps at 0x00cb2dea read
+    constants of an island keyed with alignment 8 while the layout around it stood off its original addresses, and the
+    game faulted at 1.98 s). And every keyed piece of .rdata's groups (.rdata$G, .rdata$r, .xdata$x, by the map's
+    section lines) stands at its original address modulo 16, or at the original address itself."""
+    text = next(s for s in old.sections if s['name'] == '.text')
+    lo, hi = old.base + text['rva'], old.base + text['rva'] + text['vsize']
+
+    def u32(img, va):
+        return struct.unpack_from('<I', img.data, img.off(va - img.base))[0]
+    sse, bad = 0, []
+    for s in base_relocations(old):
+        if not lo + 6 <= s < hi:
+            continue
+        for back, form in ((1, 'disp32'), (2, 'disp32+index')):
+            b = old.data[old.off(s - old.base) - back - 3:old.off(s - old.base)]
+            modrm = b[3]
+            if form == 'disp32' and modrm & 0xc7 != 0x05:
+                continue
+            if form == 'disp32+index' and (modrm & 0xc7 != 0x04 or b[4] & 0x07 != 0x05):
+                continue
+            if b[1] != 0x0f or b[0] in (0xf2, 0xf3):
+                continue
+            if not (b[2] in SSE_ALIGNED_66 if b[0] == 0x66 else b[2] in SSE_ALIGNED):
+                continue
+            t0 = u32(old, s)
+            if t0 % 16:
+                continue
+            sse += 1
+            t1 = u32(new, s)
+            if t1 % 16:
+                bad.append('0x%08x: the original 0x%08x, the relink 0x%08x' % (s, t0, t1))
+            break
+    rdata = next((x for x in new.sections if x['name'] == '.rdata'), None)
+    keyed, off16, at = 0, [], 0
+    if rdata is not None:
+        with open(mapfile, encoding='latin-1') as f:
+            for line in f:
+                m = KEYED_DATA.match(line)
+                if not m or int(m.group(1), 16) != 2:
+                    continue
+                a = int(m.group(5), 16)
+                r = new.base + rdata['rva'] + int(m.group(2), 16)
+                keyed += 1
+                at += r == a
+                if (r - a) % 16:
+                    off16.append('%s%s at 0x%08x' % (m.group(4), m.group(5), r))
+    return dict(ok=not bad and not off16, sse_operands=sse, sse_misaligned=len(bad), sse_examples=bad[:8],
+                keyed_pieces=keyed, at_the_original_address=at, off_the_original_modulo_16=len(off16),
+                off16_examples=off16[:8])
 
 
 def placeholder_references(img, symbols, placeholders):
@@ -4857,7 +6231,10 @@ def main():
     ap.add_argument('--out-dir', default=TOOLCHAIN + '/link')
     ap.add_argument('--report', default=os.path.join(ROOT, 'tools', 'out', 'link.json'))
     ap.add_argument('--manifest', default=os.path.join(ROOT, 'tools', 'out', 'code_islands.json'))
-    ap.add_argument('--pdb', action='store_true', help='also write a PDB (/DEBUG; the /OPT stays NOREF,NOICF)')
+    ap.add_argument('--pdb', action='store_true', help='also write a PDB (/DEBUG; the /OPT stays NOREF,NOICF); the '
+                                                         'final step does by default since stage 3c1')
+    ap.add_argument('--no-debug', dest='debug', action='store_false',
+                    help='milestone 3, stage 3c1: link without /DEBUG (no debug directory, no CodeView record, no PDB)')
     ap.add_argument('--no-original-rtti', action='store_true',
                     help="keep the decomp's RTTI hierarchies (to measure them with tools/rtti_classes.py)")
     ap.add_argument('--no-link', action='store_true', help='plan and write the inputs, do not run link.exe')
@@ -4908,6 +6285,9 @@ def main():
         L.log('layout: %s' % result['layout'])
         result['thread-local sections'] = dict(L.finish_tls())
         L.log('thread-local sections: %s' % result['thread-local sections'])
+        if level >= 4:      # (stage 3c1: one storage per original address of a literal, before the kept set)
+            result['literal addresses'] = dict(L.plan_literal_addresses())
+            L.log('literal addresses: %s' % result['literal addresses'])
     provided_by_globals = {r['name'] for r in gl.rows if r['kind'] == 'data' and r['resolution'] in (
         'storage', 'absolute', 'placeholder')} | set(gl.aliases)
     defs = L.definitions()
@@ -4992,7 +6372,7 @@ def main():
         extra_roots |= set(bad_prune)
     else:
         raise SystemExit('link.py: the generated objects still use removed definitions: %s' % bad_prune[:5])
-    if L.islands is not None:
+    def write_manifest(cstats):
         with open(args.manifest, 'w', encoding='utf-8') as f:
             json.dump(dict(note='tools/link.py: code copied from the owner\'s image into code.obj (debt: each range '
                                 'should become source). Addresses and names only; gitignored.',
@@ -5001,6 +6381,8 @@ def main():
                                          for s, e, w in getattr(L.islands, 'placeholders', [])],
                            refused={hx(k): v for k, v in L.islands.refused.items()},
                            unresolved=L.islands.unresolved, thunks=[[n, t[0]] for n, t in L.thunks]), f, indent=1)
+    if L.islands is not None:
+        write_manifest(cstats)
     with open(os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'), 'w', encoding='utf-8') as f:
         json.dump(dict(note='tools/link.py: the data islands of globals.obj as linked (addresses and names only; '
                             'gitignored).', islands=[dict(start=hx(i['start']), end=hx(i['end']), kind=i['kind'],
@@ -5048,6 +6430,75 @@ def main():
         L.log('runtime members kept set: %s' % result['runtime members kept set'])
         for k, rows in sorted(L.member_rows.items()):
             L.log('  %s: %d, e.g. %s' % (k, len(rows), rows[:3]))
+        # 7b. (stage 3c1, the manager's G1 answer) the runtime members' placed read-only data owns its addresses
+        # (data_shapes), and every hole of .rdata's keyed groups is held (Globals.hole_starts, the G1 rows): the
+        # islands are built once more, around the members' pieces and with the holes' storage, so that nothing in
+        # G, r and x stands off its original address (zero displacement)
+        L.member_owner_bases = L.member_data_bases()
+        L.hold_holes = True
+        code_added = False
+        for again in range(1, 6):
+            gl.code_targets = {}
+            gl.build()
+            if L.islands is None or not L.islands.pending:
+                break
+            code_added = True           # (islands of the holes point at code no island provides yet)
+            L.islands.close()
+            for a in sorted(L.islands.data_needs):
+                L.canon(a)
+        # (written once here as the rounds above write it: the islands' pointers name the owned pieces they reach,
+        # and plan_data_keys defines those names, owned_names)
+        gl.emit(os.path.join(out_dir, 'globals.obj'))
+        if code_added:
+            cstats = L.islands.emit(os.path.join(out_dir, 'code.obj'), getattr(L, 'init_table', None), L.thunks,
+                                    L.placeholder_spans() if args.placeholders else ())
+            result['code_islands'] = dict(cstats, refused=len(L.islands.refused), unresolved=len(L.islands.unresolved))
+            write_manifest(cstats)
+        result['islands built again (stage 3c1)'] = dict(
+            builds=again, islands=len(gl.islands), code_islands_added=code_added,
+            member_pieces=len(L.member_owner_bases), member_unique_matches=len(getattr(L, 'member_unique_matches', {})),
+            hole_rows=dict(collections.Counter(getattr(gl, 'hole_rows', {}).values())))
+        L.log('islands built again: %s' % result['islands built again (stage 3c1)'])
+        # 8. the data keys: every kept read-only data piece named by its original address with its group's prefix
+        # (milestone 3, stage 3c1); globals.obj written again with its islands' keys (the islands are the same)
+        L.code_obj_path = os.path.join(out_dir, 'code.obj')
+        result['data keys'] = dict(L.plan_data_keys())
+        L.log('data keys: %s' % result['data keys'])
+        # the trap (.rdata$Gfnvtrap since stage 3b2): once the extents rule took every slot past the end of an original
+        # item, nothing points at it, and code.obj is written again without it (stage 3c1)
+        result['data keys']['trap referents left'] = L.trap_referents()
+        if not result['data keys']['trap referents left'] and L.islands is not None and L.islands.trap:
+            L.islands.trap = None
+            cstats = L.islands.emit(os.path.join(out_dir, 'code.obj'), getattr(L, 'init_table', None), L.thunks,
+                                    L.placeholder_spans() if args.placeholders else ())
+            result['code_islands'] = dict(cstats, refused=len(L.islands.refused), unresolved=len(L.islands.unresolved),
+                                          trap='gone: no referent left')
+            result['data keys'].update(L.define_late_handed(os.path.join(out_dir, 'code.obj')))
+        gl.code_targets = {}
+        gstats = gl.emit(os.path.join(out_dir, 'globals.obj'))
+        compared, relocs, symbols, bad = gl.verify(os.path.join(out_dir, 'globals.obj'))
+        if bad:
+            raise SystemExit('globals.obj (keyed) does not reproduce the image (%d differences)' % bad)
+        if L.islands is not None and L.islands.pending:
+            raise SystemExit('link.py: globals.obj keyed asks for code islands code.obj does not hold: %s'
+                             % sorted(L.islands.pending)[:5])
+        result['globals']['verified_bytes_keyed'] = compared
+        with open(os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(note='tools/link.py: the data islands of globals.obj as linked (addresses and names only; '
+                                'gitignored).', islands=[dict(start=hx(i['start']), end=hx(i['end']), kind=i['kind'],
+                                                              section=gl.island_name(i), origin=sorted(i['origins']))
+                                                         for i in gl.islands],
+                           symbols=gl.symbols, added=sorted(gl.extra.values()),
+                           code_targets={k: hx(v) for k, v in gl.code_targets.items()}), f, indent=0)
+        with open(os.path.join(ROOT, 'tools', 'out', 'link_data_keys.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(note='tools/link.py: the original\'s groups of .rdata, every kept read-only data piece by its '
+                                'key and alignment, and the census of what is not keyed (stage 3c1), for '
+                                'tools/layout_diff.py. Addresses and names only; gitignored.',
+                           groups=[dict(start=hx(lo), end=hx(hi), group=g) for lo, hi, g in L.data_groups()],
+                           keys=[dict(start=hx(s), end=hx(e), align=al, key=k, provider=p, kind=kd, what=w)
+                                 for s, e, al, k, p, kd, w in L.data_key_rows],
+                           census=L.data_rows, absolute_storage=getattr(L, 'absolute_storage', []),
+                           stats=result['data keys']), f, indent=0)
         with open(os.path.join(ROOT, 'tools', 'out', 'link_keys.json'), 'w', encoding='utf-8') as f:
             json.dump(dict(note='tools/link.py: every kept code section of the objects by its key (.text$<original '
                                 'address>) and alignment, and the kept code sections left without one, for '
@@ -5088,6 +6539,10 @@ def main():
                 left_out.append(obj.label)      # (every section of it left: none is the original's)
                 continue
             inc = L.member_include(obj)         # (first: it may give a placed static a public name)
+            if inc is None and getattr(obj, 'found_by_bytes', False) and not any(
+                    len(r[6]) and r[6].startswith(obj.label) for r in L.data_key_rows if isinstance(r[6], str)):
+                left_out.append(obj.label)      # (found by its bytes, all of them an object's copy: assert.obj's)
+                continue
             if inc is None:
                 raise SystemExit('link.py: %s keeps no section that defines a name (/INCLUDE needs one)' % obj.label)
             includes.append(inc)
@@ -5124,13 +6579,27 @@ def main():
     name = EXE if args.step == 'final' else 'step_%s.exe' % args.step
     stem = os.path.splitext(name)[0]
     options = list(LINK_OPTIONS) + ['/OUT:' + os.path.join(out_dir, name), '/MAP:' + os.path.join(out_dir, stem + '.map')]
-    if args.pdb:
+    if level >= 4 and args.debug:
+        # Stage 3c1 (docs/milestone3_plan.md, Part 3, decision b): the original was linked with /DEBUG, so link.exe
+        # writes the debug directory at the head of plain .rdata and the CodeView record in .rdata$debug, the
+        # original's places once the groups around them are keyed. The PDB goes to the out-dir; the record's path is
+        # the original's, read from your image's own record at link time (a record of a name, like /PDBALTPATH's
+        # purpose: never committed). Its GUID, its age and the directory's time stamp are the link's own (the kit's
+        # checkpoint zeroes them). /INCREMENTAL:NO stays: /DEBUG turns incremental linking on otherwise.
+        from pe_info import debug as debug_directory
+        record = next((d for d in debug_directory(L.prog.img) if d.get('pdb_path')), None)
+        options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
+        if record:
+            options += ['/PDBALTPATH:' + record['pdb_path']]
+        result['debug'] = dict(pdb=os.path.join(out_dir, stem + '.pdb'), pdbaltpath=bool(record))
+    elif args.pdb:
         options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
     options += ['/INCLUDE:' + n for n in includes]
     all_inputs = paths + generated + [alias_path, res] + imports_obj + libs
     rsp = os.path.join(out_dir, stem + '.rsp')
     with open(rsp, 'w', encoding='latin-1') as f:
         f.write('\n'.join(options + ['"%s"' % p for p in all_inputs]) + '\n')
+    provided |= {n for o in L.objs for n, s, v in o.late_defs}     # (stage 3c1: names of owned data pieces)
     predicted = L.predicted_unresolved(provided, aliases)
     result['predicted_unresolved'] = len(predicted)
     result['missing_owner_addresses'] = len(L.missing)
@@ -5161,6 +6630,9 @@ def main():
     gate_failed = False
     if not args.no_link:
         L.log('linking %d objects (%d edited) + %d generated ...' % (len(paths), edited, len(generated) + 1))
+        pdb = os.path.join(out_dir, stem + '.pdb')
+        if '/PDB:' + pdb in options and os.path.exists(pdb):
+            os.remove(pdb)          # (a new PDB each link: its age is 1, as the original's; an old one would raise it)
         t1 = time.time()
         code, text = run_tool('link', ['@' + rsp], os.path.join(out_dir, stem + '.log'))
         unresolved, duplicates, count, codes = parse(text)
@@ -5196,6 +6668,10 @@ def main():
                 gate_failed = True
                 L.log('link.py: GATE FAILED: something reaches a placeholder: %s'
                       % json.dumps(result['checks']['placeholders']))
+            if not result['checks']['alignment']['ok']:        # a gate since launch 113 (stage 3c1)
+                gate_failed = True
+                L.log('link.py: GATE FAILED: data off the original\'s alignment (an aligned SSE load would fault): %s'
+                      % json.dumps(result['checks']['alignment']))
             listed = [(obj.name_of(si), size, os.path.basename(obj.rel).lower())
                       for a, (obj, si, size) in L.code_owner.items()]
             with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:

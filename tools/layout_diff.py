@@ -1061,11 +1061,26 @@ class Layout:
         return out
 
     # -- data -------------------------------------------------------------------------------------------------------
+    def runtime_data_addresses(self):
+        """{name: original address} of the runtime's data that A1.3's inventory places (tools/out/undefined.json,
+        data_placements: what the original's runtime code addresses there, by name): the runtime members' data symbols
+        count with an original address from stage 3c1 on, as the members' code does by the inventory."""
+        if not hasattr(self, '_rt_data'):
+            self._rt_data = {}
+            path = getattr(self.args, 'undefined', None)
+            if path and os.path.exists(path):
+                with open(path, encoding='utf-8') as f:
+                    for a, size, name, external, where in json.load(f).get('data_placements', []):
+                        if name and where.endswith(')'):        # libcmt.lib(member.obj): the runtime's
+                            self._rt_data.setdefault(name, int(a, 16))
+        return self._rt_data
+
     def data(self):
         unit_maps = collections.defaultdict(dict)
         for ui, u in enumerate(self.units):
             unit_maps[self.unit_object.get(ui, '')].update({k: int(v, 16) for k, v in u['symbols'].items()})
         gsyms = (self.gmap or {}).get('symbols', {})
+        rt_data = self.runtime_data_addresses()
         data_sections = {s['name'] for s in self.orig.sections if not s['characteristics'] & 0x20}
         rows = collections.defaultdict(list)
         unknown = collections.Counter()
@@ -1084,11 +1099,15 @@ class Layout:
             elif ol in unit_maps and name in unit_maps[ol]:
                 a = unit_maps[ol][name]
             prov = self.provider('x (%s)' % obj)
+            if a is None and prov == 'runtime' and name in rt_data:
+                a = rt_data[name]               # (the inventory's data placement: stage 3c1 on)
             # (an object's address from its unit's map is named as such: the map says where the unit put the name,
             # the bytes there are not compared; link.py's places are the verified ones. A symbol inside a verified
             # piece of its section is one of those places, so "without" means outside every verified piece)
             known = ("with an original address: its unit's map (bytes not verified)" if a is not None and
-                     prov == 'object' and not m else 'with an original address' if a is not None else
+                     prov == 'object' and not m else
+                     "with an original address: the inventory's data placement" if a is not None and prov == 'runtime'
+                     else 'with an original address' if a is not None else
                      'at an original address by construction (a name its map does not list)' if prov == 'globals.obj'
                      else "with an original address by link.py's places (a verified place, a kept literal)"
                      if name in self.places.get(ol, ()) else
@@ -1160,6 +1179,148 @@ class Layout:
                 examples[cause].append('%s %s -> %s %s, change %d' % (hx(a0), l0[:60], hx(a1), l1[:60],
                                                                       (r1 - a1) - (r0 - a0)))
         return dict(by_cause=dict(causes.most_common()), examples=dict(examples))
+
+    # -- the data keys (stage 3c1 on) ---------------------------------------------------------------------------
+    KEY_DATA = re.compile(r'^(\.rdata\$G|\.rdata\$r|\.xdata\$x)([0-9a-f]{8})$')
+    OWN_GROUPS = ('.idata$', '.CRT$', '.rdata$T', '.rdata$debug', '.rtc$', '.edata')
+
+    def data_groups(self):
+        """Stage 3c1: .rdata by the original's groups (link.py's record of them, tools/out/link_data_keys.json: the IAT,
+        the CRT tables, the debug directory, G, the TLS directory, the CodeView record, r, the .rtc pointers, x, the
+        imports) against the relink. For each group: where it starts in both (the directories, the map's groups, the
+        first key); its keyed pieces (.rdata$G<address>, .rdata$r<address>, .xdata$x<address>, the map's group table)
+        at their original address, their runs of one displacement and every break by its cause (out of order; an
+        extent: the piece before is longer than the original's span to this one; a hole: the original has bytes there
+        no key holds; an unkeyed contribution of the relink in between; alignment); the relink's unkeyed
+        contributions (plain .rdata before every key, a bare .rdata$r or .xdata$x, a name of no address such as the
+        trap's .rdata$Gfnvtrap) with what the map names in them; and its raw bytes compared at the same address, and
+        outside the dwords both images relocate."""
+        rec = self.load(getattr(self.args, 'data_keys', None))
+        if not rec:
+            return None
+        o, n = self.orig, self.new
+        sec = next((s for s in n.sections if s['name'] == '.rdata'), None)
+        if sec is None:
+            return None
+        lo_r, hi_r = n.base + sec['rva'], n.base + sec['rva'] + sec['vsize']
+        groups = sorted((va, ln, name) for va, ln, name in self.groups if lo_r <= va < hi_r or (va == hi_r and not ln))
+        keys = sorted((int(m.group(2), 16), va, ln, m.group(1)) for va, ln, name in groups
+                      for m in [self.KEY_DATA.match(name)] if m)
+        unkeyed = [(va, ln, name) for va, ln, name in groups if not self.KEY_DATA.match(name)]
+
+        def directory(img, d):
+            rva, size = img.dir(d)
+            return img.base + rva if rva else None
+
+        def record_va(img):
+            rva, size = img.dir('DEBUG')
+            if not rva:
+                return None
+            ln, at = struct.unpack_from('<II', img.data, img.off(rva) + 16)
+            return img.base + at
+
+        def first(prefix):
+            return min((va for va, ln, name in groups if name.startswith(prefix)), default=None)
+        relink_start = {'IAT': directory(n, 'IAT'), 'CRT': first('.CRT$'), 'debug directory': directory(n, 'DEBUG'),
+                        'G': min((va for a, va, ln, p in keys if p == '.rdata$G'), default=None),
+                        'TLS directory': directory(n, 'TLS'), 'record': record_va(n),
+                        'r': min((va for a, va, ln, p in keys if p == '.rdata$r'), default=None),
+                        'rtc': first('.rtc$'),
+                        'x': min((va for a, va, ln, p in keys if p == '.xdata$x'), default=None),
+                        'imports': directory(n, 'IMPORT')}
+        prefix_of = {'G': '.rdata$G', 'r': '.rdata$r', 'x': '.xdata$x'}
+        out = []
+        for g in rec['groups']:
+            lo, hi, name = int(g['start'], 16), int(g['end'], 16), g['group']
+            row = dict(group=name, original=[hx(lo), hx(hi)], bytes=hi - lo, relink_start=hx(relink_start.get(name)),
+                       at_its_original_address=relink_start.get(name) == lo)
+            if name in prefix_of:
+                ks = [(a, va, ln) for a, va, ln, p in keys if p == prefix_of[name]]
+                row.update(self.data_key_runs(ks, unkeyed))
+            # raw bytes of the group at the same address, and outside the dwords both images relocate
+            ob, nb = self.image_bytes(o, lo, hi - lo), self.image_bytes(n, lo, hi - lo)
+            if ob and len(nb) == len(ob):
+                c = compare_bytes(ob, nb)
+                fields = sorted(v - lo for v in self.relocs_both if lo <= v < hi - 3)
+                masked = bytearray(len(ob))
+                for f in fields:
+                    masked[f:f + 4] = b'\1\1\1\1'
+                differ = sum(1 for i in range(len(ob)) if ob[i] != nb[i] and not masked[i]) if c['equal'] < len(ob) else 0
+                row.update(bytes_equal_raw=c['equal'], first_difference=hx(lo + c['first_difference'])
+                           if c['first_difference'] is not None else None,
+                           differing_outside_relocated_dwords=differ, relocated_dwords_in_both=len(fields))
+            out.append(row)
+        # the relink's unkeyed contributions to .rdata, by what the map names in them
+        contrib = []
+        for va, ln, name in unkeyed:
+            if not ln:
+                continue
+            own = name.startswith(self.OWN_GROUPS)
+            syms = sorted((v, obj) for nm, v, obj, static, fn in self.syms if va <= v < va + ln and nm not in self.alias_names)
+            by = collections.Counter()
+            for i, (v, obj) in enumerate(syms):
+                by[self.provider('x (%s)' % obj)] += (syms[i + 1][0] if i + 1 < len(syms) else va + ln) - v
+            if syms and syms[0][0] > va:
+                by["(before the first name: link.exe's own or nameless)"] += syms[0][0] - va
+            contrib.append(dict(group=name, start=hx(va), bytes=ln, linkers_own_group=own, by_provider=dict(by),
+                                first_names=['%s (%s)' % (nm, obj) for nm, v, obj, static, fn in self.syms
+                                             if va <= v < va + ln][:4]))
+        return dict(groups=out, keys=len(keys), keys_at_original_address=sum(1 for a, va, ln, p in keys if a == va),
+                    keys_at_original_address_bytes=sum(ln for a, va, ln, p in keys if a == va),
+                    unkeyed_contributions=[c for c in contrib if not c['linkers_own_group']],
+                    linkers_own_groups=[c for c in contrib if c['linkers_own_group']],
+                    census=rec.get('stats'))
+
+    def orig_bytes(self, va, n):
+        return self.image_bytes(self.orig, va, n)
+
+    @staticmethod
+    def image_bytes(img, va, n):
+        """n file-backed bytes of img at va, or b'' where they are not all in the file."""
+        try:
+            at, end = img.off(va - img.base), img.off(va + n - 1 - img.base) + 1
+        except ValueError:
+            return b''
+        return bytes(img.data[at:end]) if n > 0 and end - at == n else b''
+
+    def data_key_runs(self, ks, unkeyed):
+        """The keys of one group in original order: at their original address, runs of one displacement, and every
+        break by its cause."""
+        ustarts = sorted((va, va + ln, name) for va, ln, name in unkeyed if ln)
+        runs, causes, examples, shift = [], collections.Counter(), collections.defaultdict(list), collections.Counter()
+        for i, (a, va, ln) in enumerate(ks):
+            d = va - a
+            if runs and runs[-1]['delta'] == d:
+                runs[-1].update(end=a + ln, last=i)
+                continue
+            if runs:
+                pa, pva, pln = ks[i - 1]
+                inside = [u for u in ustarts if pva + pln <= u[0] < va]
+                if va < pva:
+                    cause = 'out of order'
+                elif pa + pln > a:
+                    cause = "extent: the piece before is longer than the original's span to this one"
+                elif inside:
+                    cause = 'the relink has an unkeyed contribution in between: ' + inside[0][2]
+                elif a - (pa + pln) >= 16 or self.orig_bytes(pa + pln, a - pa - pln).strip(b'\0'):
+                    cause = 'a hole: the original has bytes there no key holds'
+                elif abs(d - runs[-1]['delta']) < 16:
+                    cause = 'alignment (under 16 bytes, nothing in between)'
+                else:
+                    cause = 'other'
+                causes[cause] += 1
+                shift[cause] += d - runs[-1]['delta']
+                if len(examples[cause]) < 8:
+                    examples[cause].append(dict(after=hx(pa), after_bytes=pln, at=hx(a), delta_change=d - runs[-1]['delta'],
+                                                relink_between=self.between(pva + pln, va)['names'][:3] if va > pva else []))
+            runs.append(dict(start=a, end=a + ln, delta=d, first=i, last=i))
+        longest = sorted(runs, key=lambda r: -(r['end'] - r['start']))[:5]
+        return dict(keys=len(ks), at_original_address=sum(1 for a, va, ln in ks if a == va),
+                    at_original_address_bytes=sum(ln for a, va, ln in ks if a == va), runs=len(runs),
+                    breaks=sum(causes.values()), breaks_by_cause=dict(causes.most_common()), shift_by_cause=dict(shift),
+                    examples=dict(examples),
+                    longest_runs=[dict(start=hx(r['start']), end=hx(r['end']), keys=r['last'] - r['first'] + 1,
+                                       delta=r['delta']) for r in longest])
 
     # -- fill -------------------------------------------------------------------------------------------------------
     def fill(self, pieces):
@@ -1263,7 +1424,8 @@ class Layout:
             functions=self.functions(bounds), eh=self.eh(), code=self.code_attribution(), islands=self.islands_measure(),
             keys=self.keys(pieces),
             runtime=self.runtime(),
-            data=self.data(), fill=self.fill(pieces), relocations=self.relocations(), imports=self.imports(),
+            data=self.data(), data_groups=self.data_groups(), fill=self.fill(pieces), relocations=self.relocations(),
+            imports=self.imports(),
             resources=self.resources(),
             debug=dict(original=debug_directory(self.orig), relink=debug_directory(self.new)),
             tls=dict(original=tls_directory(self.orig), relink=tls_directory(self.new)))
@@ -1376,6 +1538,22 @@ def summary(r):
             lines.append('  breaks by provider: %s' % d['breaks_by_provider']['by_cause'])
     lines.append('kept data symbols (relink section, provider, original address known): %s'
                  % r['data']['kept_data_symbols'])
+    dg = r.get('data_groups')
+    if dg:
+        lines.append('data keys: %d (.rdata$G, .rdata$r, .xdata$x), %d at the original address (%d bytes)' % (
+            dg['keys'], dg['keys_at_original_address'], dg['keys_at_original_address_bytes']))
+        for g in dg['groups']:
+            lines.append('  %-16s original %s..%s, relink starts at %s%s%s%s' % (
+                g['group'], g['original'][0], g['original'][1], g['relink_start'],
+                ' (in place)' if g['at_its_original_address'] else '',
+                '; %d keys, %d at the original address, %d runs, %d breaks %s' % (
+                    g['keys'], g['at_original_address'], g['runs'], g['breaks'], g['breaks_by_cause'])
+                if 'keys' in g else '',
+                '; bytes equal raw %d of %d, %d differ outside the relocated dwords' % (
+                    g['bytes_equal_raw'], g['bytes'], g['differing_outside_relocated_dwords'])
+                if 'bytes_equal_raw' in g else ''))
+        lines.append('  unkeyed contributions: %s' % ['%s %d bytes %s' % (c['group'], c['bytes'], c['by_provider'])
+                                                    for c in dg['unkeyed_contributions']])
     fl = r['fill']
     lines.append('fill: %d bytes between pieces of the original .text (inventory INT3 fill %d): %s; %d holes, %d bytes'
                  % (fl['fill_bytes'], fl['inventory_int3_fill'], fl['by_class'], fl['holes'], fl['hole_bytes']))
@@ -1416,6 +1594,10 @@ def main():
                          "none: the units' maps only, as for a relink of before 3a")
     ap.add_argument('--keys', default=os.path.join(ROOT, 'tools', 'out', 'link_keys.json'),
                     help="link.py's record of the keys, the split sections and the owner rules' rebound sites (stage 3b1)")
+    ap.add_argument('--data-keys', default=os.path.join(ROOT, 'tools', 'out', 'link_data_keys.json'),
+                    help="link.py's record of the original's groups of .rdata and the data keys (stage 3c1)")
+    ap.add_argument('--undefined', default=os.path.join(ROOT, 'tools', 'out', 'undefined.json'),
+                    help="the inventory's data placements, for the runtime's data symbols (stage 3c1)")
     ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
     ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'layout_diff.json'))
     ap.add_argument('--label', default=None)
