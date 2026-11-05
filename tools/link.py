@@ -7079,6 +7079,16 @@ def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=()):
     out['removed_sections_in_image'] = {k: dict(count=len(v), examples=sorted(v)[:8]) for k, v in sorted(leaked.items())}
     out['removed_code_in_image'] = len(leaked.get('code', []))
     out['removed_sections_checked'] = dict(sections=len(removed), with_symbols=sum(1 for r in removed if r[2]))
+    # Stage 3f: the whole-image checkpoint of the relink and of your image (tools/layout_diff.py, docs/rebuild.md step
+    # 7), equal when the two differ by the known differences only; not a gate, a modified build differs by design. And
+    # the five-field checkpoint of the stages before, which step 7's stage rows cite.
+    from layout_diff import checkpoint, checkpoint_five
+    try:
+        out['checkpoint'] = dict(relink=checkpoint(new.data), original=checkpoint(old.data))
+        out['checkpoint']['equal'] = out['checkpoint']['relink'] == out['checkpoint']['original']
+    except ValueError as x:
+        out['checkpoint'] = dict(error=str(x), equal=False)
+    out['checkpoint']['five_fields'] = checkpoint_five(new.data)
     return out
 
 
