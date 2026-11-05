@@ -692,6 +692,46 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      open item);
    - globals.obj holds 732,456 bytes of your image in 2,076 islands;
    - link.exe reports 0 unresolved, 0 LNK2005 and 4 LNK4078 (all `.fnvrm`), and 0 members come from your libraries.
+9. **The import table's hints and `CONST`** (milestone 3, stage 3c2: `docs/milestone3_plan.md`, section 3c2;
+   `write_import_object`, `gen_imports.export_name_index`, `Globals.island_flags`). A hint is a number of the build
+   environment: the index of the imported name in the DLL's export name pointer table that the import library carried
+   when the original was linked. **It changes nothing at run time**: the loader tries that index first and, on a miss,
+   searches the names, so any hint binds the same function. Stage 3b2's `imports.obj` wrote 0 where your toolchain has
+   no import library, and 50 of the original's 256 named imports' hints differed: 55 bytes, steam_api 11, d3dx9_38 24
+   (29 bytes: 5 hints are 256 or more), binkw32 9 and libvorbisfile 6. `D3DXAssembleShader`'s and dinput8's
+   `DirectInput8Create`'s hints are 0 in the original too, so they were equal by chance. `link.py` now takes each
+   hint in this order (the manager's decision at gate G1):
+   - your toolchain's import library, where it has one: 204 (kernel32 138, user32 37, winmm 8, ole32 7, advapi32 6,
+     comctl32 3, shell32 3, gdi32 1, d3d9 1);
+   - else the DLL's own export name table, which `link.py` reads and never copies: 44. The DLLs the game ships come
+     from your game folder (`--game`: steam_api 11 of 11, libvorbisfile 6 of 6, binkw32 1 of 9), the others from
+     Windows' 32-bit system folder (`--system-dlls`: d3dx9_38 25 of 25, dinput8 1 of 1);
+   - else your image's own hint, a number of the list of names `imports.obj` already reads there: binkw32's other 8.
+     The Bink import library the original was linked with was newer than the `binkw32.dll` the game ships (version
+     1.7d, 86 names). Its hints run 2 to 9 above this DLL's indexes, so no library or DLL on your machine gives them.
+
+   A DLL that is not found stops the link with a message naming it and the two options. `--hints-without-source`
+   writes 0 for its names instead, counted in `tools/out/link.json` (`imports`, `hints_without_a_source`), and the
+   checkpoint then differs.
+
+   **`CONST`** holds NVAPI's two strings (`nvapi.dll`, `nvapi_QueryInterface`: 31 bytes). Its one contribution is
+   globals.obj's island, which ran to the raw section's end (512 bytes) and took read-only data's characteristics. A
+   section's data ends at its virtual size (past it the file holds only padding), so the island now ends there. It is
+   writable as the original's section is (0xc0000040, `Globals.island_flags`). Nothing else changed among globals.obj's
+   2,078 sections. `CONST`'s address follows `.data`'s end: the relink's `.data` is 987,872 bytes [977,564], so `.tls`
+   stands at 0x01275000 [0x01272000] and `CONST` at 0x01276000 [0x01273000] until stage 3d.
+
+   The stage's relink, `link_m3c2/s1` (linked twice, and into the link folder, with the same checkpoint; booted by
+   launches 118 and 119), measured by `tools/layout_diff.py --label 3c2`:
+   - the imports are the original's 280 at their slots, and the IAT is 1,188 of 1,188 bytes equal;
+   - the import directory, its lookup tables, its hint-name entries and its DLL names (6,688 bytes from 0x0118062c)
+     equal the original's byte for byte, with all 256 hints the original's;
+   - `CONST` is 31 bytes [512] with characteristics 0xc0000040 [0x40000040], its bytes equal to the original's
+     (compared from its own start, since its address is stage 3d's);
+   - the rest is as stage 3c1 left it. `.rdata` still differs from the original only in the relocated dwords that point
+     into writable data, the record's GUID and the debug directory's time stamp;
+   - globals.obj holds 731,975 bytes of your image in 2,076 islands;
+   - link.exe reports 0 unresolved, 0 LNK2005 and 4 LNK4078 (all `.fnvrm`), and 0 members come from your libraries.
 
 ## Measured, step by step
 
@@ -742,7 +782,7 @@ Two kinds (stage 3b1): what something in the link **references**, which a missin
 | EH tails of listed functions whose compiled EH differs (since stage 3b1, 6 funclets their unit compiles byte for byte are the unit's: 604 and 9,902 before) | `code.obj` | referenced | 598 | 9,842 |
 | C++ initialiser table (51,142 slots between the original's `__xc_a` and `__xc_z`, 51,144 counting both; since stage 3b2 the runtime's 3 initialisers sit in their original slots too, by their names, none of your bytes) | `code.obj` `.CRT$XCT`/`.CRT$XCV` | referenced | 17,725 entries (+3 by name) | |
 | runtime-name thunks ("any" COMDAT; none since stage 3b2, which links the runtime's members: 14 and 70 bytes before) | `code.obj` | referenced | 0 | 0 |
-| the import table (stage 3b2, `tools/gen_imports.py`): the DLLs' names, the imported names and ordinals and their orders, read from your image as facts; the hints from your import libraries (204), 0 for the 52 no import library gives (51 of them differ from the original's: stage 3c2) | `imports.obj` | referenced | 17 DLLs, 280 imports | 5,140 (names) |
+| the import table (stage 3b2, `tools/gen_imports.py`): the DLLs' names, the imported names and ordinals and their orders, read from your image as facts; since stage 3c2 the hints in order from your import libraries (204), else the DLLs' own export name tables (44), else your image's record, read there like the names (binkw32's 8: step 9) | `imports.obj` | referenced | 17 DLLs, 280 imports | 5,140 (names) |
 | data no object defines (A1.4) | `globals.obj` | referenced | 36,715 names | 0.5 MB in all |
 | data added for the link: the original's vftables, EH tables, throw infos, literals' targets, and (milestone 2) the constants, item tails and RTTI records objects define with other bytes | `globals.obj` | referenced | 6,145 names |  |
 | writable variables given the original's layout (6,390 in `.bss`: zeros, none of your bytes), and 486 statics | `globals.obj` | referenced | 6,881 names |  |
@@ -777,7 +817,8 @@ After stage 3b2 globals.obj holds 737,950 bytes in 2,029 islands:
 After stage 3c1a globals.obj holds 733,858 bytes in 2,073 islands. One owner per original address took about 9 KB from
 it, to the objects' and the runtime's own pieces (728,954 bytes in 2,047 islands at the stage's midpoint, `link_m3c1b/2`).
 The holes' rows above add 4,904. After stage 3c1b it holds 732,456 bytes in 2,076 islands: `undname.obj`'s data left
-it (1,402 bytes).
+it (1,402 bytes). After stage 3c2 it holds 731,975 bytes in 2,076 islands: `CONST`'s island is NVAPI's 31 bytes, no
+longer the raw section's 512 (step 9).
 
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
 every data island. Each is a place where source should replace the original's bytes.
@@ -792,9 +833,10 @@ every data island. Each is a place where source should replace the original's by
 - **Entry point**: `_WinMainCRTStartup`, the runtime's; `_WinMain@16` is the recipe's WinMain
   (`?FUN_0086a850@@YGHIIII@Z`).
 - **Imports**: since stage 3b2, exactly the original's 280 functions from its 17 DLLs, each at the original's IAT
-  slot, with the DLLs in the original's order (step 7, `imports.obj`). Stage 3a's link had 286: the original's 280 and
-  6 more from kernel32 (`FatalAppExitA`, `GetDateFormatA`, `GetTimeFormatA`, `HeapDestroy`, `SetConsoleCtrlHandler`,
-  `SetCurrentDirectoryA`), which came with runtime members the original lacks (step 5).
+  slot, with the DLLs in the original's order (step 7, `imports.obj`). Since stage 3c2 every hint is the original's
+  too, so the import directory and its tables equal the original's byte for byte (step 9). Stage 3a's link had 286:
+  the original's 280 and 6 more from kernel32 (`FatalAppExitA`, `GetDateFormatA`, `GetTimeFormatA`, `HeapDestroy`,
+  `SetConsoleCtrlHandler`, `SetCurrentDirectoryA`), which came with runtime members the original lacks (step 5).
   Before stage 3a, 271: kernel32 lacked `CreateFileW` and `GlobalMemoryStatus`, user32 the six window-hook and
   window-text functions, wsock32 #12, all called from listed functions the prune left out and dead in the original
   too (`docs/image_diff/reach.md`, `pe.md`).
@@ -816,7 +858,9 @@ every data island. Each is a place where source should replace the original's by
   placeholders). The file: 16,395,264 bytes. No `CONST` (31 bytes in the original) and no `.bind` (the Steam
   wrapper's).
   Since stage 3c1a `.rdata` is 1,716,300 bytes, the original's size, every group of it at its original address, and
-  `CONST` is a section of its own (512 bytes [31]; read-only where the original's is writable: stage 3c2).
+  `CONST` is a section of its own (512 bytes [31]; read-only where the original's is writable: stage 3c2). Since stage
+  3c2 `CONST` is the original's 31 bytes, writable (0xc0000040), at 0x01276000 [0x01273000] until stage 3d brings
+  `.data` (987,872 bytes [977,564]) to the original's size.
 - **Directories**: TLS present without callbacks, resources, base relocations; since stage 3c1 a debug directory with
   the CodeView record (`/DEBUG`), both at their original addresses; no load-config.
 - **Alignment** (since stage 3c1, a gate like RVA 0's, exit 3; `checks`, `alignment`): every packed SSE instruction
@@ -829,6 +873,12 @@ every data island. Each is a place where source should replace the original's by
   descriptor at 0x0113e89c; W5's is a loop bound 4 bytes past a table's end (`hkxEnvironmentParser`, `cmp eax,
   0x010ebd54`), which the relink keeps at the table + 0x200 as the original does; the SpeedTree stops and R8's
   RayMask stops are gone.
+- **Static checks on stage 3c2's relink** (`C:\fnv-toolchain\image_diff\snapshot_3c2`, of `link_m3c2/s1`): W1, W5 and W8
+  (both variants) as on stage 3c1's; W7 0 / 0 / 95 / 49,255 [0 / 0 / 146 / 49,204]. W7's 51 notes that turned OK are
+  the stage's own: the section `CONST` (now the original's size and characteristics) and the 50 hints that differed.
+  Item by item W1 and W5 are unchanged. In W8, 57 debt items (51 coarse) carry another of the names their address
+  has: the map lists the names that share an address in an order that follows the objects' folder. Keyed by address,
+  kind, class and severity, both variants equal stage 3c1's.
 - **Initialiser tables** (`tools/check_inittab.py`): since stage 3b2, `__xc_a..__xc_z` has 61,685 slots holding
   17,728 entries, the original's count: the 17,725 game initialisers and the runtime's 3, in the original's slots.
   Stage 3b1 had 61,684 slots and 17,741 entries, with 16 of the runtime libraries' own. `__xi_a..__xi_z` has 8. Every
@@ -862,7 +912,8 @@ Launches 1-11 are milestone 1's; 12 on are milestone 2's; 42 on are its second p
 save), where the probe also runs the game with no debugger and drives it (below the table). 74-93 measure the link
 rules of the static checks. 106 boots the relink of the inventory on the redone Ghidra analysis
 (`docs/ghidra_reanalysis.md`, "The switch, measured"). 107 and 108 boot milestone 3's stage 3a (step 5), 109 and 110
-its stage 3b1 (step 6), 111 and 112 its stage 3b2 (step 7).
+its stage 3b1 (step 6), 111 and 112 its stage 3b2 (step 7), 113 to 117 its stage 3c1 (step 8), 118 and 119 its stage
+3c2 (step 9).
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -939,6 +990,8 @@ its stage 3b1 (step 6), 111 and 112 its stage 3b2 (step 7).
 | 115 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 187 s (1,544,220 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3c1a's play |
 | 116 | + stage 3c1b (`link_m3c1b/19`: `undname.obj` a data-only member found by its bytes; `C:\fnv-toolchain\image_diff\snapshot_3c1`), linked into the link folder after its checkpoint was reproduced (8dc71410...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3c1's boot |
 | 117 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 187 s (1,551,497 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3c1's play |
+| 118 | + stage 3c2 (`link_m3c2/s1`: the import table's hints from your import libraries, the DLLs' export name tables and your image's record; `CONST` as the original's 31 writable bytes; `C:\fnv-toolchain\image_diff\snapshot_3c2`), linked into the link folder after its checkpoint was reproduced (b7b55a83...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3c2's boot |
+| 119 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 186 s (1,554,760 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3c2's play |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
