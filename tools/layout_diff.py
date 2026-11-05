@@ -436,6 +436,14 @@ class Layout:
                     row['bytes'] = c
                 row['same_place_and_size'] = (so['rva'], so['vsize'], so['rawsize'], so['rawptr']) == \
                     (sn['rva'], sn['vsize'], sn['rawsize'], sn['rawptr'])
+                # (stage 3c2: a section off its original address compared from each one's own start, over the
+                # original's virtual size, and its characteristics: CONST stands where .data's end puts it until 3d)
+                if so['rva'] != sn['rva']:
+                    m = min(so['vsize'], so['rawsize'], sn['rawsize'])
+                    x, y = o.data[so['rawptr']:so['rawptr'] + m], n.data[sn['rawptr']:sn['rawptr'] + m]
+                    row['from_its_own_start'] = dict(compared=m, equal=sum(1 for a, b in zip(x, y) if a == b),
+                                                     virtual_size_equal=so['vsize'] == sn['vsize'],
+                                                     characteristics_equal=so['characteristics'] == sn['characteristics'])
             rows.append(row)
         return rows
 
@@ -1378,7 +1386,19 @@ class Layout:
         fb = collections.Counter(v for v in b.values())
         ia, ib = (min(x) if x else 0 for x in (a, b))
         rel_b = {k - ib: v for k, v in b.items()}
+        # (stage 3c2: each named import's hint against the original's, per DLL)
+        hb = {(d['dll'].lower(), x['name']): x['hint'] for d in imports(self.new) for x in d['functions'] if 'name' in x}
+        hints = collections.OrderedDict()
+        for d in imports(self.orig):
+            named = [x for x in d['functions'] if 'name' in x]
+            if not named:
+                continue
+            differ = ['%s %d (relink %s)' % (x['name'], x['hint'], hb.get((d['dll'].lower(), x['name'])))
+                      for x in named if hb.get((d['dll'].lower(), x['name'])) != x['hint']]
+            hints[d['dll'].lower()] = dict(named=len(named), equal=len(named) - len(differ), differ=differ)
         return dict(original=len(a), relink=len(b), same_slot=sum(1 for k, v in a.items() if b.get(k) == v),
+                    hints=hints, hints_equal=sum(h['equal'] for h in hints.values()),
+                    hints_named=sum(h['named'] for h in hints.values()),
                     same_slot_from_the_iat_start=sum(1 for k, v in a.items() if rel_b.get(k - ia) == v),
                     dll_order_original=list(collections.OrderedDict.fromkeys(v[0] for v in a.values())),
                     dll_order_relink=list(collections.OrderedDict.fromkeys(v[0] for v in b.values())),
@@ -1451,6 +1471,13 @@ def summary(r):
                 '; %d differ outside the %d dwords both relocate' % (b['differing_outside_relocated_fields'],
                                                                      b['relocated_fields_in_both'])
                 if 'differing_outside_relocated_fields' in b else '')) if b else '-'))
+    own = ['%s %d of %d bytes equal, virtual size %s, characteristics %s' % (
+        s['name'], s['from_its_own_start']['equal'], s['from_its_own_start']['compared'],
+        'equal' if s['from_its_own_start']['virtual_size_equal'] else 'differs',
+        'equal' if s['from_its_own_start']['characteristics_equal'] else 'differ')
+        for s in r['sections'] if 'from_its_own_start' in s]
+    if own:
+        lines.append('sections off their original address, compared from their own start: %s' % '; '.join(own))
     f = r['file']
     lines.append('file: %d of %d bytes equal at the same offset (relink %d bytes), equal prefix %d, first difference '
                  'at offset %s' % (f['equal'], f['original_bytes'], f['relink_bytes'], f['prefix'],
@@ -1567,6 +1594,9 @@ def summary(r):
                                                    im['only_relink']))
     lines.append('  DLL order: original %s; relink %s' % (','.join(d.split('.')[0] for d in im['dll_order_original']),
                                                           ','.join(d.split('.')[0] for d in im['dll_order_relink'])))
+    if 'hints' in im:
+        lines.append('  hints: %d of %d named imports equal to the original\'s; differ: %s' % (
+            im['hints_equal'], im['hints_named'], {d: h['differ'] for d, h in im['hints'].items() if h['differ']}))
     lines.append('runtime order: %d runs, LIS %d of %d placed sections, inversions %d' % (
         rt['runs'], rt['lis'], rt['placed'], rt['inversions']))
     rs = r['resources']
