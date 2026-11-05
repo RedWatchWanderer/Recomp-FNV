@@ -3967,6 +3967,9 @@ class Linker:
         added = self.add_data_only_members(game | gen_defs | member_defs | set(aliases) | set(galias),
                                            member_refs | objects_refs)
         stats['data-only members extracted as candidates'] = len(added)
+        by_bytes = self.add_data_only_members_by_bytes()
+        stats['data-only members found by their bytes (stage 3c1b)'] = len(by_bytes)
+        self.member_rows['data-only members found by their bytes in your image (stage 3c1b)'] = list(by_bytes)
         mdefs = collections.defaultdict(list)       # name -> [(obj, section)] in line order
         children = collections.defaultdict(list)
         for obj in members:
@@ -4160,7 +4163,8 @@ class Linker:
         while True:
             more = [obj for obj in members if getattr(obj, 'data_only', False) and obj.label not in
                     self.original_members and (any((obj.oid, s.index) in reach for s in obj.coff.sections[1:]) or any(
-                        s.storage == 2 and s.section == -1 and s.name in outside for s in obj.coff.symbols.values()))]
+                        s.storage == 2 and s.section == -1 and s.name in outside for s in obj.coff.symbols.values())
+                        or getattr(obj, 'found_by_bytes', False))]
             if not more:
                 break
             for obj in more:
@@ -4171,6 +4175,8 @@ class Linker:
                 for sec in obj.coff.sections[1:]:
                     if not sec.is_comdat and not sec.flags & SKIP_SECTION and not sec.name.startswith('.debug$'):
                         add((obj.oid, sec.index), 'root: no COMDAT (a data-only member)')
+                for secn in getattr(obj, 'byte_roots', ()):
+                    add((obj.oid, secn), 'root: found by its bytes in a hole of your image (stage 3c1b)')
             follow()
         for oid, secn, n in table_drops:
             self.objs_by_oid[oid].drop_rel[secn].add(n)
@@ -4291,17 +4297,92 @@ class Linker:
             chosen.append(label)
             defined |= set(defs)
             want += sorted(refs - defined)
+        self.extract_data_only(chosen)
+        return chosen
+
+    def extract_data_only(self, labels, by_bytes=False):
+        """Extract library members as data-only members of the link (add_data_only_members)."""
         first = 1 + max(o.oid for o in self.objs_by_oid.values())
-        for i, label in enumerate(chosen):
+        for i, label in enumerate(labels):
             lib, base = label[:-1].split('(', 1)
             rel = '%s/%s' % (lib.replace('.lib', ''), base)
             with open(os.path.join(self.rt_dir, rel), 'wb') as f:
                 f.write(self.library_members[label][0])
             obj = Obj(first + i, dict(object=rel, unit=None), self.rt_dir, dict(functions=[], symbols={}))
-            obj.label, obj.data_only = label, True
+            obj.label, obj.data_only, obj.found_by_bytes = label, True, by_bytes
             obj.map_name = '%s:%s' % (lib.replace('.lib', ''), base)
             self.members.append(obj)
             self.objs_by_oid[obj.oid] = obj
+
+    def add_data_only_members_by_bytes(self):
+        """Stage 3c1b: a member the original links for its data only that nothing on the line names: undname.obj, whose
+        name table and strings stand in the original's .rdata while its code COMDATs are gone (the original's /OPT:REF
+        pruned them; the inventory, which places code, does not name it). Every member of both libraries not linked,
+        whose code sections are all COMDATs (so its code can leave), and one of whose read-only sections of 16 bytes or
+        more the original's .rdata holds exactly once (relocated fields aside, a key of 12 unrelocated bytes at least),
+        is extracted as a data-only member found by its bytes; plan_runtime_members keeps its sections that are no
+        COMDAT and what they reach, and member_data_bases places them. Returns the labels added."""
+        have = {o.label for o in self.members}
+        rdata = next(s for s in self.prog.img.sections if s['name'] == '.rdata')
+        blob = bytes(self.prog.img.data[rdata['rawptr']:rdata['rawptr'] + rdata['rawsize']])
+        chosen, roots = [], {}
+        for label, copies in sorted(self.library_members.items()):
+            if label in have or len(copies) != 1:
+                continue
+            try:
+                o = coff_lib.CoffObject(copies[0], label)
+            except ValueError:
+                continue
+            if any(sec.flags & coff_lib.IMAGE_SCN_CNT_CODE and len(sec.data) and not sec.flags & SKIP_SECTION
+                   and not sec.is_comdat for sec in o.sections[1:]):
+                continue
+            # (pure data: what it keeps points only at its own read-only data, undname.obj's table at its strings;
+            # tmpfile.obj's and wtempnam.obj's data reach code, which link.exe then pulled from your libraries)
+            own = {s.index for s in o.symbols.values() if 0 < s.section < len(o.sections) and
+                   self.readonly_data(o.sections[s.section])}
+
+            def pure(sec):
+                return all(si in own for off, si, typ in sec.relocs)
+            if any(not sec.is_comdat and not sec.flags & SKIP_SECTION and sec.relocs and
+                   not sec.name.startswith('.debug') and not (self.readonly_data(sec) and pure(sec))
+                   for sec in o.sections[1:]):
+                continue
+            matched = []
+            for sec in o.sections[1:]:
+                if not self.readonly_data(sec) or len(sec.data) < 16 or not pure(sec):
+                    continue
+                mask, best, i, n = sec.mask(), (0, 0), 0, len(sec.data)
+                while i < n:
+                    j = i
+                    while j < n and not mask[j]:
+                        j += 1
+                    if j - i > best[0]:
+                        best = (j - i, i)
+                    i = j + 1
+                size, k0 = best
+                key = bytes(sec.data[k0:k0 + size])
+                if size < 12 or not key.strip(b'\0'):
+                    continue
+                hits, at = [], blob.find(key)
+                while at >= 0 and len(hits) < 2:
+                    off = at - k0
+                    if 0 <= off and off + n <= len(blob) and all(
+                            mask[x] or blob[off + x] == sec.data[x] for x in range(n)):
+                        hits.append(self.prog.base + rdata['rva'] + off)
+                    at = blob.find(key, at + 1)
+                # (and where nothing else holds the original's bytes: a hole, no owned piece and no island; the same
+                # strings in an object's piece or an island are the game's own: assert.obj's, tmpfile.obj's)
+                if len(hits) == 1 and not any(self.owned_piece(x) is not None or
+                                              self.generator.island_containing(x) is not None
+                                              for x in (hits[0], hits[0] + n - 1)):
+                    matched.append(sec.index)
+            if matched:
+                chosen.append(label)
+                roots[label] = matched
+        self.extract_data_only(chosen, by_bytes=True)
+        for obj in self.members:        # (the kept set roots the sections found: assert.obj's are COMDAT strings)
+            if obj.label in roots:
+                obj.byte_roots = roots[obj.label]
         return chosen
 
     def bind_member_relocations(self, places, resolve, data_places=None):
@@ -4459,6 +4540,9 @@ class Linker:
             best = next((s.name for s in obj.coff.symbols.values() if s.storage == 2 and s.section == -1), None)
         if best is None:        # (only statics kept, xmbtowc.obj's: its placed section takes a public name)
             placed = sorted((a, secn) for (oid, secn), a in self.member_places.items() if oid == obj.oid)
+            if not placed:      # (stage 3c1b: a data-only member found by its bytes: its placed data, assert.obj's)
+                placed = sorted((a, secn) for (oid, secn), a in getattr(self, 'member_owner_bases', {}).items()
+                                if oid == obj.oid and secn not in obj.remove)
             if placed:
                 best = next((d[0] for d in obj.extra_defs if d[1] == placed[0][1]), '__fnvrt_%08x' % placed[0][0])
                 if not any(d[0] == best for d in obj.extra_defs):
@@ -4937,6 +5021,14 @@ class Linker:
             elif self.generator.island_containing(a) is not None:
                 self.generator.add_named(name, a)
                 stats['owned names handed out earlier, now an island\'s name'] += 1
+            elif self.owned_piece(a) is not None and self.owned_piece(a)[3] is not None:
+                # (stage 3c1b: the piece that owns the address since the islands were built again, inside it)
+                o = self.owned_piece(a)
+                o[3].late_defs.append((name, o[4], o[5] + a - o[0]))
+                stats['owned names handed out earlier, given to the piece that owns the address now'] += 1
+            elif self.owned_piece(a) is not None and self.owned_piece(a)[0] == a:
+                self.generator.aliases[name] = self.owned_piece(a)[2]      # (the runtime's literal there)
+                stats['owned names handed out earlier, aliases of the runtime\'s literal there'] += 1
             else:
                 stats['owned names handed out earlier with no owner and no island: MISSING'] += 1
         for start, end, name, obj, secn, lo in owned:
@@ -4957,6 +5049,29 @@ class Linker:
                 stats['storage names made aliases of the runtime\'s literal'] += 1
             else:
                 stats['storage names inside the runtime\'s literal: MISSING'] += 1
+        return stats
+
+    def define_late_handed(self, path):
+        """Stage 3c1b: the __fnvd_<address> names code.obj's last emit (after the data keys, when the trap goes)
+        handed out for owned pieces, defined in the piece that owns the address (owned_names ran before it). Counts."""
+        stats = collections.Counter()
+        with open(path, 'rb') as f:
+            c = coff_lib.CoffObject(f.read(), path)
+        done = {n for o in self.objs + self.members for n, s, v in o.late_defs} | self.generator_names()
+        for name in sorted(s.name for s in c.symbols.values() if s.storage == 2 and s.section == 0
+                           and s.name.startswith('__fnvd_')):
+            if name in done:
+                continue
+            a = int(name[len('__fnvd_'):], 16)
+            o = self.owned_piece(a)
+            if o is not None and o[3] is not None:
+                o[3].late_defs.append((name, o[4], o[5] + a - o[0]))
+                stats['names code.obj\'s last emit handed out, defined in the owning piece'] += 1
+            elif self.generator.island_containing(a) is not None:
+                self.generator.add_named(name, a)
+                stats['names code.obj\'s last emit handed out, an island\'s'] += 1
+            else:
+                stats['names code.obj\'s last emit handed out with no owner: MISSING'] += 1
         return stats
 
     def data_owned(self):
@@ -5090,35 +5205,40 @@ class Linker:
             image = self.prog.read(base, len(sec.data))
             mask = sec.mask()
             return image is not None and all(mask[i] or sec.data[i] == image[i] for i in range(len(sec.data)))
-        work = sorted(self.member_places.items()) + sorted(out.items())
-        while work:
-            (oid, secn), base = work.pop()
-            obj = self.objs_by_oid[oid]
-            sec = obj.coff.sections[secn]
-            for n, (off, si, typ) in enumerate(sec.relocs):
-                if typ != DIR32 or n in obj.drop_rel.get(secn, ()):
-                    continue
-                t = self.prog.u32(base + off)
-                if t is None:
-                    continue
-                tsi, delta = obj.target(secn, n)
-                field = (struct.unpack_from('<I', bytes(sec.data), off)[0] + delta) & 0xffffffff
-                s = obj.sym(tsi)
-                if s is not None and s.section > 0 and obj.storage_of(tsi) in (2, 3) and tsi not in obj.rename:
-                    tgt = (obj, s.section, s.value)
-                else:
-                    tgt = defs.get(obj.name_of(tsi))
-                if tgt is None:
-                    continue
-                tobj, tsecn, value = tgt
-                node = (tobj.oid, tsecn)
-                tsec = tobj.coff.sections[tsecn]
-                if node in out or node in self.member_places or tsecn in tobj.remove or not self.readonly_data(tsec):
-                    continue
-                b = (t - field - value) & 0xffffffff
-                if verified(tsec, b):
-                    out[node] = b
-                    work.append((node, b))
+        def target_of(obj, secn, n, off, sec):
+            """(obj, section, value) a member's relocation names, and the field's addend."""
+            tsi, delta = obj.target(secn, n)
+            field = (struct.unpack_from('<I', bytes(sec.data), off)[0] + delta) & 0xffffffff
+            s = obj.sym(tsi)
+            if s is not None and s.section > 0 and obj.storage_of(tsi) in (2, 3) and tsi not in obj.rename:
+                return (obj, s.section, s.value), field
+            return defs.get(obj.name_of(tsi)), field
+
+        def forward(work):
+            while work:
+                (oid, secn), base = work.pop()
+                obj = self.objs_by_oid[oid]
+                sec = obj.coff.sections[secn]
+                for n, (off, si, typ) in enumerate(sec.relocs):
+                    if typ != DIR32 or n in obj.drop_rel.get(secn, ()):
+                        continue
+                    t = self.prog.u32(base + off)
+                    if t is None:
+                        continue
+                    tgt, field = target_of(obj, secn, n, off, sec)
+                    if tgt is None:
+                        continue
+                    tobj, tsecn, value = tgt
+                    node = (tobj.oid, tsecn)
+                    tsec = tobj.coff.sections[tsecn]
+                    if node in out or node in self.member_places or tsecn in tobj.remove or \
+                            not self.readonly_data(tsec):
+                        continue
+                    b = (t - field - value) & 0xffffffff
+                    if verified(tsec, b):
+                        out[node] = b
+                        work.append((node, b))
+        forward(sorted(self.member_places.items()) + sorted(out.items()))
         # (a runtime name the objects' side reads where the original has the runtime's own item: its lib_data address)
         named = {}
         for a, size, name, member in self.sv.lib_data:
@@ -5167,6 +5287,41 @@ class Linker:
                 if len(hits) == 1 and self.data_group(hits[0]) in self.DATA_PREFIX:
                     out[node] = hits[0]
                     self.__dict__.setdefault('member_unique_matches', {})[node] = hits[0]
+        # (stage 3c1b: the reverse of the pointers: a member's read-only section no pointer places whose relocations
+        # reach placed sections stands where the original holds those targets' addresses at the relocations' offsets,
+        # two of them agreeing and its bytes verified there: undname.obj's name table, all pointers, after the strings
+        # its unique matches placed; then the forward pass places what the table reaches, the short strings)
+        forward(sorted(out.items()))
+        while True:
+            placed = 0
+            for obj in self.members:
+                for sec in obj.coff.sections[1:]:
+                    node = (obj.oid, sec.index)
+                    if node in out or node in self.member_places or sec.index in obj.remove or \
+                            not self.readonly_data(sec) or not sec.relocs:
+                        continue
+                    votes = collections.Counter()
+                    for n, (off, si, typ) in enumerate(sec.relocs):
+                        if typ != DIR32 or n in obj.drop_rel.get(sec.index, ()):
+                            continue
+                        tgt, field = target_of(obj, sec.index, n, off, sec)
+                        if tgt is None:
+                            continue
+                        tobj, tsecn, value = tgt
+                        tb = out.get((tobj.oid, tsecn), self.member_places.get((tobj.oid, tsecn)))
+                        if tb is None:
+                            continue
+                        for site in self.prog.refs.get((tb + value + field) & 0xffffffff, ()):
+                            votes[site - off] += 1
+                    for b, k in votes.most_common(3):
+                        if k >= 2 and self.data_group(b) in self.DATA_PREFIX and verified(sec, b):
+                            out[node] = b
+                            self.__dict__.setdefault('member_reverse_places', {})[node] = b
+                            forward([(node, b)])
+                            placed += 1
+                            break
+            if not placed:
+                break
         return out
 
     def plan_data_keys(self):
@@ -6318,6 +6473,7 @@ def main():
                                     L.placeholder_spans() if args.placeholders else ())
             result['code_islands'] = dict(cstats, refused=len(L.islands.refused), unresolved=len(L.islands.unresolved),
                                           trap='gone: no referent left')
+            result['data keys'].update(L.define_late_handed(os.path.join(out_dir, 'code.obj')))
         gl.code_targets = {}
         gstats = gl.emit(os.path.join(out_dir, 'globals.obj'))
         compared, relocs, symbols, bad = gl.verify(os.path.join(out_dir, 'globals.obj'))
@@ -6383,6 +6539,10 @@ def main():
                 left_out.append(obj.label)      # (every section of it left: none is the original's)
                 continue
             inc = L.member_include(obj)         # (first: it may give a placed static a public name)
+            if inc is None and getattr(obj, 'found_by_bytes', False) and not any(
+                    len(r[6]) and r[6].startswith(obj.label) for r in L.data_key_rows if isinstance(r[6], str)):
+                left_out.append(obj.label)      # (found by its bytes, all of them an object's copy: assert.obj's)
+                continue
             if inc is None:
                 raise SystemExit('link.py: %s keeps no section that defines a name (/INCLUDE needs one)' % obj.label)
             includes.append(inc)
