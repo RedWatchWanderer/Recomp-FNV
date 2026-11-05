@@ -1055,6 +1055,13 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
     same]; W5 1 / 0 / 1,110 / 171,744 [the same]; W7 0 / 0 / 74 / 49,276 [0 / 0 / 93 / 49,257]; W8 0 / 146 / 82 /
     85,460, coarse 0 / 146 / 85 / 85,291 [the same]. Stops and debts are 3d's item by item; W7's 19 notes that turned
     OK are the resource directory entry, the section `.rsrc` and the 17 resources' code pages.
+  - The boot (`docs/link.md`, launches 122 and 123), on the link into the link folder with the same checkpoint: the
+    main menu; Goodsprings, the walk and the save (1,553,362 bytes); the game's own exit with code 0; 0 exceptions;
+    your files as they were.
+- **Left for 3f** (the manager's, at the merge): Part 2's "The headers" and Part 3's table still state the 152-byte
+  stub and the 24 zeros, which this section corrects. 3f's checkpoint command is the list of known differences by
+  file offset and size in `docs/link.md`, "Checks of the executable".
+- **Done 2026-11-05.**
 
 ### 3f. The whole image
 

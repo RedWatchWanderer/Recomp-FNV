@@ -957,10 +957,16 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
       - Not padded: a record that lands on 821,732 would be a fitted object. Known: `.reloc`'s VirtualSize and
         SizeOfRawData, and the original's 76,288 bytes of zeros past the relink's end. The base relocation directory
         is equal.
+    - **The debt does not change.** The resources are your own, read from your image at link time as `original.res`
+      held them before, and they stay in the out-dir. The stub is link.exe's own. The layout facts are numbers and
+      rules (the record count, the version, the code pages read with the resources, the alignment, the updater's fill).
+      No byte of your image is new in the relink.
 
-    The stage's relink is `link_m3e/s1`. Measured by `tools/layout_diff.py --label 3e`, which now also prints every
-    header field and section header field at its file offset, the stub and Rich header, `.rsrc` item by item, `.reloc`,
-    and every differing run of the file by what it is:
+    The stage's relink is `link_m3e/s1`. It was linked a second time as `s1b` and into the link folder, with the same
+    checkpoint (`23c1fa3b...`) and generated objects, and booted by launches 122 and 123 (the main menu; Goodsprings,
+    the walk and the save; the game's own exit with code 0). Measured by `tools/layout_diff.py --label 3e`, which now
+    also prints every header field and section header field at its file offset, the stub and Rich header, `.rsrc` item
+    by item, `.reloc`, and every differing run of the file by what it is:
     - e_lfanew 0x120 [0x120]; the DOS header before it is equal.
     - `.rsrc` is at 0x01274000, 834,184 bytes virtual [834,184], with **834,560 of 834,560 raw bytes equal** [30,928]:
       tables 24 of 24, strings 2 of 2, data entries 17 of 17, data 17 of 17 (833,164 bytes), gaps 4 of 4 (8 bytes), and
@@ -1346,6 +1352,8 @@ its stage 3b1 (step 6), 111 and 112 its stage 3b2 (step 7), 113 to 117 its stage
 | 119 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 186 s (1,554,760 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3c2's play |
 | 120 | + stage 3d (`link_m3d/s2`: the writable data keyed by original address, `.data` at the original's size, `.tls` and `CONST` at their addresses, the runtime's state at one storage, one literal copy per address; `C:\fnv-toolchain\image_diff\snapshot_3d`), linked into the link folder after its checkpoint was reproduced (268391f6...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3d's boot |
 | 121 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 94 s, the DLC boxes, the walk, the save at 186 s (1,553,514 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3d's play |
+| 122 | + stage 3e (`link_m3e/s1`: the PE header at 0x120 by a stub of computed length, `.rsrc` in the resource updater's layout and equal raw, the updater's slack and the CheckSum after the link; `C:\fnv-toolchain\image_diff\snapshot_3e`), linked into the link folder after its checkpoint was reproduced (23c1fa3b...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3e's boot |
+| 123 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 187 s (1,553,362 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3e's play |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
