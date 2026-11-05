@@ -842,10 +842,34 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
     SpeedTree stops and R8's RayMask stops are gone;
   - the boot (`docs/link.md`, launches 114 and 115): the main menu; Goodsprings, the walk and the save (1,544,220
     bytes); the game's own exit with code 0; 0 exceptions; your files as they were.
-- **Left to 3c1b** after 3c1a: `undname.obj` as a data-only member found by its bytes (its name table and strings,
-  1,752 bytes held by islands meanwhile); one literal copy per address (258 addresses whose sites read a literal
-  another object keeps elsewhere, FLT_MAX at 0x010f1ad0, and the 5 literal names above); W8 and the official
-  `snapshot_3c1`; the kit's checkpoint by the five-field command; launches 116 and 117.
+- **Measured, 3c1b** (done 2026-11-05; commit ae6d9c7). `undname.obj` is a data-only member found by its bytes: the
+  original links it for its name table and strings only, and a member of your libraries that is pure data and stands
+  exactly once in a hole of your image is taken (87 pieces, 1,668 bytes; its region's islands leave; globals.obj
+  732,456 bytes). The stage's relink `link_m3c1b/19`, linked twice and into the link folder with the five-field
+  checkpoint `8dc71410...`:
+  - every keyed piece at its original address, 15,674 of 15,674; `.rdata` at 0x00fdf000, 1,716,300 bytes; the debug
+    directory at 0x01011410, the record at 0x01101494 with the original's path, the TLS directory at 0x0110147c, the
+    import directory at 0x0118062c; plain `.rdata` the debug directory alone;
+  - every byte of `.rdata` equal but the relocated dwords that point into `.data`, `.bss` and `.tls`, the record's GUID,
+    the debug directory's time stamp, and the import directory's 55 hint bytes (stage 3c2);
+  - `.rdata` data symbols at their original address 28,528 of 28,533; breaks 9, all the 5 names below [2,066 at a
+    change of provider in `keyed`];
+  - static checks on `snapshot_3c1` (stop / debt / note / OK): W1 1 / 270 / 4,209 / 144,659; W5 1 / 0 / 1,127 /
+    171,649; W7 0 / 0 / 146 / 49,204; W8 0 / 146 / 82 / 85,460 (coarse 0 / 146 / 83 / 85,291); no stop new against 3b2's;
+  - the boot (`docs/link.md`, launches 116 and 117): the main menu; Goodsprings, the walk and the save (1,551,497
+    bytes); the game's own exit with code 0; 0 exceptions; your files as they were.
+- **The stage's open item, for stage 3d to close before the raw comparison of `.rdata` is called equal**: one literal
+  copy per address. A site that reads a literal at an address where the original has its own unit's copy reaches
+  the copy the link keeps for the name, at another address: the bytes at the site's address are in place (an object's
+  piece or an island), but the attribution is by name. `bind_literal` does not record a site whose object's copy step
+  1 let go (the reference was redirected to the kept name), and `plan_literal_addresses` keys `$SG` statics of
+  different objects by their shared name, so its 258 "addresses with no unit copy read there alone" are mostly not one
+  literal read at several addresses. The fix: record those sites, key `$SG` names by object, lend one unit's copy per
+  address. The 5 names `tools/layout_diff.py` counts off their address: `__real@c5000000` at 0x0104dc8c,
+  `__real@ff7fffff` at 0x0109a918, `??_C@_02KEGNLNML@?0?5?$AA@` (", ") at 0x010a43a0, `??_C@_01IHBHIGKO@?0?$AA@`
+  (",") at 0x010a43a4 and `??_C@_02BKFDOEMK@wt?$AA@` ("wt") at 0x010a46e4; and FLT_MAX at 0x010f1ad0, a row of the
+  debt meanwhile.
+- **Done 2026-11-05**, with the open item above.
 
 ### 3c2. The import table and `CONST`
 
