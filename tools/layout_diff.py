@@ -376,6 +376,39 @@ def checkpoint_five(data):
     return hashlib.sha256(bytes(b)).hexdigest()
 
 
+def checkpoint_runs(a, b, img, limit=40):
+    """Every run that differs between two files' masked bytes (a's and b's), the first `limit` as [offset, size, what
+    it is in a] (img: a's Image, for Layout.where), and the two masked lengths."""
+    x, y = masked(a)[0], masked(b)[0]
+    runs = differing_runs(x, y)
+    return dict(runs=len(runs), bytes=sum(hi - lo for lo, hi in runs), masked_bytes=[len(x), len(y)],
+                rows=[[hx(lo), hi - lo, Layout.where(img, lo)] for lo, hi in runs[:limit]])
+
+
+def checkpoint_lines(cp):
+    """check_exe's checkpoint record as link.py prints it last: the two values, then "equal", or every run that
+    differs in the masked bytes by offset, size and what it is in your image."""
+    lines = ['the whole-image checkpoint (docs/rebuild.md step 7):']
+    for label, key in (('the relink', 'relink'), ('your image', 'original')):
+        lines.append('  %s  %s' % (label, cp.get(key) or 'none: %s' % cp.get(key + '_refused')))
+    d = cp.get('differing')
+    if cp.get('equal'):
+        lines.append('  equal')
+    elif d:
+        lines.append('  NOT EQUAL: %d runs, %d bytes differ in the masked bytes (%d and %d bytes long); by offset, '
+                     'size and what it is in your image:' % (d['runs'], d['bytes'], d['masked_bytes'][0],
+                                                             d['masked_bytes'][1]))
+        lines += ['    %s %6d  %s' % tuple(row) for row in d['rows']]
+        if d['runs'] > len(d['rows']):
+            lines.append('    ... %d runs more' % (d['runs'] - len(d['rows'])))
+        lines.append('  (docs/rebuild.md step 7 names the one legitimate cause the kit knows: import hints read from '
+                     'other copies of the DLLs)')
+    else:
+        lines.append('  NOT EQUAL: %s' % cp.get('error'))
+    lines.append('  the five-field checkpoint of stages 3c1b to 3e: %s' % cp.get('five_fields'))
+    return '\n'.join(lines)
+
+
 def checkpoint_main(args):
     """--checkpoint FILE [FILE ...] and --checkpoint-five FILE [FILE ...]: one line per file, the value and the path;
     with two files or more, whether the values are equal and, for the whole-image checkpoint, every run that still
@@ -404,15 +437,16 @@ def checkpoint_main(args):
             if five:
                 continue
             first = Image(values[0][1])
-            a = masked(values[0][2])[0]
             for v, path, data in values[1:]:
-                b = masked(data)[0]
-                runs = differing_runs(a, b)
-                print('%s against %s: %d runs differ in the masked bytes%s' % (
-                    path, values[0][1], len(runs), '' if len(a) == len(b) else
-                    '; the masked lengths differ: %d and %d' % (len(a), len(b))))
-                for lo, hi in runs[:40]:
-                    print('  0x%08x %6d  %s' % (lo, hi - lo, Layout.where(first, lo)))
+                d = checkpoint_runs(values[0][2], data, first)
+                print('%s against %s: %d runs, %d bytes differ in the masked bytes%s; by offset, size and what it is '
+                      'in the first:' % (path, values[0][1], d['runs'], d['bytes'],
+                                         '' if len(set(d['masked_bytes'])) == 1 else
+                                         ' (the masked lengths differ: %d and %d)' % tuple(d['masked_bytes'])))
+                for row in d['rows']:
+                    print('  %s %6d  %s' % tuple(row))
+                if d['runs'] > len(d['rows']):
+                    print('  ... %d runs more' % (d['runs'] - len(d['rows'])))
     return rc
 
 
