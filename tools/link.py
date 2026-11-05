@@ -988,6 +988,21 @@ class Linker:
                 obj.extra_defs.append((name, s.section, s.value, s.type))
             elif mode == 'any' and name not in self.defs:
                 self.thunks.append((name, (obj.name_of(si), 0)))
+        # (stage 3b2: the recipe's listed functions that are the original's import thunks, `jmp dword ptr [slot]`
+        # with an IAT slot, 0x00ee6d86..0x00ee6e52 and 0x00ee81e0..0x00ee8210, take the import's thunk name too:
+        # link.exe makes no thunk once no import library is on the line, and a call by that name, d3dx9's and
+        # libvorbisfile's from the objects, libcmt's RtlUnwind, reaches the original's thunk)
+        self.thunk_functions = 0
+        if self.level >= 4:
+            for a, (obj, si, size) in sorted(self.code_owner.items()):
+                b = self.prog.read(a, 6) if size == 6 else None
+                if not b or b[:2] != b'\xff\x25' or struct.unpack_from('<I', b, 2)[0] not in sv.iat:
+                    continue
+                name = self.thunk_name(struct.unpack_from('<I', b, 2)[0])
+                if name not in self.defs and obj.name_of(si) != name:
+                    s = obj.sym(si)
+                    obj.extra_defs.append((name, s.section, s.value, s.type))
+                    self.thunk_functions += 1
         self.defs = self.definitions()
         self.storage_at = {}
         for r in self.rows:
@@ -2890,22 +2905,35 @@ class Linker:
             return True
         if name.startswith('__imp_') and a in self.sv.iat:     # an import the unit binds to another IAT slot:
             return False                                       # the slot's own import (CoInitialize, not
-        if self.level >= 4 and a in self.code_owner and name in self.import_thunk_names():     # GetModuleHandleA)
-            # (stage 3b2: a call by an import's thunk name where the original calls its own thunk function, a listed
-            # one: d3dx9's at 0x00ee6dc8..0x00ee6e4c, libvorbisfile's at 0x00ee81ec..0x00ee81fe; the call goes there,
-            # not to a thunk link.exe would make)
-            return False
-        return name in self.sv.libdefs or name in self.provided_by_globals
+        return name in self.sv.libdefs or name in self.provided_by_globals   # GetModuleHandleA)
 
-    def import_thunk_names(self):
-        """The names of the thunks import libraries define (each code import's undecorated-or-not name), from your
-        SDK's import libraries and the ones link.py makes for the DLLs it has none for."""
-        if getattr(self, '_thunk_names', None) is None:
-            names = {rec.symbol for rec in self.sv.import_records.values() if rec.type == 0}
-            for dll, entries in self.sv.missing_imports().items():
-                names |= {sym for sym, imp in entries}
-            self._thunk_names = names
-        return self._thunk_names
+    # -- the import thunks (milestone 3, stage 3b2) ----------------------------------------------------------------
+    def thunk_name(self, slot):
+        """The name of the thunk an import library would make for the import at IAT slot (its __imp_ name without
+        the prefix: _closesocket@4, _D3DXPlaneTransform@12)."""
+        return self.sv.import_symbols()[slot][len('__imp_'):]
+
+    def import_thunk_stubs(self):
+        """The original's import thunks no unit lists (the inventory's 11 at 0x00ee6d44..0x00ee6d86, WSOCK32's), as
+        stubs for code.obj to generate: {address: (end, slot, the thunk's name)}."""
+        out = {}
+        for a, (dll, imp) in self.sv.thunk_at.items():
+            slot = self.prog.u32(a + 2)
+            out[a] = (a + 6, slot, self.thunk_name(slot))
+        return out
+
+    def write_import_object(self, path):
+        """imports.obj (tools/gen_imports.py): the import table from your image's names and order, the __imp_ names
+        the objects use, the hints of your toolchain's import libraries; no import library goes on the line."""
+        from gen_imports import write_imports
+        sv = self.sv
+        names = sv.import_symbols()
+
+        def hint(dll, name):
+            rec = sv.imp_by_slot_name.get((dll.lower(), name)) if sv.import_libs.get(dll.lower()) else None
+            return rec.ordinal_or_hint if rec is not None else None
+        stats, slots = write_imports(self.prog.img, lambda dll, i, slot: names[slot], hint, path)
+        return stats
 
     # -- step 3: code from the image, and the initialiser table -------------------------------------------------------
     def recipe_eh_tails(self):
@@ -2931,15 +2959,21 @@ class Linker:
             item = sv.scope_item(a)
             if item and item[0] < a and self.code_piece_owner(a):
                 cuts.append(a)
-        # (stage 3b2: NVAPI's lazily bound stubs generated from their slots, all 358, instead of islands)
-        stubs = {s: (e, int(it['slot'], 16)) for s, e, it in sv.scope_items if it['cls'] == 'third-party'
-                 and 'slot' in it and 'nvapi' in it['provider'].lower()} if self.level >= 4 else None
+        # (stage 3b2: NVAPI's lazily bound stubs generated from their slots, all 358, instead of islands; and the
+        # original's import thunks no unit lists, WSOCK32's 11, under the import's thunk name: no import library is
+        # on the line, so link.exe makes none)
+        stubs = None
+        if self.level >= 4:
+            stubs = {s: (e, int(it['slot'], 16), None) for s, e, it in sv.scope_items if it['cls'] == 'third-party'
+                     and 'slot' in it and 'nvapi' in it['provider'].lower()}
+            stubs.update(self.import_thunk_stubs())
         self.islands = CodeIslands(sv, lambda v: self.canon(v, code_only=True), self.island_data, self.log,
                                    extra_items=self.recipe_eh_tails(), align_of=self.code_alignment, cuts=cuts,
                                    stubs=stubs)
         self.islands.trap_in_data = self.level >= 4       # (stage 3b2: the trap leaves .text)
         stats = collections.Counter()
-        stats['NVAPI stubs generated'] = len(stubs or ())
+        stats['NVAPI stubs generated'] = sum(1 for v in (stubs or {}).values() if v[2] is None)
+        stats['import thunks generated'] = sum(1 for v in (stubs or {}).values() if v[2] is not None)
         stats['inventory items cut where a verified piece of an object begins inside'] = len(cuts)
         for obj in self.objs:                           # the objects' own initialiser registrations go
             for sec in obj.coff.sections[1:]:
@@ -5028,8 +5062,16 @@ def main():
     alias_path = write_aliases(sorted(aliases.items()), os.path.join(out_dir, "aliases.obj"))
     result['aliases'] = len(aliases)
     libs = member_libs + [os.path.join(args.msvc_root, rel) for rel in RUNTIME_LIBS]
-    libs += [os.path.join(args.msvc_root, 'SDK', 'Lib', lib) for lib in sorted({l for l in L.sv.import_libs.values() if l})]
-    libs += make_import_libs(L.sv.missing_imports(), os.path.join(out_dir, 'implib'))
+    imports_obj = []
+    if L.members:       # stage 3b2: the import table is an object of our own, no import library on the line
+        imports_obj = [os.path.join(out_dir, 'imports.obj')]
+        result['imports'] = L.write_import_object(imports_obj[0])
+        result['imports']['thunks generated (code.obj)'] = len(L.import_thunk_stubs())
+        result['imports']['listed functions named as the import thunk they are'] = L.thunk_functions
+    else:
+        libs += [os.path.join(args.msvc_root, 'SDK', 'Lib', lib)
+                 for lib in sorted({l for l in L.sv.import_libs.values() if l})]
+        libs += make_import_libs(L.sv.missing_imports(), os.path.join(out_dir, 'implib'))
     res = os.path.join(out_dir, 'original.res')
     result['resources'] = write_res(L.prog.img, res)
     name = EXE if args.step == 'final' else 'step_%s.exe' % args.step
@@ -5038,7 +5080,7 @@ def main():
     if args.pdb:
         options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
     options += ['/INCLUDE:' + n for n in includes]
-    all_inputs = paths + generated + [alias_path, res] + libs
+    all_inputs = paths + generated + [alias_path, res] + imports_obj + libs
     rsp = os.path.join(out_dir, stem + '.rsp')
     with open(rsp, 'w', encoding='latin-1') as f:
         f.write('\n'.join(options + ['"%s"' % p for p in all_inputs]) + '\n')

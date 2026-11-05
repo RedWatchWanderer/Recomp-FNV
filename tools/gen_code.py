@@ -72,7 +72,8 @@ class CodeIslands:
 
     def __init__(self, sv, resolve_code, resolve_data, log=print, extra_items=(), align_of=None, cuts=(), stubs=None):
         self.sv, self.prog, self.log = sv, sv.prog, log
-        self.stubs = dict(stubs or {})  # generated `jmp dword ptr [slot]` stubs: start -> (end, slot address)
+        # generated `jmp dword ptr [slot]` stubs: start -> (end, slot address, a public name or None)
+        self.stubs = dict(stubs or {})
         self.resolve_code, self.resolve_data = resolve_code, resolve_data
         self.align_of = align_of    # original address -> alignment (link.py's code_alignment), or None
         # addresses inside an inventory item where an object's verified piece begins that owns the address (the
@@ -131,7 +132,7 @@ class CodeIslands:
 
     def close(self):
         """Decode pending items until every branch and pointer out of an island lands on something provided."""
-        self.data_needs.update(slot for end, slot in self.stubs.values())     # (each stub's slot needs a name)
+        self.data_needs.update(v[1] for v in self.stubs.values())     # (each stub's slot needs a name)
         while self.pending:
             s = self.pending.pop()
             e, it = self.items[s]
@@ -254,11 +255,13 @@ class CodeIslands:
             own[self.trap] = w.symbol(self.trap, 0, number, 0x20, 2)
 
         stub_sections = []
-        for s, (e, slot) in sorted(self.stubs.items()):     # generated: jmp dword ptr [slot], 2-aligned as nvapi.lib's
-            align = max((self.align_of(s) if self.align_of else None) or 2, 2 if s % 2 == 0 else 1)
+        for s, (e, slot, name) in sorted(self.stubs.items()):  # generated: jmp dword ptr [slot], 2-aligned as the
+            align = max((self.align_of(s) if self.align_of else None) or 2, 2 if s % 2 == 0 else 1)   # libraries'
             data = bytearray(b'\xff\x25' + bytes(4) + b'\xcc' * (e - s - 6))
             number, _ = w.section('.text$%08x' % s, CODE_FLAGS | align_flag(align), data, len(data))
             own[code_name(s)] = w.symbol(code_name(s), 0, number, 0x20, 2)
+            if name:                # (an import thunk: also the name an import library's thunk would have)
+                own[name] = w.symbol(name, 0, number, 0x20, 2)
             stub_sections.append((s, slot, number, data))
 
         def ref(name):
@@ -317,7 +320,8 @@ class CodeIslands:
                     stats['init_entries'] += 1
         # what code.obj defines must not also be one of its own externals (a refused island defines nothing)
         defined = {n for a, n in self.exports.items() if island_of(a) is not None}
-        defined |= ({self.trap} if self.trap else set()) | {n for n, _ in thunks} | {code_name(s) for s in self.stubs}
+        defined |= ({self.trap} if self.trap else set()) | {n for n, _ in thunks} | {code_name(s) for s in self.stubs} \
+            | {v[2] for v in self.stubs.values() if v[2]}
         for name in list(w.externals):
             if name in defined:
                 raise SystemExit('gen_code: %s is both defined and referenced by code.obj' % name)
