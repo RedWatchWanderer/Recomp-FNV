@@ -105,6 +105,7 @@ SKIP_SECTION = coff_lib.IMAGE_SCN_LNK_REMOVE | coff_lib.IMAGE_SCN_LNK_INFO
 SCN_MEM_WRITE = 0x80000000                      # IMAGE_SCN_MEM_WRITE: a writable section
 SCN_ALIGN_MASK, SCN_ALIGN_1 = 0x00F00000, 0x00100000    # IMAGE_SCN_ALIGN_*: the field, and 1-byte alignment
 REMOVED_VALUE = 0x7fff0000      # a removed section's symbols' value: the map lists them past the image (Obj.write)
+REMOVED_SECTION = '.fnvrm'      # a removed section's name: in no group of the image (Obj.write, stage 3c1)
 WINMAIN = '_WinMain@16'
 # The original's /OPT: it was linked with /DEBUG and no /OPT (its CodeView record), so link.exe's defaults for /DEBUG,
 # /OPT:NOREF,NOICF: it pruned nothing (every listed function is in it, 2,799 that nothing reaches) and folded nothing
@@ -320,6 +321,13 @@ class Obj:
             # discarded they pad nothing (an emptied 8-aligned group moved _tls_end from 0x2c4 to 0x2c8)
             flags = self.coff.sections[sec].flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1
             ed.set_flags(sec, flags | (coff_lib.IMAGE_SCN_LNK_REMOVE if sec in self.remove else 0))
+            if sec in self.remove:
+                # Stage 3c1: a removed section leaves its group by name too. link.exe gives a group the attributes of
+                # the first contribution it meets, a removed one included: a removed .CRT$XCU met first made the
+                # .CRT group "read, removed" (0x40000840), which link.exe then would not merge into .rdata, and the
+                # CRT tables became an image section of their own after .data (LNK4254). Named REMOVED_SECTION, it is
+                # in no group the image has
+                ed.set_section_name(sec, REMOVED_SECTION)
         for sec, (name, align) in sorted(self.keys.items()):   # kept code only: never a TLS or removed section
             ed.set_section_name(sec, name)
             ed.set_alignment(sec, align)
@@ -341,6 +349,7 @@ class Obj:
             for (lo, hi, key, align), s in zip(rows, [sec] + news):
                 if key is None:
                     ed.set_flags(s, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1 | coff_lib.IMAGE_SCN_LNK_REMOVE)
+                    ed.set_section_name(s, REMOVED_SECTION)
                 else:
                     ed.set_section_name(s, key)
                     ed.set_alignment(s, align)
@@ -380,6 +389,17 @@ class Globals(Generator):
 
     def build(self):
         L = self.linker
+        if L.level >= 4:
+            # Stage 3c1: a storage name inside the IAT or the CRT tables, groups link.exe lays out at the original's
+            # places, is an absolute symbol at its address, not an island of its own outside them (two in stage 3b2's
+            # link, neither referenced: ?DAT_00fdf1bc@@3P6GJPCJJJ@ZA, an IAT slot the decomp declares as a function
+            # pointer, whose island held the slot's unbound file bytes; ?DAT_00ffffff@@3HA, the mask 0x00ffffff)
+            inside = [r for r in self.storage if L.data_group(int(r['address'], 16)) in ('IAT', 'CRT')]
+            for r in inside:
+                self.absolutes[r['name']] = int(r['address'], 16)
+                self.storage.remove(r)
+            if inside:
+                L.absolute_storage = sorted(set(getattr(L, 'absolute_storage', [])) | {r['name'] for r in inside})
         if L.level >= 2:
             # Rule 2 (slot -1): a copy of a vftable begins at its locator slot. RTTI reads vftable[-1] for typeid and
             # dynamic_cast, and an island that began at the vftable itself left 0 there, or the last dword of the
@@ -541,14 +561,37 @@ class Globals(Generator):
         self.island_starts = [x['start'] for x in self.islands]
         self.straddling = [hx(s) for x in self.islands for s in self.prog.sites_in(x['end'] - 3, x['end'])]
 
+    def _boundaries(self):
+        """As the generator's, and (stage 3c1) where a kept object section of read-only data begins to hold the
+        original's bytes: an island before it ends there. A vftable's section begins with its locator slot, 4 bytes
+        before the vftable's name, which is all the placements know of it, so the island before ran over the slot
+        and the two overlapped (244 vftables in the first keyed link)."""
+        super()._boundaries()
+        L = getattr(self, 'linker', None)       # (the generator's __init__ runs this before the linker is set)
+        extra = L.data_piece_starts() if L is not None and L.level >= 4 else ()
+        if extra:
+            self.bounds = sorted(set(self.bounds) | extra)
+            self.fine_bounds = sorted(set(self.fine_bounds) | extra)
+
+    def island_name(self, isl):
+        """Stage 3c1: a read-only island's key carries the prefix of the group of .rdata the original has it in
+        (Linker.plan_data_keys: .rdata$G, .rdata$r, .xdata$x), and CONST's island is named CONST."""
+        key = getattr(self.linker, 'data_island_keys', {}).get(isl['start'])
+        return key[0] if key else super().island_name(isl)
+
     def island_frame(self, isl):
         """The template's island starts at its own first byte, unaligned: right after tlssup.obj's 1-byte _tls_start,
         at offset 1 of .tls, so every variable keeps the original's offset (code.obj's copies of the original's code
-        read some as plain numbers)."""
+        read some as plain numbers). Stage 3c1: a keyed read-only island starts at its own first byte too, aligned by
+        the data rule (Linker.data_alignment), where the 16-byte frame's zeros before it would lie over the end of the
+        original's item before it."""
         if isl['kind'] == 'tls' and self.linker.tls_island:
             return isl['start'], 1
         if isl['kind'] == 'text' and self.linker.level >= 4:   # DirectInput's tables: keyed and aligned as code is
             return isl['start'], self.linker.code_alignment(isl['start']) or 16
+        key = getattr(self.linker, 'data_island_keys', {}).get(isl['start'])
+        if key and isl['kind'] == 'rdata':
+            return isl['start'], key[1]
         return super().island_frame(isl)
 
     def data_target(self, v):
@@ -3975,6 +4018,7 @@ class Linker:
                 if verified(rsec, b):
                     data_places[r] = b
                     work_places.append((r, b))
+        self.member_data_places = data_places       # (stage 3c1: their keys, plan_data_keys)
         stats['runtime data sections at an address the placed code gives, verified'] = len(data_places)
         stats.update(self.bind_member_relocations(places, resolve, data_places))
         for obj in members:             # (the public names given to folded statics resolve like the others)
@@ -4316,6 +4360,367 @@ class Linker:
                 if not any(d[0] == best for d in obj.extra_defs):
                     obj.extra_defs.append((best, placed[0][1], 0, 0x20))
         return best
+
+    # -- the data keys (milestone 3, stage 3c1) -----------------------------------------------------------------------
+    # The prefix of the group of the original's .rdata a key carries, so that link.exe sorts the piece into that group
+    # (docs/milestone3_plan.md, Part 2, "Section-name sorting": a group's plain contributions come before its keyed
+    # ones, and the groups follow in link.exe's own order). The original's plain .rdata, between the debug directory and
+    # the TLS directory, is .rdata$G<address> (globals.obj's islands were always named so); its RTTI records, after the
+    # CodeView record, .rdata$r<address>; its EH tables and throw infos, after the .rtc pointers, .xdata$x<address>.
+    DATA_PREFIX = {'G': '.rdata$G', 'r': '.rdata$r', 'x': '.xdata$x'}
+
+    def data_groups(self):
+        """[(start, end, group)] of the original's .rdata as link.exe laid it out, read from your image's directories
+        and the inventory: the IAT (.idata$5), the CRT tables (.CRT$X*: the inventory's initialiser tables), the debug
+        directory (link.exe's own, at the head of plain .rdata), the plain data ('G'), the TLS directory (tlssup.obj's
+        .rdata$T), the CodeView record (link.exe's .rdata$debug), the RTTI records ('r'), the .rtc pointers (libcmt's
+        _initsect_.obj), the EH tables ('x') and the import directory with its lookup tables and names (.idata$2..6)."""
+        if getattr(self, '_data_groups', None) is None:
+            img, sv = self.prog.img, self.sv
+
+            def span(d):
+                rva, size = img.dir(d)
+                return img.base + rva, img.base + rva + size
+            iat, dbg, tls, imp = span('IAT'), span('DEBUG'), span('TLS'), span('IMPORT')
+            tables = sv.scope_summary['init_tables'].values()
+            crt = (min(int(lo, 16) for lo, hi, n in tables), max(int(hi, 16) for lo, hi, n in tables) + 4)
+            size, rva = struct.unpack_from('<II', img.data, img.off(dbg[0] - img.base) + 16)   # SizeOfData, its RVA
+            record = (img.base + rva, img.base + rva + size)
+            rtc = sorted(a for a, n, name, member in sv.lib_data if member.endswith('(_initsect_.obj)'))
+            if not rtc:
+                raise SystemExit('link.py: the inventory places no .rtc pointer (_initsect_.obj): the groups of .rdata '
+                                 'cannot be told apart')
+            rtc = (rtc[0], rtc[-1] + 4)
+            rdata = next(s for s in img.sections if s['name'] == '.rdata')
+            end = img.base + rdata['rva'] + rdata['vsize']
+            self._data_groups = [(iat[0], iat[1], 'IAT'), (crt[0], crt[1], 'CRT'), (dbg[0], dbg[1], 'debug directory'),
+                                 (dbg[1], tls[0], 'G'), (tls[0], tls[1], 'TLS directory'),
+                                 (record[0], record[1], 'record'), (record[1], rtc[0], 'r'), (rtc[0], rtc[1], 'rtc'),
+                                 (rtc[1], imp[0], 'x'), (imp[0], end, 'imports')]
+        return self._data_groups
+
+    def data_group(self, a):
+        for lo, hi, g in self.data_groups():
+            if lo <= a < hi:
+                return g
+        return None
+
+    @staticmethod
+    def section_alignment(sec):
+        """A section's own alignment (its IMAGE_SCN_ALIGN_* field; none given is link.exe's 16)."""
+        field = (sec.flags & SCN_ALIGN_MASK) >> 20
+        return 1 << (field - 1) if field else 16
+
+    @staticmethod
+    def data_alignment(a, gap, own=16):
+        """The alignment rule for data (docs/milestone3_plan.md, Part 2, "Alignment and the INT3 fill", as for code):
+        a piece at original address a, gap bytes after the end of the original's previous piece, lands at a behind it
+        when its alignment divides a and exceeds the gap. Of those alignments, the piece's own (its compiler's, 16 for
+        an island) as far as a allows, never less than the smallest that exceeds the gap: a 16-byte SSE constant at a
+        16-aligned address stays 16-aligned wherever the pieces before it move (a modified build, a relink not yet in
+        place), where the smallest alignment the gap allows (1, behind a piece that ends at a) would let it slide to
+        any address. None when no alignment does it (a hole: a gap of 16 bytes or more, or more than a allows)."""
+        largest = min(a & -a, 16) if a else 16
+        if largest <= gap:
+            return None
+        smallest = next(al for al in (1, 2, 4, 8, 16) if al > gap and not a % al)
+        return max(smallest, min(own, largest))
+
+    @staticmethod
+    def readonly_data(sec):
+        """A section of read-only initialised data the image's .rdata takes as data of the original (not a CRT table,
+        the TLS directory, an import table piece or the .rtc pointers, which keep link.exe's own groups)."""
+        f = sec.flags
+        return bool(f & coff_lib.IMAGE_SCN_CNT_INITIALIZED_DATA) and not f & (
+            coff_lib.IMAGE_SCN_CNT_CODE | coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA | SCN_MEM_WRITE | SKIP_SECTION) \
+            and bool(sec.data) and not sec.name.startswith(('.CRT$', '.tls', '.idata', '.rtc$', '.debug', '.drectve',
+                                                             '.rdata$T'))
+
+    def data_piece_starts(self):
+        """Original addresses where a kept object section of read-only data begins to hold the original's bytes (its
+        one base plus its first verified piece or kept literal): globals.obj's islands end there (Globals._boundaries).
+        Before the kept set is decided, every such section counts."""
+        out = set()
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or not self.readonly_data(sec):
+                    continue
+                pieces = [(a - s, s) for s, e, a, ok in obj.places.get(sec.index, ())] + \
+                    [(a - v, v) for v, a in self.literal_places.get((obj.oid, sec.index), ())]
+                if pieces and len({b for b, s in pieces}) == 1:
+                    base, first = pieces[0][0], min(s for b, s in pieces)
+                    # (bytes before the first placed item that are the original's are the section's too: a vftable's
+                    # locator slot, 4 bytes before the vftable's name, where the original has its locator pointer)
+                    if first and self.structure_prefix(sec, 0, base, first) >= first:
+                        first = 0
+                    out.add(base + first)
+        return out
+
+    @staticmethod
+    def literal_extent(name):
+        """The bytes of a literal its COMDAT name gives: ??_C@_0<n> (char) and ??_C@_1<n> (wchar_t) encode the
+        length with the terminator in MSVC's number encoding ('0'..'9' for 1..10, else hex digits 'A'..'P' ended by
+        '@'); __real@<hex> is 4 or 8 bytes, __xmm@<hex> 16. None for a name that does not say ($SG statics)."""
+        m = re.match(r'^\?\?_C@_[01]([0-9]|[A-P]+@)', name)
+        if m:
+            t = m.group(1)
+            return int(t) + 1 if t.isdigit() else int(''.join('%x' % (ord(c) - 65) for c in t[:-1]), 16)
+        m = re.match(r'^__(real|xmm)@([0-9a-f]+)$', name)
+        if m:
+            return len(m.group(2)) // 2
+        return None
+
+    def data_section_kind(self, obj, sec):
+        """What a read-only data section holds, for the census: an EH table (.xdata$x), an RTTI record (.rdata$r), a
+        literal COMDAT, a vftable, a plain section of the object (several items: a /Od unit's $SG strings among them),
+        or another COMDAT."""
+        names = [obj.original_name(s.index) for s in sec.symbols if s.storage in (2, 3)]
+        if sec.name.startswith('.xdata'):
+            return 'EH table (.xdata$x)'
+        if sec.name.startswith('.rdata$r'):
+            return 'RTTI record (.rdata$r)'
+        if sec.is_comdat and any(LITERAL.match(n) for n in names):
+            return 'literal COMDAT'
+        if any(n.startswith('??_7') for n in names):
+            return 'vftable'
+        if not sec.is_comdat:
+            return 'plain section (no COMDAT)'
+        return 'other COMDAT'
+
+    def member_data_bases(self):
+        """(oid, section) -> original address of the runtime members' kept read-only data: the 192 sections
+        plan_runtime_members verified from the placed code's pointers (data_places), and every other kept read-only
+        section a placed section's pointer reaches, a section without relocations too (a constant table, a string),
+        followed from data to data; each verified by its bytes there, relocated fields aside."""
+        out = dict(getattr(self, 'member_data_places', {}))
+        defs = {}
+        for obj in self.members:
+            for s in obj.coff.symbols.values():
+                if s.storage == 2 and s.section > 0 and s.section not in obj.remove and s.index not in obj.rename:
+                    defs.setdefault(s.name, (obj, s.section, s.value))
+
+        def verified(sec, base):
+            image = self.prog.read(base, len(sec.data))
+            mask = sec.mask()
+            return image is not None and all(mask[i] or sec.data[i] == image[i] for i in range(len(sec.data)))
+        work = sorted(self.member_places.items()) + sorted(out.items())
+        while work:
+            (oid, secn), base = work.pop()
+            obj = self.objs_by_oid[oid]
+            sec = obj.coff.sections[secn]
+            for n, (off, si, typ) in enumerate(sec.relocs):
+                if typ != DIR32 or n in obj.drop_rel.get(secn, ()):
+                    continue
+                t = self.prog.u32(base + off)
+                if t is None:
+                    continue
+                tsi, delta = obj.target(secn, n)
+                field = (struct.unpack_from('<I', bytes(sec.data), off)[0] + delta) & 0xffffffff
+                s = obj.sym(tsi)
+                if s is not None and s.section > 0 and obj.storage_of(tsi) in (2, 3) and tsi not in obj.rename:
+                    tgt = (obj, s.section, s.value)
+                else:
+                    tgt = defs.get(obj.name_of(tsi))
+                if tgt is None:
+                    continue
+                tobj, tsecn, value = tgt
+                node = (tobj.oid, tsecn)
+                tsec = tobj.coff.sections[tsecn]
+                if node in out or node in self.member_places or tsecn in tobj.remove or not self.readonly_data(tsec):
+                    continue
+                b = (t - field - value) & 0xffffffff
+                if verified(tsec, b):
+                    out[node] = b
+                    work.append((node, b))
+        # (a runtime name the objects' side reads where the original has the runtime's own item: its lib_data address)
+        named = {}
+        for a, size, name, member in self.sv.lib_data:
+            if name:
+                named.setdefault(name, a)
+        for name, (obj, secn, value) in defs.items():
+            node = (obj.oid, secn)
+            sec = obj.coff.sections[secn]
+            if node in out or node in self.member_places or name not in named or not self.readonly_data(sec):
+                continue
+            b = (named[name] - value) & 0xffffffff
+            if verified(sec, b):
+                out[node] = b
+        return out
+
+    def plan_data_keys(self):
+        """Stage 3c1 of docs/milestone3_plan.md: every kept read-only data piece named by its original address with
+        the prefix of the group the original has it in (data_groups), and aligned by data_alignment, so that link.exe
+        lays .rdata out in the original's order with the original's gaps: the objects' sections whose one original
+        base every verified place and kept literal gives and whose bytes are the original's over their whole extent,
+        the runtime members' (member_data_bases), and globals.obj's islands (the generator writes their names and
+        alignments, Globals.island_name and island_frame). Also: the CRT tables at the original's size (the objects'
+        and the members' registration sections whose every entry plan_code and plan_runtime_members deleted leave the
+        image: an emptied entry still takes a slot), and globals.obj's CONST island named CONST, which leaves .rdata.
+        Returns counts; self.data_rows lists every piece of the census (addresses and names only)."""
+        stats = collections.Counter()
+        rows = self.data_rows = []
+        groups = self.data_groups()
+        pieces = []                     # [start, end, own alignment, provider, (obj, section) or island start, kind]
+
+        def note(provider, kind, status, n, spans=(), **kw):
+            stats['%s: %s: %s, sections' % (provider, kind, status)] += 1
+            stats['%s: %s: %s, bytes' % (provider, kind, status)] += n
+            rows.append(dict(provider=provider, kind=kind, status=status, bytes=n, **kw))
+            if spans:           # (where its verified pieces stand in the original: what a hole may be)
+                rows[-1]['spans'] = [[hx(a), m] for a, m in sorted(spans)]
+        # 1. the CRT tables: an emptied registration still takes a slot of the table, so the sections whose every entry
+        # was deleted leave (the objects' .CRT$XCU, 42,112 bytes, and the members' .CRT$XCC in stage 3b2's relink); the
+        # bounds (__xc_a, __xc_z, ...) and the entries that stay are the original's
+        # (an object's .CRT$ section with no live entry at all leaves too: blk_00ac0000_od_ob1_variant.obj has a null
+        # .CRT$XCU entry of 4 bytes with no relocation; a member's without relocations is a bound, __xc_a and the rest)
+        for obj in self.objs + self.members:
+            for sec in obj.coff.sections[1:]:
+                if not sec.name.startswith('.CRT$') or sec.index in obj.remove:
+                    continue
+                if not sec.relocs and (obj in self.members or any(sec.data)):
+                    continue
+                gone = obj.drop_rel.get(sec.index, set())
+                if sec.relocs and sec.index not in obj.drop and len(gone) < len(sec.relocs):
+                    continue
+                if any(s.storage == 2 for s in sec.symbols):
+                    stats['CRT sections emptied but defining a name: kept'] += 1
+                    continue
+                obj.remove.add(sec.index)
+                stats['CRT sections emptied: removed (%s)' % ('members' if obj in self.members else 'objects')] += 1
+                stats['CRT bytes emptied: removed'] += len(sec.data)
+        # 2. the objects' read-only data
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index not in obj.remove and not sec.flags & (coff_lib.IMAGE_SCN_CNT_CODE | SKIP_SECTION) and \
+                        sec.flags & SCN_MEM_WRITE and not sec.name.startswith(('.tls', '.CRT$')):
+                    # (writable data is stage 3d's: counted here for the plan's 520 sections of several places)
+                    wb = {a - s for s, e, a, ok in obj.places.get(sec.index, ())}
+                    if len(wb) > 1:
+                        stats['writable sections with several original places (stage 3d)'] += 1
+                        stats['writable sections with several original places (stage 3d), bytes'] += len(sec.data)
+                if sec.index in obj.remove or not self.readonly_data(sec):
+                    continue
+                kind = self.data_section_kind(obj, sec)
+                n = len(sec.data)
+                places = obj.places.get(sec.index, ())
+                lits = self.literal_places.get((obj.oid, sec.index), ())
+                bases = {a - s for s, e, a, ok in places} | {a - v for v, a in lits}
+                where = dict(object=obj.rel, section=sec.index, name=sec.name)
+                # (for the census: the trap's referents, a vftable whose slot -1 rule 2 gave the original's dword, a
+                # class without RTTI in the original, and a literal longer than the length its name encodes)
+                traps = sum(1 for k in range(len(sec.relocs)) if k not in obj.drop_rel.get(sec.index, ()) and
+                            obj.name_of(obj.target(sec.index, k)[0]) == '_fnv_unreachable')
+                if traps:
+                    where['trap_referents'] = traps
+                    stats['trap referents (kept sections of objects)'] += traps
+                if any((sec.index, s - 4) in obj.constants for s, e, a, ok in places):
+                    where['slot_minus_1'] = "the original's dword (rule 2: no RTTI in the original)"
+                    stats['vftables whose slot -1 rule 2 gave the original\'s dword, kept'] += 1
+                ext = [self.literal_extent(x.name) for x in sec.symbols if x.value == 0 and x.storage == 2]
+                if kind == 'literal COMDAT' and ext and ext[0] and n > ext[0]:
+                    where['literal_padding'] = n - ext[0]
+                    stats['literal COMDATs longer than their name says'] += 1
+                    stats['literal COMDATs longer than their name says, bytes past the literal'] += n - ext[0]
+                spans = [(a, e - s) for s, e, a, ok in places] + [(a, 1) for v, a in lits]
+                if len(bases) != 1:
+                    note('objects', kind, 'several original places (the split)' if bases else 'no original address',
+                         n, spans=spans, bases=[hx(b) for b in sorted(bases)][:6], **where)
+                    continue
+                base = bases.pop()
+                group = self.data_group(base)
+                if group not in self.DATA_PREFIX:
+                    note('objects', kind, 'outside the groups of keyed data (%s)' % group, n, base=hx(base), **where)
+                    continue
+                if not self.same_structure(sec, 0, base, n):
+                    first = min([s for s, e, a, ok in places] + [v for v, a in lits])
+                    pre = self.structure_prefix(sec, 0, base, n)
+                    status = ('starting early (bytes before its first item not the original\'s)' if first and pre < first
+                              else 'longer (bytes past the original\'s item)')
+                    note('objects', kind, status, n, spans=spans, base=hx(base), prefix=pre, first_item=first, **where)
+                    continue
+                if len(where) > 3:      # (keyed, with something the census lists: trap referents, padding)
+                    rows.append(dict(provider='objects', kind=kind, status='keyed', bytes=n, base=hx(base), **where))
+                pieces.append([base, base + n, self.section_alignment(sec), 'objects', (obj, sec.index), kind])
+        # 3. the runtime members' read-only data
+        bases = self.member_data_bases()
+        for obj in self.members:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or not self.readonly_data(sec):
+                    continue
+                kind = self.data_section_kind(obj, sec)
+                base = bases.get((obj.oid, sec.index))
+                where = dict(object=obj.label, section=sec.index, name=sec.name,
+                             names=sorted(s.name for s in sec.symbols if s.storage == 2)[:3])
+                if base is None:
+                    note('members', kind, 'no original address', len(sec.data), **where)
+                    continue
+                group = self.data_group(base)
+                if group not in self.DATA_PREFIX:
+                    note('members', kind, 'outside the groups of keyed data (%s)' % group, len(sec.data), base=hx(base),
+                         **where)
+                    continue
+                pieces.append([base, base + len(sec.data), self.section_alignment(sec), 'members', (obj, sec.index),
+                               kind])
+        # 4. globals.obj's islands of read-only data (CONST's leaves .rdata: its own image section, as the original's)
+        gl = self.generator
+        self.data_island_keys = {}
+        for isl in gl.islands:
+            if isl['kind'] == 'const':
+                self.data_island_keys[isl['start']] = ('CONST', 16)
+                stats['globals.obj: the CONST island named CONST (its own image section)'] += 1
+                continue
+            if isl['kind'] != 'rdata':
+                continue
+            group = self.data_group(isl['start'])
+            if group not in self.DATA_PREFIX or self.data_group(isl['end'] - 1) != group:
+                note('globals.obj', 'island', 'outside the groups of keyed data (%s)' % group,
+                     isl['end'] - isl['start'], base=hx(isl['start']))
+                continue
+            pieces.append([isl['start'], isl['end'], 16, 'globals.obj', isl['start'], 'island'])
+        # 5. what keeps link.exe's own place: the end of the CRT tables, the debug directory, the TLS directory, the
+        # CodeView record, the .rtc pointers, the import directory (anchors: the keys around them are aligned to them)
+        anchors = [g for g in groups if g[2] not in self.DATA_PREFIX]
+        # 6. the alignment rule, in the original's order (which link.exe's group order follows: G, the TLS directory,
+        # the record, r, .rtc, x); a piece that overlaps the one before it, or comes after a hole, keeps its own
+        # alignment as far as its address allows (counted: an extent that is not the original's)
+        everything = sorted([[lo, hi, 16, 'anchor', g, g] for lo, hi, g in anchors] + pieces, key=lambda p: (p[0], p[1]))
+        prev_end, prev = None, None
+        self.data_key_rows = []
+        for p in everything:
+            start, end, own, provider, ref, kind = p
+            if provider != 'anchor':
+                gap = start - prev_end if prev_end is not None else 0
+                al = self.data_alignment(start, gap, own) if gap >= 0 else None
+                if gap < 0:
+                    stats['overlaps (%s over %s)' % (prev[3], provider)] += 1
+                    rows.append(dict(provider=provider, kind=kind, status='overlaps the piece before it', base=hx(start),
+                                     bytes=end - start, by=prev[3], by_kind=prev[5], by_base=hx(prev[0]),
+                                     by_bytes=prev[1] - prev[0]))
+                elif al is None:
+                    stats['holes before a piece (gap of 16 or more, or more than its address allows)'] += 1
+                    stats['holes, bytes'] += gap
+                    rows.append(dict(provider=provider, kind=kind, status='after a hole', base=hx(start), gap=gap,
+                                     bytes=end - start, after=prev[3], after_kind=prev[5]))
+                if al is None:
+                    al = max(1, min(own, min(start & -start, 16)))
+                prefix = self.DATA_PREFIX[self.data_group(start)]
+                key = '%s%08x' % (prefix, start)
+                if provider == 'globals.obj':
+                    self.data_island_keys[ref] = (key, al)
+                else:
+                    obj, secn = ref
+                    obj.keys[secn] = (key, al)
+                stats['keyed: %s, %s (%s)' % (prefix, provider, kind)] += 1
+                stats['keyed bytes: %s' % provider] += end - start
+                stats['alignment %d' % al] += 1
+                self.data_key_rows.append((start, end, al, key, provider, kind,
+                                           ref if provider == 'globals.obj' else '%s #%d' % (
+                                               getattr(ref[0], 'label', ref[0].rel), ref[1])))
+            if prev_end is None or end > prev_end:
+                prev_end, prev = end, p
+        stats['keys that two or more pieces carry'] = sum(
+            1 for k, v in collections.Counter(r[3] for r in self.data_key_rows).items() if v > 1)
+        return stats
 
     def undo_kept_set(self):
         """Give back what plan_kept_set removed and deleted (before deciding again with more roots)."""
@@ -4857,7 +5262,10 @@ def main():
     ap.add_argument('--out-dir', default=TOOLCHAIN + '/link')
     ap.add_argument('--report', default=os.path.join(ROOT, 'tools', 'out', 'link.json'))
     ap.add_argument('--manifest', default=os.path.join(ROOT, 'tools', 'out', 'code_islands.json'))
-    ap.add_argument('--pdb', action='store_true', help='also write a PDB (/DEBUG; the /OPT stays NOREF,NOICF)')
+    ap.add_argument('--pdb', action='store_true', help='also write a PDB (/DEBUG; the /OPT stays NOREF,NOICF); the '
+                                                         'final step does by default since stage 3c1')
+    ap.add_argument('--no-debug', dest='debug', action='store_false',
+                    help='milestone 3, stage 3c1: link without /DEBUG (no debug directory, no CodeView record, no PDB)')
     ap.add_argument('--no-original-rtti', action='store_true',
                     help="keep the decomp's RTTI hierarchies (to measure them with tools/rtti_classes.py)")
     ap.add_argument('--no-link', action='store_true', help='plan and write the inputs, do not run link.exe')
@@ -5048,6 +5456,35 @@ def main():
         L.log('runtime members kept set: %s' % result['runtime members kept set'])
         for k, rows in sorted(L.member_rows.items()):
             L.log('  %s: %d, e.g. %s' % (k, len(rows), rows[:3]))
+        # 8. the data keys: every kept read-only data piece named by its original address with its group's prefix
+        # (milestone 3, stage 3c1); globals.obj written again with its islands' keys (the islands are the same)
+        result['data keys'] = dict(L.plan_data_keys())
+        L.log('data keys: %s' % result['data keys'])
+        gl.code_targets = {}
+        gstats = gl.emit(os.path.join(out_dir, 'globals.obj'))
+        compared, relocs, symbols, bad = gl.verify(os.path.join(out_dir, 'globals.obj'))
+        if bad:
+            raise SystemExit('globals.obj (keyed) does not reproduce the image (%d differences)' % bad)
+        if L.islands is not None and L.islands.pending:
+            raise SystemExit('link.py: globals.obj keyed asks for code islands code.obj does not hold: %s'
+                             % sorted(L.islands.pending)[:5])
+        result['globals']['verified_bytes_keyed'] = compared
+        with open(os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(note='tools/link.py: the data islands of globals.obj as linked (addresses and names only; '
+                                'gitignored).', islands=[dict(start=hx(i['start']), end=hx(i['end']), kind=i['kind'],
+                                                              section=gl.island_name(i), origin=sorted(i['origins']))
+                                                         for i in gl.islands],
+                           symbols=gl.symbols, added=sorted(gl.extra.values()),
+                           code_targets={k: hx(v) for k, v in gl.code_targets.items()}), f, indent=0)
+        with open(os.path.join(ROOT, 'tools', 'out', 'link_data_keys.json'), 'w', encoding='utf-8') as f:
+            json.dump(dict(note='tools/link.py: the original\'s groups of .rdata, every kept read-only data piece by its '
+                                'key and alignment, and the census of what is not keyed (stage 3c1), for '
+                                'tools/layout_diff.py. Addresses and names only; gitignored.',
+                           groups=[dict(start=hx(lo), end=hx(hi), group=g) for lo, hi, g in L.data_groups()],
+                           keys=[dict(start=hx(s), end=hx(e), align=al, key=k, provider=p, kind=kd, what=w)
+                                 for s, e, al, k, p, kd, w in L.data_key_rows],
+                           census=L.data_rows, absolute_storage=getattr(L, 'absolute_storage', []),
+                           stats=result['data keys']), f, indent=0)
         with open(os.path.join(ROOT, 'tools', 'out', 'link_keys.json'), 'w', encoding='utf-8') as f:
             json.dump(dict(note='tools/link.py: every kept code section of the objects by its key (.text$<original '
                                 'address>) and alignment, and the kept code sections left without one, for '
@@ -5124,7 +5561,20 @@ def main():
     name = EXE if args.step == 'final' else 'step_%s.exe' % args.step
     stem = os.path.splitext(name)[0]
     options = list(LINK_OPTIONS) + ['/OUT:' + os.path.join(out_dir, name), '/MAP:' + os.path.join(out_dir, stem + '.map')]
-    if args.pdb:
+    if level >= 4 and args.debug:
+        # Stage 3c1 (docs/milestone3_plan.md, Part 3, decision b): the original was linked with /DEBUG, so link.exe
+        # writes the debug directory at the head of plain .rdata and the CodeView record in .rdata$debug, the
+        # original's places once the groups around them are keyed. The PDB goes to the out-dir; the record's path is
+        # the original's, read from your image's own record at link time (a record of a name, like /PDBALTPATH's
+        # purpose: never committed). Its GUID, its age and the directory's time stamp are the link's own (the kit's
+        # checkpoint zeroes them). /INCREMENTAL:NO stays: /DEBUG turns incremental linking on otherwise.
+        from pe_info import debug as debug_directory
+        record = next((d for d in debug_directory(L.prog.img) if d.get('pdb_path')), None)
+        options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
+        if record:
+            options += ['/PDBALTPATH:' + record['pdb_path']]
+        result['debug'] = dict(pdb=os.path.join(out_dir, stem + '.pdb'), pdbaltpath=bool(record))
+    elif args.pdb:
         options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
     options += ['/INCLUDE:' + n for n in includes]
     all_inputs = paths + generated + [alias_path, res] + imports_obj + libs
@@ -5161,6 +5611,9 @@ def main():
     gate_failed = False
     if not args.no_link:
         L.log('linking %d objects (%d edited) + %d generated ...' % (len(paths), edited, len(generated) + 1))
+        pdb = os.path.join(out_dir, stem + '.pdb')
+        if '/PDB:' + pdb in options and os.path.exists(pdb):
+            os.remove(pdb)          # (a new PDB each link: its age is 1, as the original's; an old one would raise it)
         t1 = time.time()
         code, text = run_tool('link', ['@' + rsp], os.path.join(out_dir, stem + '.log'))
         unresolved, duplicates, count, codes = parse(text)

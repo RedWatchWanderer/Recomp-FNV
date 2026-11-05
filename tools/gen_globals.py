@@ -354,6 +354,11 @@ class Generator:
         return name, 0
 
     # -- the object --------------------------------------------------------------------------------------------------
+    def island_name(self, isl):
+        """The island's section name: its kind's prefix and its original address (tools/link.py gives the read-only
+        ones the prefix of the group of .rdata the original has them in, milestone 3, stage 3c1)."""
+        return SECTION_PREFIX[isl['kind']] + '%08x' % isl['start']
+
     def island_frame(self, isl):
         """(original address of the island section's first byte, its alignment): an island starts on a 16-byte
         boundary, zero padding before its first byte, so everything in it keeps its original alignment modulo 16."""
@@ -377,7 +382,7 @@ class Generator:
             base, align = self.island_frame(isl)
             size = isl['end'] - base
             kind = isl['kind']
-            name = SECTION_PREFIX[kind] + '%08x' % isl['start']
+            name = self.island_name(isl)
             if kind == 'bss':
                 data = None
             else:
@@ -451,7 +456,7 @@ class Generator:
         with open(path, 'rb') as f:
             o = coff_lib.CoffObject(f.read(), path)
         base_of = {sec.index: self.section_base[sec.name] for sec in o.sections[1:] if sec.name in self.section_base}
-        start_of = {SECTION_PREFIX[i['kind']] + '%08x' % i['start']: i['start'] for i in self.islands}
+        start_of = {self.island_name(i): i['start'] for i in self.islands}
         compared = relocs = symbols = bad = 0
         for sec in o.sections[1:]:
             if sec.index not in base_of or sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA:
@@ -518,7 +523,7 @@ def main():
     out = dict(note='tools/gen_globals.py: every symbol of globals.obj and the original address it stands for. Addresses, '
                     'sizes and names only (no bytes); derived from the owner\'s image, gitignored, never commit.',
                object=os.path.abspath(args.obj_out),
-               islands=[dict(section=SECTION_PREFIX[i['kind']] + '%08x' % i['start'], start=hx(i['start']), end=hx(i['end']),
+               islands=[dict(section=g.island_name(i), start=hx(i['start']), end=hx(i['end']),
                              kind=i['kind'], origin=sorted(i['origins'])) for i in islands],
                symbols=g.symbols, aliases=g.aliases, absolutes={k: hx(v) for k, v in g.absolutes.items()},
                placeholders=g.placeholders, code_targets={k: hx(v) for k, v in g.code_targets.items()},
