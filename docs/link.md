@@ -576,8 +576,9 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      - the `.idata$3` terminator.
 
      It is written from facts of your image (the DLLs' names, the imported names and ordinals, their orders) and the
-     hints of your toolchain's import libraries (204; 52 names have none: stage 3c2). The `__imp_` names are spelled
-     as the import libraries spell them, and the layout is checked against your image's tables (0 offsets differ).
+     hints of your toolchain's import libraries (204; 52 names have none, which stage 3c2 takes from the DLLs' export
+     name tables and your image's record: step 9). The `__imp_` names are spelled as the import libraries spell them,
+     and the layout is checked against your image's tables (0 offsets differ).
      link.exe fills the import and IAT directories from it and makes no thunk.
 
      code.obj generates the 11 WSOCK32 thunks that no unit lists, at 0x00ee6d44 (`jmp dword ptr [slot]` under the
@@ -1329,7 +1330,8 @@ cannot find (the units bind their names to several addresses), and the link trea
 - `tools/link.py`: the planner and driver (this page). `tools/coff_edit.py`: COFF symbol and relocation edits, adding
   relocations and patching fields included. `tools/gen_code.py`: code islands, the initialiser table and, since stage
   3b2, the generated stubs (NVAPI's, WSOCK32's thunks). `tools/gen_imports.py` (stage 3b2): the import table as an
-  object, `imports.obj` in the out-dir. The out-dir's `rt\` holds the runtime's members as link.py extracts and edits
+  object, `imports.obj` in the out-dir; since stage 3c2 it also reads a DLL's export name table for the hints (step 9;
+  the DLLs are only read). The out-dir's `rt\` holds the runtime's members as link.py extracts and edits
   them, and its two archives (step 7); it is your toolchain's code, never committed.
   `tools/x86_len.py`: IA-32 instruction lengths (it finds all 119,845 REL32 fields of the compiled objects).
 - Checks: `tools/check_inittab.py` (every initialiser-table entry is a function start), `tools/rtti_split.py`
