@@ -380,9 +380,16 @@ from the user's toolchain, not the game's, so not debt (nothing of it is shipped
   them through its own references. Linked as objects they are present by construction. `wclog.obj` brings `wflog`'s
   initialiser, and with the runtime's data keyed, `codecvt<char>::id` sits at the original's address: the game's
   initialiser and libcpmt then use one storage, as in the original, and the R8 and wflog items of `docs/link.md`
-  ("Hazards", copies of data and initialiser order) should close by layout [expected, not yet linked: the static
-  checks and a boot decide], provided the runtime's own initialiser entries take their original slots in the C++
-  table (slots 3, 7 and 51,133: the table's pieces keyed by slot, code.obj's and the members' `.CRT$XCU` alike).
+  ("Hazards", copies of data and initialiser order) should close by layout, provided the runtime's own initialiser
+  entries take their original slots in the C++ table (slots 3, 7 and 51,133: the table's pieces keyed by slot,
+  code.obj's and the members' `.CRT$XCU` alike). [Measured in 3b2, before any data layout; the static checks and a
+  boot decided.
+  - R8 closed by step 1's runtime-owner rule (objects first): one storage, globals.obj's.
+  - The filebuf closed by the binding of writable storage that the objects' code uses where the member's own
+    variable starts in the original. A `.bss` variable has no bytes by which data could be placed.
+  - The initialiser order closed with the runtime's 3 entries named in code.obj's table at their slots, and the
+    members' own registrations deleted.
+  - The filebuf is `wcerr.cpp`'s, not `wclog`'s: 3b2, inventory follow-up.]
 - **The 16 the relink has and the original lacks**: 6 define names no object references (`_filwbuf`, `fgetwc`,
   `initcoll`, `nomemoryh`, `rmtmp`, `xgetwctype`: other members pulled them); `cin`, `cout`, `regex` and `wlocale`
   define 262 to 1,032 common template names each, referenced from 2 to 450 objects, which link.exe resolved to them
@@ -720,6 +727,57 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
   [11,431,008 differ]; the kit's checkpoint updated. The rest waits for 3c and 3d.
 - **Depends on**: 3b1. **Risk**: the members as objects (every section of a member is linked, not only what is
   pulled); same-bytes runtime functions (findings section 11) placed by evidence, as the inventory does. **Boot**: yes.
+- **Amended by the manager** (gates G1 and G2):
+  - D1: the import table is a generated object, with no import library on the line. 3c2's import mechanism moves
+    here; the hints stay 3c2's.
+  - D2: the edited members go into link.py's own archives, each pulled whole by `/INCLUDE` ahead of your libraries.
+  - D3: step 1's runtime-owner rule as the original's linker applied it, so R8 closes early.
+  - At G2: one storage for the wide-stderr filebuf before the boot (fix (a)).
+- **Measured** (done 2026-11-04). The stage relink is `link_m3b2/k15` (commit 36c4c6f), linked a second time as `k16`
+  and then into the link folder, all with checkpoint bd358f91... (`docs/link.md`, "What `link.py` does", step 7;
+  `docs/rebuild.md`, step 7).
+  - **`.text`**: K = 0 [237,936]. Plain `.text` is 0 bytes, no placeholder is left [14], and no `.text$fnv*` either:
+    the 14 runtime-name thunks went with the members linked, and the trap moved to `.rdata`. `.text` is at 0x00401000,
+    12,440,971 bytes, 75,881 keys in 1 run, 0 breaks. Every byte equals the original's outside the 201,766 dwords both
+    images relocate (0 relocated on one side only), and the 26,644 code pointers among those dwords reach the
+    original's target.
+  - **The runtime**: 702 of 702 sections at their original address [0] (316 equal raw, 386 equal outside relocated
+    dwords). 0 members pulled from your libraries, 0 from import libraries.
+  - **The members, corrected**: 331 linked, not 318. They are 314 of the inventory's 318, plus 17 data-only members.
+    Each data-only member defines a data or absolute name a kept section needs, and has no code in the original's
+    `.text`. The planning finds them by following the kept sections' references to names only such a member defines:
+    `tlssup` for the TLS index the objects reference, `atlssup` for an absolute name, the 15 others from the
+    references of placed runtime code (`lconv`, `strftime`, `outputformat`, `crt0init`, `gs_cookie`, ...).
+  - **Inventory follow-up** (the inventory tools still attribute by name; not this stage's work). These attributions
+    by name were corrected here by placement by reach:
+    - five inventory members are not the original's: `qsort_s`, `stati64`, `wstati64`, `inputs` and `wsetenv`. Their 9
+      placements are the same bytes in `qsort`, `stati32`, `input` and `setenv`, the copies the kept code reaches;
+      `stati64` stays for its data only;
+    - the twin at 0x00ece2f0 is `frame.obj`'s `??1bad_exception`, not `??1bad_cast`;
+    - the original's slot-3 initialiser and its destructor are `wcerr.cpp`'s, by the original's own pointers
+      (`docs/link.md`, Hazards). The inventory places them in `wclog.obj`, whose two functions are byte for byte the
+      same; `wclog.obj` is linked for them, with an unused `.bss`.
+  - **Imports**: 280 of 280 at the same slot, the IAT at 0x00fdf000 (1,188 bytes), the DLL order the original's
+    (3c2's first acceptance line, met here by D1). 11 WSOCK32 thunks and 358 NVAPI stubs are generated.
+  - **Bindings**: 140 member relocations are bound by the original's pointer, among them the 6 of G2's writable
+    storage.
+  - **Hazards closed early**: R8 at one storage (D3), the wide-stderr filebuf at one storage (G2), and the
+    initialiser order (the runtime's 3 initialisers in their original slots).
+  - **Link and gates**: link.exe 0 unresolved, 0 LNK2005, 7 LNK4078 [8]. RVA-0 gate, TLS check, placeholder gate
+    (0 of 0); `check_inittab.py` 61,685 slots, 17,728 entries [17,741].
+  - **Static checks** (snapshot `snapshot_3b2`, of k15; the k12 relink of G2 is `snapshot_3b2_k12`), stop / debt /
+    note / OK:
+    - W1: 3 / 270 / 4,242 / 144,445
+    - W5: 5 / 0 / 1,143 / 172,938
+    - W7: 2 / 0 / 146 / 49,202
+    - W8, both variants: 0 / 146 / 82 / 85,462
+
+    No stop item is new against 3b1's. R8's stops are gone (W1, W5). W7's 2 are 3b1's SpeedTree catch clauses (class
+    B to C: W7 now follows them into the runtime's throws). W5's 3 slot debts and W7's IAT debt are gone. One
+    classification was added to `tools/image_diff/pe.py`: only a pointer into `.text` extends a function in its
+    sweep, since the IAT now stands right after `.text` (snapshot_3b1 unchanged by it). traps(): the same 108 fields.
+  - **Boot** (`docs/link.md`, launches 111 and 112): the main menu; the play to Goodsprings with the walk and the save
+    (1,544,113 bytes); the game's own exit with code 0; 0 exceptions; your files as they were.
 
 ### 3c1. Read-only data at its original addresses
 
@@ -765,6 +823,10 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
   checkpoint updated.
 - **Depends on**: 3c1. **Risk**: the order inside a DLL is open (an open item: its three candidates, then the post-link
   slot reordering). **Boot**: yes (imports bind at load).
+- **Since 3b2** (the manager's D1), the import table is link.py's generated object and the imports already stand at
+  their slots. What is left here is `CONST` and the 51 hints that differ from the original's. A hint is the name's
+  index in the DLL's export name table, so 3c2 may read the hints as facts from the DLLs' own export name tables
+  (the files in your game folder), measured there.
 
 ### 3d. Writable data: `.data`, `.bss`, `.tls`
 
