@@ -6303,6 +6303,17 @@ class Linker:
                 if any((sec.index, s - 4) in obj.constants for s, e, a, ok in places):
                     where['slot_minus_1'] = "the original's dword (rule 2: no RTTI in the original)"
                 shape = shapes.get((obj.oid, sec.index))
+                if shape is None and rw:
+                    # (the rule for a modified build, 5: a new writable piece, no original address, takes .data$G~<n>
+                    # or .bss$G~<n>, after every original piece of its part; left in plain .data or .bss it would
+                    # sort before every key and move them all. None in the unmodified build)
+                    later = self.__dict__.setdefault('writable_later', collections.Counter())
+                    part = '.bss$G' if self.is_bss(sec) else '.data$G'
+                    later[part] += 1
+                    obj.keys[sec.index] = ('%s~%05d' % (part, later[part]), self.section_alignment(sec))
+                    note('objects', kind, 'no original address: keyed after every original piece (%s~)' % part, n,
+                         **where)
+                    continue
                 if shape is None:
                     note('objects', kind, 'no verified item', n, **where)
                     continue
@@ -6430,6 +6441,14 @@ class Linker:
                             self.member_removed.add((obj.oid, sec.index))
                         note('members', kind, 'removed: no original address, nothing refers to it', len(sec.data),
                              **where)
+                        continue
+                    if rw:      # (a modified build's rule 5, as for the objects' writable pieces above)
+                        later = self.__dict__.setdefault('writable_later', collections.Counter())
+                        part = '.bss$G' if self.is_bss(sec) else '.data$G'
+                        later[part] += 1
+                        obj.keys[sec.index] = ('%s~%05d' % (part, later[part]), self.section_alignment(sec))
+                        note('members', kind, 'no original address: keyed after every original piece (%s~)' % part,
+                             len(sec.data), **where)
                         continue
                     note('members', kind, 'no original address', len(sec.data), **where)
                     continue
