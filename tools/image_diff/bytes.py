@@ -1203,6 +1203,14 @@ class Check:
             verdicts = [v for v in verdicts if v[0] < relink_size]
             rest = self.o.read(x + relink_size, size - relink_size)
             why = 'cut' if any(rest) else 'cut-zero'
+            # (milestone 3, stage 3d: the relink's storage ends where a runtime member's own section starts, at the
+            # same address in both images, the item standing at its original address too. link.py places that
+            # section by the original's pointers of the member's own code, and the extent this check reads for the
+            # zero-filled item before it runs to the next address the original's code names, past the member's first
+            # variable, which nothing names: ios.obj's _Fpz at 0x0126faf0, iosptrs.obj's _Ptr_cin at 0x0126fc4c.
+            # The original's item ends there as well)
+            if why == 'cut-zero' and x == y and self.runtime_section_at(y + relink_size):
+                why = 'cut-zero at a runtime member\'s own section'
             cls = 'A'
             detail = 'the relink\'s storage ends after %#x of the original\'s %#x bytes%s%s' % (
                 relink_size, size, '' if any(rest) else ' (the rest is zero in the original)',
@@ -1228,6 +1236,15 @@ class Check:
         self.rows.append(row)
         return row
 
+    def runtime_section_at(self, va):
+        """A symbol of a runtime member (an object label lib:member) starts at relink address va (the map)."""
+        i = bisect.bisect_left(self.map.starts, va)
+        while i < len(self.map.rows) and self.map.rows[i][0] == va:
+            if ':' in self.map.rows[i][2]:
+                return True
+            i += 1
+        return False
+
     def severity(self, cls, kind, why, x):
         """stop: the game would call or read the wrong thing; debt: a kind docs/link.md "The debt" records; note:
         the rest (equal behaviour likely, or nothing the relink reaches)."""
@@ -1237,6 +1254,8 @@ class Check:
             return 'stop'
         if cls == 'A':
             if why == 'cut-zero' and not self.o.is_writable(x):
+                return 'note'
+            if why == 'cut-zero at a runtime member\'s own section':
                 return 'note'
             return 'stop'
         if cls == 'B':

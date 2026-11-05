@@ -325,8 +325,8 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    `75e3d9772bd88a15f7e2d0dae6c0a7bc9cbdbb86aedae0f3dad83a38a3409358`, and the relink itself. link.exe stamps the
    link's time into the PE header (the COFF header's `TimeDateStamp`, 4 bytes at `e_lfanew + 8`) and `/RELEASE` writes
    a checksum over the file (the optional header's `CheckSum`, 4 bytes at `e_lfanew + 88`); the command reads
-   `e_lfanew` from the file (`0xe0` for the stage 3b2 relink, `0x100` for stage 3a's, `0x108` before it), so today they
-   sit at file offsets `0xe8` and `0x138`. Since stage 3c1 the link runs `/DEBUG`, and link.exe also writes a new GUID
+   `e_lfanew` from the file (`0xf0` since stage 3c1b, `0xe0` for the stage 3b2 relink, `0x100` for stage 3a's, `0x108`
+   before it), so today they sit at file offsets `0xf8` and `0x148`. Since stage 3c1 the link runs `/DEBUG`, and link.exe also writes a new GUID
    (16 bytes) and age (4) into the CodeView record and a new time stamp (4) into the debug directory each time; the
    command finds both through the debug directory. Set those 32 bytes to zero and hash the rest:
 
@@ -338,7 +338,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    | the value | your relink |
    |---|---|
-   | `b7b55a837f5e409eece990bfd6fb16b7412326636895bfca7481e2fe08a5a19c` | **the project's**: the checkpoint (milestone 3, stage 3c2: the stage's relink, a second link of the same code and the link into the link folder gave it, with `code_islands.json` and the generated objects byte-identical; stage 3c1's was `8dc71410fb993e16c1b95470c6d2d82ff8805785e2cba51bd1655049bf357653`, stage 3c1a's end `b4935dfbd18b965124e3615411323ba2cfe46bb947c1dd3ea551e570e53c08cf`. With the two-stamp command of the stages before: stage 3b2's was `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def`, stage 3b1's `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
+   | `268391f62df8be3a3887fa576cf86a79ebd7e8274704d23279ae31e9e45c4d45` | **the project's**: the checkpoint (milestone 3, stage 3d). The stage's relink, a second link of the same code, the link into the link folder and a link after the last code change gave it, with `code_islands.json` and the generated objects byte-identical. Stage 3c2's was `b7b55a837f5e409eece990bfd6fb16b7412326636895bfca7481e2fe08a5a19c`, stage 3c1's `8dc71410fb993e16c1b95470c6d2d82ff8805785e2cba51bd1655049bf357653` and stage 3c1a's end `b4935dfbd18b965124e3615411323ba2cfe46bb947c1dd3ea551e570e53c08cf`. With the two-stamp command of the stages before: stage 3b2's was `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def`, stage 3b1's `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
    | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra, as the code stood before stage 3a (the kit trial's, with or without `eh_check.py`); not re-measured since: the stage's link gives that relink another value |
    | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
 

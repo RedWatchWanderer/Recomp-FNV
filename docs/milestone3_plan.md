@@ -919,7 +919,7 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
     equal 3c1's item by item, by address;
   - the boot (`docs/link.md`, launches 118 and 119): the main menu; Goodsprings, the walk and the save (1,554,760
     bytes); the game's own exit with code 0; 0 exceptions; your files as they were.
-- **Done 2026-11-05**, `CONST`'s address with stage 3d.
+- **Done 2026-11-05**; `CONST`'s address 0x01273000 met with stage 3d (`link_m3d/s2`, launches 120 and 121).
 
 ### 3d. Writable data: `.data`, `.bss`, `.tls`
 
@@ -932,6 +932,52 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
   that differ are 0 in every section, so `.text` and `.rdata` are now equal raw; the base relocation sets equal (351,931
   both, none on one side only) [41,952 common]; the kit's checkpoint updated.
 - **Depends on**: 3c2. **Boot**: yes.
+- **Decided at the gates** (the manager's G1 answers):
+  - D1: no placeholder is emitted (140 names, none referenced).
+  - D2: the 108 dead `_bad_alloc_Message` pointers stay identity rows of the debt. Re-approved at G2: the decomp's 28
+    objects hold each static alone in a 4-byte section, so no base places it. The rule that tried placed none and is
+    removed.
+  - D3: `tools/layout_diff.py` counts the two `.data` names the inventory gives `wcerr.obj` by the relink's binding.
+  - D4: the 13 decomp constants at read-only addresses give way to the owner there. The source fix: their declarations
+    made const.
+  - D5: one literal copy per address, 3c1's open item.
+- **Measured** (`docs/link.md`, "What `link.py` does", step 10; commits c9010cb, c099579, b4be016, 55fa33f, 4113e73,
+  aed8e6c). The stage relink is `link_m3d/s2`. It was linked a second time as `s2b`, into the link folder, and again
+  as `s3` after D2's rule was removed, all with the five-field checkpoint `268391f6...`:
+  - `.data` at 0x01183000, 977,564 bytes virtual and 262,656 raw, with 262,656 of 262,656 raw bytes equal. `.tls` at
+    0x01272000, 1,024 of 1,024 equal; `CONST` at 0x01273000, 512 of 512 (the address left open at 3c2);
+  - data symbols at their original address, breaks 0:
+    - `.data`: 28,220 of 28,220 (D 4,049, B 24,171) [0 of 28,073 after 3c2, 306 runs];
+    - `.rdata`: 28,530 of 28,530 [28,528 of 28,533];
+    - `.tls` 28, `CONST` 2;
+    - D's 492 keys and B's 57 at their original address;
+  - 0 relocated dwords differ in any section. `.text` has 12,441,088 of 12,441,088 bytes equal raw; `.rdata` has
+    1,716,716 of 1,716,736 (the 20 that differ are the record's GUID and the debug directory's time stamp);
+  - base relocations: 351,931 in both, none on one side only [341,935 in common after 3c2];
+  - the literal item is closed. 9 names are read at several addresses; 9 copies are lent and 316 sites bound to their
+    address's copy. FLT_MAX's three addresses get a lent copy each, and FLT_MAX's row of the debt is retired;
+  - the runtime: 114 writable sections at their original addresses (0 refused), the 22 COMMON variables at theirs,
+    and six member sections where globals.obj held dead copies;
+  - holes held: 77 rows in D (1,032 bytes: 76 for identity, 1 referenced) and 2 in B (68 zero bytes);
+  - globals.obj: 732,375 bytes of your image in 2,098 islands [731,975 in 2,076];
+  - link.exe: 0 unresolved, 0 LNK2005, 4 LNK4078 (`.fnvrm`). The RVA-0, placeholder, alignment (16,230 keyed pieces
+    at their address, the writable ones included) and TLS gates pass;
+  - static checks on `snapshot_3d` (stop / debt / note / OK): W1 1 / 270 / 4,136 / 144,739; W5 1 / 0 / 1,110 /
+    171,744; W7 0 / 0 / 93 / 49,257; W8 0 / 146 / 82 / 85,460 (coarse 0 / 146 / 85 / 85,291). The stops and debts are
+    3c2's, item by item. W5 has one new classification (a zero-filled cut at a runtime member's own section), which
+    changes nothing on `snapshot_3c2`;
+  - the boot (`docs/link.md`, launches 120 and 121): the main menu; Goodsprings, the walk and the save (1,553,514
+    bytes); the game's own exit with code 0; 0 exceptions; your files as they were.
+- **Inventory follow-ups**, beside 3b2's (A1.3's attribution, not this stage's work):
+  - By its pointers, the code at 0x00ec3a1b is the narrow `_Init_cerr`, and the region 0x0126fbc0..0x0126fc4c is
+    `cerr.obj`'s layout. So `cerr.obj` replaces `wcerr.obj` there, and 3b2's `wclog.obj` too.
+  - The inventory's names `_Ptr_wcout` and `_Ptr_wcerr` at 0x0126fc50 and 0x0126fc54 are iosptrs' `_Ptr_cout` and
+    `_Ptr_cerr`.
+- **Left for a later stage** (named to the manager): your libraries' members hold 13 dead `_bad_alloc_Message`
+  statics, each alone in a 4-byte section. A rule could place them by their neighbours in the member's own section
+  order: `frame.obj`'s copy goes at 0x011c1c88, before its type descriptor at 0x011c1c8c, and is the one hole a pointer
+  reaches. The members' copies among the 108 identity pointers would then be the runtime's own.
+- **Done 2026-11-05.**
 
 ### 3e. Headers, `.rsrc`, `.reloc`
 
