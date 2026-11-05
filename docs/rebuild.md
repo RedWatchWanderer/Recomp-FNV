@@ -736,10 +736,15 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   a few items one check's method reads differently.
 - **The debt** of section 1: code and data from your own executable.
 - **Tested on one machine only:** Windows 11, one GPU and driver (an NVIDIA GeForce RTX 3080 [unverified:
-  `docs/link.md`, launch 12]), the Steam copy with ten plugins installed [unverified: `runtime.md`]. The kit trial
-  followed this document from a fresh clone, with a toolchain root on another drive, but on the same machine, Windows
-  and GPU, with the same game. Other setups are untested, and so are a run of the relink by hand, a GOG copy, and
-  `tools/get_ghidra.ps1`.
+  `docs/link.md`, launch 12]), the Steam copy with ten plugins installed [unverified: `runtime.md`]. Both kit trials
+  followed this document from a fresh clone, the first with a toolchain root on another drive, the re-trial with its
+  root on the Documents drive and Ghidra installed by `tools/get_ghidra.ps1`, but on the same machine, Windows and
+  GPU, with the same game. Other setups are untested, and so are a run of the relink by hand, a GOG copy, and
+  `get_ghidra.ps1` into its default folders (the re-trial passed its own: the project's installation sat in the
+  defaults).
+- **Section 5 is partly out of reach today.** Its RTTI work list cannot be remade with today's `link.py`, and W2 and
+  W4 stop on today's link records; both are follow-ups (section 5). W1, W5, W7 and W8 run, with the work list
+  milestone 3's snapshots carry.
 - **Without Ghidra, another relink.** Step 6 without Ghidra's function list gives a relink that boots, plays and saves
   (the kit trial's), but not the project's: none of the checkpoints of steps 6 and 7 holds for it, and the static
   checks' numbers of section 5 describe the project's.
