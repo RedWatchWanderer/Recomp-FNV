@@ -9,17 +9,20 @@ layout differs in four things, measured on your image at stage 3e's gate G1:
   version     4.0 in every directory table;
   code page   the build machine's in every data entry (1252), where cvtres writes 0;
   alignment   the data starts at the directory's end and every item is aligned to 4;
-  fill        every gap the alignment leaves is filled with the updater's pattern PADDINGXXPADDING from the gap's start
-              (and so is the section's file-alignment slack, which link.exe writes itself: zeros there).
+  fill        every gap the alignment leaves is filled with the updater's pattern PADDINGXXPADDING from the gap's start,
+              and so is the section's file-alignment slack past its virtual size.
 The tables, entries and strings are laid out as cvtres lays them: the tables breadth first (the root, a table per type,
-a table per name), then the data entries in the same order, then the name strings.
+a table per name), then the data entries in the same order, then the name strings. (A probe of our own run through the
+updater, stage 3e's G1, wrote all four; it also rewrote SizeOfInitializedData as the sum of the initialized sections'
+raw sizes, which stays a known difference of the relink, and left the CheckSum and .reloc as link.exe wrote them.)
 
 So this object holds one section, .rsrc$01: the directory and the data in that layout, a DIR32NB relocation at each data
-entry's address field (link.exe adds the section's RVA, as it does for cvtres's relocations to .rsrc$02). Facts, not
-copies: the resources themselves (types, names, languages, bytes and code pages) are your own, read from your image at
-link time as tools/link.py read them for original.res before; the layout is the rule above, and every table, entry,
-string and data item is checked against your image's offsets. The object holds bytes of the game: it is written into
-the link's out-dir, never into the repository.
+entry's address field (link.exe adds the section's RVA, as it does for cvtres's relocations to .rsrc$02). The slack past
+the section's virtual size is the file's, which link.exe writes as zeros: fill_slack writes the updater's fill there
+after the link (tools/link.py's post-link step). Facts, not copies: the resources themselves (types, names, languages,
+bytes and code pages) are your own, read from your image at link time as tools/link.py read them for original.res
+before; the layout is the rule above, and every table, entry, string and data item is checked against your image's
+offsets. The object holds bytes of the game: it is written into the link's out-dir, never into the repository.
 """
 import collections
 import struct
@@ -70,6 +73,23 @@ def original_resources(img):
                 out.append((p[-1], (img.data[img.off(data_rva):img.off(data_rva) + length], codepage)))
         return out
     return table(rva, ()), layout, size
+
+
+def fill_slack(data):
+    """The updater's fill of the resource section's file-alignment slack, after the link: from the end of the section's
+    virtual size to the end of its raw data, the pattern from the slack's start (link.exe writes zeros there). data is
+    the image's bytes, a bytearray changed in place; returns the number of bytes written."""
+    e, = struct.unpack_from('<I', data, 0x3c)
+    nsec, = struct.unpack_from('<H', data, e + 6)
+    optsize, = struct.unpack_from('<H', data, e + 20)
+    rva, = struct.unpack_from('<I', data, e + 24 + 96 + 8 * 2)         # the resource directory's RVA
+    for i in range(nsec):
+        vsize, va, rawsize, rawptr = struct.unpack_from('<IIII', data, e + 24 + optsize + 40 * i + 8)
+        if rva and va <= rva < va + max(vsize, rawsize):
+            n = max(0, rawsize - vsize)
+            data[rawptr + vsize:rawptr + rawsize] = (FILL * (n // len(FILL) + 1))[:n]
+            return n
+    return 0
 
 
 def entry_order(children):

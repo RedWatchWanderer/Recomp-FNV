@@ -53,7 +53,9 @@ link.exe sees them (tools/coff_edit.py; the objects in C:/fnv-toolchain/obj are 
   headers      Milestone 3, stage 3e: the resource section is an object of our own in the original's layout
                (tools/gen_rsrc.py, in place of a .res through cvtres), and a /STUB of link.exe's own default stub,
                padded to a length computed from the Rich header link.exe will write (plan_stub), puts the PE header at
-               the original's e_lfanew.
+               the original's e_lfanew. After the link, post_link writes what Windows' resource updater wrote into the
+               original's file after its link (the resource section's slack filled with its pattern) and recomputes
+               the CheckSum as /RELEASE does.
 
 After the link the executable is checked against the original (headers, imports per DLL, TLS, entry point) and the
 map against the prune; tools/check_inittab.py checks the initialiser tables, tools/launch_probe.py runs it once.
@@ -91,7 +93,7 @@ import coff_lib                                                                 
 from coff_edit import CoffEdit                                                          # noqa: E402
 from gen_code import CodeIslands, code_name                                             # noqa: E402
 from gen_globals import Generator, CoffWriter, SYM_ABSOLUTE                             # noqa: E402
-from gen_rsrc import write_rsrc                                                         # noqa: E402
+from gen_rsrc import write_rsrc, fill_slack                                             # noqa: E402
 from link_check import make_import_libs, parse, run_tool                                # noqa: E402
 from out_of_scope import hx                                                             # noqa: E402
 from pe_info import tls as tls_directory                                                # noqa: E402
@@ -6958,6 +6960,39 @@ def plan_stub(img, objects, archives, out_dir):
                 record_counts={'%d.%d' % k: v for k, v in sorted(records.items())})
 
 
+def pe_checksum(data):
+    """The PE CheckSum as link.exe's /RELEASE writes it (imagehlp's CheckSumMappedFile): the file's 16-bit words summed
+    with end-around carry, the CheckSum field itself taken as zero, plus the file's length."""
+    e, = struct.unpack_from('<I', data, 0x3c)
+    buf = bytearray(data)
+    buf[e + 88:e + 92] = bytes(4)
+    if len(buf) % 2:
+        buf.append(0)
+    total = sum(struct.unpack('<%dH' % (len(buf) // 2), bytes(buf)))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return (total + len(data)) & 0xffffffff
+
+
+def post_link(exe):
+    """Stage 3e (the manager's G1, D3a): what Windows' resource updater wrote into the original's file after its link
+    outside the resource section's contents, by its rule, and the CheckSum after it: the section's file-alignment slack
+    filled with the updater's pattern (gen_rsrc.fill_slack; link.exe writes zeros there), the CheckSum recomputed as
+    /RELEASE computes it. No byte of your image. pe_checksum must first reproduce link.exe's own CheckSum."""
+    with open(exe, 'rb') as f:
+        data = bytearray(f.read())
+    e, = struct.unpack_from('<I', data, 0x3c)
+    by_link, = struct.unpack_from('<I', data, e + 88)
+    if pe_checksum(data) != by_link:
+        raise SystemExit('link.py: pe_checksum does not reproduce the CheckSum link.exe wrote (%08x)' % by_link)
+    filled = fill_slack(data)
+    checksum = pe_checksum(data)
+    struct.pack_into('<I', data, e + 88, checksum)
+    with open(exe, 'wb') as f:
+        f.write(data)
+    return dict(rsrc_slack_filled=filled, checksum_by_link_exe='%08x' % by_link, checksum='%08x' % checksum)
+
+
 def stub_check(exe, image, plan):
     """After the link: the PE header at your image's e_lfanew, the Rich header's records and key as planned, the DOS
     header before e_lfanew equal to your image's."""
@@ -7866,6 +7901,9 @@ def main():
             pulled_from_your_runtime_libraries=['%s by %s (referenced in %s)' % (m, f, r) for lib, m, f, r in pulled])
         exe = os.path.join(out_dir, name)
         if code == 0 and os.path.exists(exe):
+            # stage 3e: what the resource updater wrote after the original's link, and the CheckSum after it
+            result['post-link'] = post_link(exe)
+            L.log('post-link: %s' % result['post-link'])
             removed = [L.removed_info[n] for n in sorted(getattr(L, 'removed_nodes', ()))]
             for oid, secn in sorted(getattr(L, 'member_removed', ())):
                 obj = L.objs_by_oid[oid]
