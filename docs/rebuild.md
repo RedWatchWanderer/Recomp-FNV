@@ -516,9 +516,9 @@ both links write `tools/out/link_globals_map.json`, which `rtti_classes.py` read
 these paths (the kit trial ran the three on the code before milestone 3, 131 s, 12 s and 133 s):
 
 ```
-python tools/link.py --no-original-rtti --out-dir C:/fnv-toolchain/link_nortti
+python tools/link.py --no-original-rtti --out-dir C:/fnv-toolchain/link_nortti --game "<your game folder>"
 python tools/rtti_classes.py --exe C:/fnv-toolchain/link_nortti/FalloutNV_relink.exe --out tools/out/rtti_worklist.json
-python tools/link.py
+python tools/link.py --game "<your game folder>"
 ```
 
 **The list cannot be remade with today's `link.py`.** The first command stops, exit 1 after about 150 s, with
