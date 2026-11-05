@@ -620,9 +620,11 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 ## 7. Known limits
 
 - **Byte-identical but for the listed differences (milestone 3, done 2026-11-05).** "Identical" means equal to the
-  executable the developers' link produced, before Steam's wrapper rewrote its header area, appended its `.bind`
-  section and signed it: a reader who compares the relink with the Steam executable on disk sees those wrapper
-  deltas, which are expected, and the checkpoint of step 7 sets them aside. Every byte of the relink equals
+  executable the developers' link produced before Steam's wrapper rewrote its header area, appended its `.bind`
+  section and signed it, but for what the link itself writes differently (its time stamps, GUID, age, checksum,
+  Rich header and `.reloc` size), all on the list: a reader who compares the relink with the Steam executable on
+  disk sees the wrapper's deltas and the link's own, which are expected, and the checkpoint of step 7 sets them
+  aside. Every byte of the relink equals
   your plain image's at the same offset but for the known differences (`docs/link.md`, "Checks of the executable",
   "Known differences, by file offset"), each with its cause:
   - Steam's wrapper: the bytes 0x40..0x120, NumberOfSections, AddressOfEntryPoint, SizeOfImage (`.reloc`'s size
