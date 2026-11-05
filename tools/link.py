@@ -66,6 +66,7 @@ objects and everything generated from the image hold the game's bytes: never com
 
 usage: python tools/link.py [--step baseline|duplicates|bindings|code|final] [--image <plain exe>]
            [--objs C:/fnv-toolchain/obj] [--out-dir C:/fnv-toolchain/link] [--pdb] [--no-link] [--no-placeholders]
+           [--game <your game folder>] [--system-dlls <Windows' 32-bit system folder>] [--hints-without-source]
 """
 import argparse
 import bisect
@@ -106,6 +107,18 @@ SCN_MEM_WRITE = 0x80000000                      # IMAGE_SCN_MEM_WRITE: a writabl
 SCN_ALIGN_MASK, SCN_ALIGN_1 = 0x00F00000, 0x00100000    # IMAGE_SCN_ALIGN_*: the field, and 1-byte alignment
 REMOVED_VALUE = 0x7fff0000      # a removed section's symbols' value: the map lists them past the image (Obj.write)
 REMOVED_SECTION = '.fnvrm'      # a removed section's name: in no group of the image (Obj.write, stage 3c1)
+# The original's CONST section: initialised data, readable and writable, as nvapi.lib's object made it (stage 3c2)
+CONST_FLAGS = 0xC0000040        # IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
+# Stage 3c2: the DLLs the game ships in its own folder, whose export name tables give the hints of their imports (the
+# other DLLs your toolchain has no import library for, d3dx9_38 and dinput8, are read in Windows' 32-bit system folder)
+GAME_DLLS = ('binkw32.dll', 'libvorbisfile.dll', 'steam_api.dll')
+# ... and the DLL whose own table is older than the import library the original was linked with: where its index is not
+# the original's hint, the hint is your image's record, a number of the list of names (the manager's G1)
+RECORD_HINT_DLLS = ('binkw32.dll',)
+GAME = 'E:/SteamLibrary/steamapps/common/Fallout New Vegas'     # tools/launch_probe.py's default --game
+SYSTEM_DLLS = os.path.join(os.environ.get('SystemRoot', 'C:\\Windows'), 'SysWOW64')
+if not os.path.isdir(SYSTEM_DLLS):     # (32-bit Windows: its own system folder holds the 32-bit DLLs)
+    SYSTEM_DLLS = os.path.join(os.environ.get('SystemRoot', 'C:\\Windows'), 'System32')
 WINMAIN = '_WinMain@16'
 # The original's /OPT: it was linked with /DEBUG and no /OPT (its CodeView record), so link.exe's defaults for /DEBUG,
 # /OPT:NOREF,NOICF: it pruned nothing (every listed function is in it, 2,799 that nothing reaches) and folded nothing
@@ -688,6 +701,14 @@ class Globals(Generator):
         if key and isl['kind'] == 'rdata':
             return isl['start'], key[1]
         return super().island_frame(isl)
+
+    def island_flags(self, isl):
+        """Stage 3c2: CONST's island, the image section CONST's only contribution, is writable as the original's
+        section is (link.exe gives an image section the characteristics of its contributions)."""
+        key = getattr(self.linker, 'data_island_keys', {}).get(isl['start'])
+        if key and key[0] == 'CONST':
+            return CONST_FLAGS
+        return super().island_flags(isl)
 
     def data_target(self, v):
         """As the generator's, except where an object's data is not the original's: a vftable every object emits
@@ -3071,15 +3092,46 @@ class Linker:
 
     def write_import_object(self, path):
         """imports.obj (tools/gen_imports.py): the import table from your image's names and order, the __imp_ names
-        the objects use, the hints of your toolchain's import libraries; no import library goes on the line."""
-        from gen_imports import write_imports
-        sv = self.sv
+        the objects use, and the hints (stage 3c2), in this order: your toolchain's import library's where it has one;
+        else the name's index in the DLL's own export name table, the DLLs the game ships read in your game folder
+        (--game), the others in Windows' 32-bit system folder (--system-dlls); else, for binkw32 (RECORD_HINT_DLLS),
+        your image's own hint. The DLLs are only read. No import library goes on the line."""
+        from gen_imports import write_imports, export_name_index
+        from pe_info import imports as pe_imports
+        sv, args = self.sv, self.args
         names = sv.import_symbols()
+        record = {(d['dll'].lower(), x['name']): x['hint'] for d in pe_imports(self.prog.img) for x in d['functions']
+                  if 'name' in x and d['dll'].lower() in RECORD_HINT_DLLS}
+        tables, read, unread = {}, {}, []
+
+        def table(dll):
+            if dll not in tables:
+                folder = args.game if dll.lower() in GAME_DLLS else args.system_dlls
+                p = os.path.join(folder, dll)
+                if os.path.isfile(p):
+                    tables[dll], read[dll] = export_name_index(p), p
+                elif args.hints_without_source:
+                    tables[dll] = {}
+                    unread.append(p)
+                else:
+                    raise SystemExit("link.py: no %s in %s: the hints of its imports come from its export name table. "
+                                     "Pass --game <your game folder> or --system-dlls <Windows' 32-bit system folder>; "
+                                     "or --hints-without-source, which writes 0 for them (the checkpoint then differs)"
+                                     % (dll, folder))
+            return tables[dll]
 
         def hint(dll, name):
-            rec = sv.imp_by_slot_name.get((dll.lower(), name)) if sv.import_libs.get(dll.lower()) else None
-            return rec.ordinal_or_hint if rec is not None else None
+            if sv.import_libs.get(dll.lower()):
+                rec = sv.imp_by_slot_name.get((dll.lower(), name))
+                return (rec.ordinal_or_hint, 'import library') if rec is not None else (None, None)
+            i, r = table(dll).get(name), record.get((dll.lower(), name))
+            if r is not None and i != r:
+                return r, "your image's record"
+            return (i, "the DLL's export name table") if i is not None else (None, None)
         stats, slots = write_imports(self.prog.img, lambda dll, i, slot: names[slot], hint, path)
+        stats['dlls_read'] = dict(sorted(read.items()))
+        if unread:
+            stats['dlls_not_found (--hints-without-source)'] = unread
         return stats
 
     # -- step 3: code from the image, and the initialiser table -------------------------------------------------------
@@ -6228,6 +6280,15 @@ def main():
     ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
     ap.add_argument('--image', default=IMAGE)
     ap.add_argument('--msvc-root', default=os.environ.get('FNV_MSVC9_ROOT', TOOLCHAIN + '/sp1'))
+    ap.add_argument('--game', default=GAME, help='your game folder: the export name tables of the DLLs the game ships '
+                                                 '(%s) give their imports\' hints (stage 3c2)' % ', '.join(GAME_DLLS))
+    ap.add_argument('--system-dlls', default=SYSTEM_DLLS,
+                    help="Windows' 32-bit system folder: d3dx9_38's and dinput8's export name tables give their imports' "
+                         'hints (stage 3c2)')
+    ap.add_argument('--hints-without-source', action='store_true',
+                    help="where a DLL of the hints is not found, write 0 for its imports' hints and go on (counted in "
+                         'tools/out/link.json, imports, hints_without_a_source; the checkpoint then differs) instead of '
+                         'stopping')
     ap.add_argument('--out-dir', default=TOOLCHAIN + '/link')
     ap.add_argument('--report', default=os.path.join(ROOT, 'tools', 'out', 'link.json'))
     ap.add_argument('--manifest', default=os.path.join(ROOT, 'tools', 'out', 'code_islands.json'))

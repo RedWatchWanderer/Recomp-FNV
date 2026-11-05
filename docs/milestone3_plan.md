@@ -886,6 +886,40 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
   their slots. What is left here is `CONST` and the 51 hints that differ from the original's. A hint is the name's
   index in the DLL's export name table, so 3c2 may read the hints as facts from the DLLs' own export name tables
   (the files in your game folder), measured there.
+- **Amended by the manager at G1**:
+  - The hints are taken in this order: your toolchain's import library; else the DLL's own export name table; else
+    your image's own hint, a record like the names (binkw32's 8: the Bink import library the original was linked
+    with was newer than the `binkw32.dll` the game ships, so no DLL gives them). A hint changes nothing at run time:
+    the loader tries it first, then searches the names.
+  - A DLL that is not found stops the link, unless `--hints-without-source`.
+  - **`CONST`'s address 0x01273000 is stage 3d's acceptance.** It follows `.data`'s end: the relink's `.data` is
+    987,872 bytes against the original's 977,564, so `.tls` stands at 0x01275000 and `CONST` at 0x01276000 until 3d
+    brings `.data` to the original's size. Until then `tools/layout_diff.py` compares a section off its original
+    address from its own start, with its characteristics.
+- **Measured** (`docs/link.md`, "What `link.py` does", step 9). 50 hints differed, not 51 (55 bytes: steam_api 11,
+  d3dx9_38 24 in 29 bytes, binkw32 9, libvorbisfile 6); `D3DXAssembleShader`'s and `DirectInput8Create`'s are 0 in the
+  original too. The stage relink is `link_m3c2/s1` (commit f6ad291), linked a second time as `s1b` and into the link
+  folder, all with the five-field checkpoint `b7b55a83...`:
+  - imports at the same slot 280 of 280; the IAT at 0x00fdf000, 1,188 of 1,188 bytes equal raw;
+  - the import directory, its lookup tables, its hint-name entries and its DLL names (6,688 bytes from 0x0118062c)
+    equal raw [6,633: the 55 differing bytes are gone];
+  - 256 of 256 hints are the original's: 204 from your import libraries, 44 from the DLLs' export name tables
+    (steam_api 11, d3dx9_38 25, libvorbisfile 6, dinput8 1, binkw32 1), 8 from your image's record (binkw32);
+  - `CONST` 31 bytes [512], characteristics 0xc0000040 [0x40000040], its 31 bytes equal from its own start, at
+    0x01276000 (the address is 3d's);
+  - everything 3c1 measured unchanged: `.rdata` at 0x00fdf000, 1,716,300 bytes; every keyed piece at its original
+    address, 15,674 of 15,674; plain `.rdata` the debug directory alone. `.rdata` differs outside the relocated dwords
+    only in the record's GUID and the debug directory's time stamp. Its data symbols are at their original address
+    28,528 of 28,533, with 9 breaks, the 5 names of 3c1's open item;
+  - globals.obj: 731,975 bytes of your image in 2,076 islands [732,456];
+  - link.exe 0 unresolved, 0 LNK2005, 4 LNK4078 (`.fnvrm`); RVA-0, placeholder and alignment gates pass;
+  - static checks on `snapshot_3c2` (stop / debt / note / OK): W1 1 / 270 / 4,209 / 144,659; W5 1 / 0 / 1,127 /
+    171,649; W7 0 / 0 / 95 / 49,255 [0 / 0 / 146 / 49,204]; W8 0 / 146 / 82 / 85,460 (coarse 0 / 146 / 83 / 85,291).
+    W7's 51 notes that turned OK are this stage's: the section `CONST` and the 50 hints. W1, W5 and both W8 variants
+    equal 3c1's item by item, by address;
+  - the boot (`docs/link.md`, launches 118 and 119): the main menu; Goodsprings, the walk and the save (1,554,760
+    bytes); the game's own exit with code 0; 0 exceptions; your files as they were.
+- **Done 2026-11-05**, `CONST`'s address with stage 3d.
 
 ### 3d. Writable data: `.data`, `.bss`, `.tls`
 

@@ -19,17 +19,27 @@ laid out as the original has it, and link.py puts no import library on the line:
   .idata$3   the terminating null descriptor.
 
 Facts, not copies: the DLL names, the imported names and ordinals and their orders, read from your image's import
-directory (a list of names, like a recipe's), and the hints from your toolchain's import libraries (the index of the
-name in the DLL's export name table when that library was made; 0 for the DLLs your toolchain has no import library
-for: binkw32, d3dx9_38, libvorbisfile, steam_api and the three of the DirectX SDK, whose hints the original carries
-from its own libraries: milestone 3, stage 3c2). The __imp_ names are the ones the objects use (link.py's survey: the
-import library's own name where your toolchain has the library).
+directory (a list of names, like a recipe's), and the hints. A hint is a number of the build environment: the index of
+the name in the DLL's export name pointer table that the import library carried when the original was linked. It
+changes nothing at run time: the loader tries that index first and, on a miss, searches the names, so any hint binds
+the same function. The 256 hints of the original's named imports come, in this order (milestone 3, stage 3c2, the
+manager's G1; tools/link.py writes them):
+  1. your toolchain's import library where it has one: 204 (kernel32 138, user32 37, winmm 8, ole32 7, advapi32 6,
+     comctl32 3, shell32 3, gdi32 1, d3d9 1; wsock32's are by ordinal);
+  2. else the DLL's own export name table (export_name_index; the DLLs are only read): 44, steam_api 11, libvorbisfile
+     6 and binkw32 1 from your game folder, d3dx9_38 25 and dinput8 1 from Windows' 32-bit system folder;
+  3. else your image's own hint, a number of the list of names like the rest: binkw32's other 8. The Bink import
+     library the original was linked with was newer than the binkw32.dll the game ships (version 1.7d, 86 names), so
+     no library or DLL on your machine gives them.
+The 24 imports by ordinal (wsock32 21, xinput1_3 2, dsound 1) have no hint. The __imp_ names are the ones the objects
+use (link.py's survey: the import library's own name where your toolchain has the library).
 """
 import collections
 import struct
 
 import coff_lib
 from gen_globals import CoffWriter, align_flag
+from pe_info import Image
 
 DATA = 0xC0000040               # IMAGE_SCN_CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE, as import libraries write
 DIR32NB = coff_lib.DIR32NB
@@ -68,11 +78,25 @@ def original_imports(img):
     return out, items
 
 
+def export_name_index(path):
+    """{exported name: its index in the export name pointer table} of the DLL at path, the hint an import library
+    made from that DLL records. The DLL is only read."""
+    img = Image(path)
+    rva, size = img.dir('EXPORT')
+    if not rva:
+        return {}
+    nnames, names = struct.unpack_from('<I4xI', img.data, img.off(rva) + 24)   # NumberOfNames, AddressOfNames
+    out = {}
+    for i in range(nnames):
+        out.setdefault(img.cstr(img.u32(names + 4 * i)), i)
+    return out
+
+
 def write_imports(img, imp_name, hint, path):
-    """imports.obj at path. imp_name(dll, slot index, slot va) -> the __imp_ name of that slot; hint(dll, name) -> the
-    hint an import library gives, or None (0 is written). Returns (stats, {slot va: __imp_ name}): the layout is
-    checked against your image's: every slot, lookup entry and name at the original's offset from the start of its
-    table, the hints aside."""
+    """imports.obj at path. imp_name(dll, slot index, slot va) -> the __imp_ name of that slot; hint(dll, name) ->
+    (the hint, its source), or (None, None) where nothing gives one (0 is written). Returns (stats, {slot va: __imp_
+    name}): the layout is checked against your image's: every slot, lookup entry and name at the original's offset
+    from the start of its table, the hints aside."""
     dlls, items = original_imports(img)
     base = img.base
     w = CoffWriter()
@@ -83,7 +107,7 @@ def write_imports(img, imp_name, hint, path):
     for rva, kind, text, di, ei in items:
         at6[(kind, di, ei)] = len(names6)
         if kind == 'hint':
-            names6 += struct.pack('<H', (hint(dlls[di]['dll'], text) or 0) & 0xffff)
+            names6 += struct.pack('<H', (hint(dlls[di]['dll'], text)[0] or 0) & 0xffff)
         names6 += text.encode('latin-1') + b'\0'
         if len(names6) % 2:
             names6 += b'\0'
@@ -146,13 +170,17 @@ def write_imports(img, imp_name, hint, path):
         for ei, (ordinal, name, hn) in enumerate(d['entries']):
             if hn is not None:
                 bad['hint-name entry'] += at6[('hint', di, ei)] != hn - six0
+    by_dll = collections.defaultdict(collections.Counter)
+    for d in dlls:
+        for o, n, h in d['entries']:
+            if n:
+                by_dll[d['dll']][hint(d['dll'], n)[1] or 'none (0 written)'] += 1
+    sources = sum(by_dll.values(), collections.Counter())
     stats = dict(dlls=len(dlls), imports=sum(len(d['entries']) for d in dlls),
                  by_ordinal=sum(1 for d in dlls for e in d['entries'] if e[1] is None),
                  iat_bytes=len(d5), lookup_bytes=len(d4), names_bytes=len(names6), descriptors_bytes=len(desc) + 20,
-                 hints_from_import_libraries=sum(1 for d in dlls for o, n, h in d['entries']
-                                                 if n and hint(d['dll'], n) is not None),
-                 hints_without_a_library=sum(1 for d in dlls for o, n, h in d['entries']
-                                             if n and hint(d['dll'], n) is None),
+                 hints_by_source=dict(sources), hints_without_a_source=sources['none (0 written)'],
+                 hints_by_dll={dll: dict(c) for dll, c in by_dll.items()},
                  offsets_not_the_originals=sum(bad.values()))
     if sum(bad.values()):
         raise SystemExit('gen_imports: the layout differs from your image\'s import table: %s' % dict(bad))

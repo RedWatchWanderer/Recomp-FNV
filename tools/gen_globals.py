@@ -192,6 +192,12 @@ class Generator:
         b = set()
         for lo, hi, kind in sv.regions:
             b.update((lo, hi))
+        # (milestone 3, stage 3c2: a section's data ends at its virtual size; past it the file holds only the raw
+        # section's padding, so no island runs on into it: CONST's is NVAPI's 31 bytes, not the 512 of its raw size)
+        img = self.prog.img
+        for s in img.sections:
+            if s['vsize'] < s['rawsize']:
+                b.add(img.base + s['rva'] + s['vsize'])
         for a, size, name, external, where in self.placements:
             b.add(a)
             if size:
@@ -202,7 +208,6 @@ class Generator:
         b.update(sv.iat)
         if sv.iat:
             b.add(max(sv.iat) + 4)
-        img = self.prog.img
         for d in ('IMPORT', 'DEBUG', 'TLS', 'LOAD_CONFIG', 'EXCEPTION', 'IAT'):
             rva, size = img.dir(d)
             if rva:
@@ -372,6 +377,10 @@ class Generator:
         boundary, zero padding before its first byte, so everything in it keeps its original alignment modulo 16."""
         return isl['start'] & ~(ISLAND_ALIGN - 1), ISLAND_ALIGN
 
+    def island_flags(self, isl):
+        """The IMAGE_SCN_* characteristics of the island's section: its kind's (the alignment is added per section)."""
+        return SECTION_FLAGS[isl['kind']]
+
     def emit(self, path):
         sv, prog = self.sv, self.prog
         w = CoffWriter()
@@ -395,7 +404,7 @@ class Generator:
                 data = None
             else:
                 data = bytearray(isl['start'] - base) + bytearray(prog.read(isl['start'], isl['end'] - isl['start']))
-            number, symindex = w.section(name, SECTION_FLAGS[kind] | align_flag(align), data, size)
+            number, symindex = w.section(name, self.island_flags(isl) | align_flag(align), data, size)
             island_sym.append((number, symindex, base))
             self.section_base[name] = base
             layout.append((isl, number, name, base, data))

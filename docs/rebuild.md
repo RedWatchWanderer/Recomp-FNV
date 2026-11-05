@@ -302,6 +302,12 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    Before it runs link.exe, `link.py` checks that `globals.obj` reproduces your image byte for byte at the original
    addresses, and stops if not.
 
+   The hints of the imports your toolchain has no import library for come from the DLLs' own export name tables, which
+   `link.py` only reads: `binkw32.dll`, `libvorbisfile.dll` and `steam_api.dll` in your game folder (`--game "<your game
+   folder>"`, by default this project's), `d3dx9_38.dll` and `dinput8.dll` in Windows' 32-bit system folder
+   (`--system-dlls`); it stops when one is missing, unless `--hints-without-source`, which writes 0 for those hints and
+   so gives another checkpoint.
+
    Success: link.exe exits 0 with **0 unresolved externals and 0 duplicate definitions** (`tools/out/link.json`,
    `final`: `unresolved` 0, `lnk2005` 0), and four warnings LNK4078 ("multiple sections found with different
    attributes"), all for `.fnvrm`. Since stage 3c1 the sections the kept set removes (`IMAGE_SCN_LNK_REMOVE`, alignment
@@ -332,7 +338,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    | the value | your relink |
    |---|---|
-   | `8dc71410fb993e16c1b95470c6d2d82ff8805785e2cba51bd1655049bf357653` | **the project's**: the checkpoint (milestone 3, stage 3c1: the stage's relink, a second link of the same code and the link into the link folder gave it, with `code_islands.json` and the generated objects byte-identical; stage 3c1a's end was `b4935dfbd18b965124e3615411323ba2cfe46bb947c1dd3ea551e570e53c08cf`. With the two-stamp command of the stages before: stage 3b2's was `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def`, stage 3b1's `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
+   | `b7b55a837f5e409eece990bfd6fb16b7412326636895bfca7481e2fe08a5a19c` | **the project's**: the checkpoint (milestone 3, stage 3c2: the stage's relink, a second link of the same code and the link into the link folder gave it, with `code_islands.json` and the generated objects byte-identical; stage 3c1's was `8dc71410fb993e16c1b95470c6d2d82ff8805785e2cba51bd1655049bf357653`, stage 3c1a's end `b4935dfbd18b965124e3615411323ba2cfe46bb947c1dd3ea551e570e53c08cf`. With the two-stamp command of the stages before: stage 3b2's was `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def`, stage 3b1's `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
    | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra, as the code stood before stage 3a (the kit trial's, with or without `eh_check.py`); not re-measured since: the stage's link gives that relink another value |
    | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
 
