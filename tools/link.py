@@ -2313,6 +2313,46 @@ class Linker:
                 obj.places[secn].sort()
         return stats
 
+    def place_dead_statics(self):
+        """Stage 3d, the manager's D2 at G1: each unit's dead _bad_alloc_Message static is the unit's own item of the
+        original's .data. VC9's <new> gives every unit that includes it `static const char *_bad_alloc_Message = "bad
+        allocation";`, which nothing reads, so no relocation and no map places it, and since stage 3a the kept set
+        removed it; the original holds each unit's copy among that unit's .data (108 of the 77 holes' dwords at G1,
+        each pointing at "bad allocation" at 0x0101142c). It stands at the base its section's other placed variables
+        give (those plan_layout gives globals.obj's storage keep their places), verified by its bytes there (a
+        relocated pointer whose target is "bad allocation"), and is kept for identity (a root of the kept set,
+        identity_data_roots), so that no island needs those bytes. Returns counts."""
+        stats = collections.Counter()
+        prog = self.prog
+        self.identity_data_roots = set()
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.is_comdat or not self.writable_data(sec) or self.is_bss(sec):
+                    continue
+                stat = [s for s in sec.symbols if s.storage == 3 and s.name == '__bad_alloc_Message']
+                if not stat:
+                    continue
+                s = stat[0]
+                places = obj.places.get(sec.index, ())
+                if any(st <= s.value < en for st, en, a, ok in places):
+                    stats['dead _bad_alloc_Message statics: already in a placed piece'] += 1
+                    continue
+                bases = {a - st for st, en, a, ok in places}
+                if len(bases) != 1:
+                    stats['dead _bad_alloc_Message statics: %s' % (
+                        'no placed variable in their section' if not bases else 'their section at several bases')] += 1
+                    continue
+                a = next(iter(bases)) + s.value
+                if self.writable_group(a) != 'D' or not self.same_structure(sec, s.value, a, 4) or \
+                        prog.read(prog.u32(a) or 0, 15) != b'bad allocation\0':
+                    stats['dead _bad_alloc_Message statics: not the original\'s bytes at their section\'s base'] += 1
+                    continue
+                obj.places[sec.index].append((s.value, s.value + 4, a, True))
+                obj.places[sec.index].sort()
+                self.identity_data_roots.add((obj.oid, sec.index))
+                stats['dead _bad_alloc_Message statics placed at their section\'s base, kept for identity'] += 1
+        return stats
+
     def ends_inside_an_item(self, a, n):
         """True when n bytes from original address a end strictly inside the inventory's item that holds a (a piece
         that is only a prefix of the original's code there)."""
@@ -2530,6 +2570,15 @@ class Linker:
                     if a is None:
                         stats['unbound'] += 1
                         continue
+                    if typ == DIR32 and how == 'image' and self.level >= 4:
+                        # (stage 3d, the literal item (a): a site that names an A1.4 alias onto a literal reads the
+                        # literal at the original's address: globals.obj's /ALTERNATENAME:?DAT_0109a918@@3MA=
+                        # __real@ff7fffff, which 12 sites of the Gamebryo interpolators read at 0x0109a918 while the
+                        # kept copy stood at 0x01015f5c; plan_literal_addresses gives each address its copy)
+                        lit = self.generator.aliases.get(name)
+                        if lit and LITERAL.match(lit) and self.literal_bytes_at(lit, a):
+                            self.__dict__.setdefault('literal_sites', []).append((lit, obj, sec.index, n, a))
+                            stats['A1.4 aliases onto a literal: sites recorded (stage 3d)'] += 1
                     if typ == DIR32 and how == 'image' and self.bind_past_storage(obj, sec, n, off, si, a, stats):
                         continue
                     here = obj.section_of(si) > 0
@@ -3025,11 +3074,20 @@ class Linker:
         (slot 1 is whatever the linker puts after it). At a verified site such a reference is bound to what the
         original points at: when the original's bytes there differ, are not read-only data, or hold a pointer."""
         t = obj.sym(si)
+        p, ok = obj.site(sec.index, off)
+        prog = self.prog
+        if t is None and typ == DIR32 and p is not None and ok and p in prog.site_set:
+            # (stage 3d, the literal item (a): a site whose object's copy step 1 let go names the kept name through an
+            # appended external; the original's pointer there says which address it reads all the same, for
+            # plan_literal_addresses)
+            field, = struct.unpack_from('<I', sec.data, off)
+            a = (prog.u32(p) - field) & 0xffffffff
+            if self.literal_bytes_at(obj.name_of(si), a):
+                self.__dict__.setdefault('literal_sites', []).append((obj.name_of(si), obj, sec.index, n, a))
+                stats['literal: a site whose copy step 1 let go, recorded (stage 3d)'] += 1
         if t is None and obj.name_of(si) in self.literal_to_runtime.values():
             stats['literal: the runtime\'s, by name (step 1)'] += 1
             return
-        p, ok = obj.site(sec.index, off)
-        prog = self.prog
         if typ != DIR32 or t is None or t.section <= 0 or p is None or not ok or p not in prog.site_set:
             stats['literal, site not verified'] += 1
             return
@@ -3061,6 +3119,31 @@ class Linker:
         if ((a - 4) in prog.site_set and self.sv.region(prog.u32(a - 4)) == 'rdata' and first is not None
                 and self.sv.region(first) == 'text'):
             self.fake_vftables.add(a)
+
+    def literal_copy_bytes(self, name):
+        """The bytes of the literal a name stands for (an object's COMDAT copy, as literal_is_original reads it, or
+        the runtime's own literal), or None."""
+        cache = self.__dict__.setdefault('_literal_copy_bytes', {})
+        if name not in cache:
+            data = None
+            for o, i in (self.defs.get(name) or ())[:1]:
+                t = o.sym(i)
+                if t is not None and t.section > 0:
+                    tsec = o.coff.sections[t.section]
+                    end = min([s.value for s in tsec.symbols if s.value > t.value] or [len(tsec.data)])
+                    data = bytes(tsec.data[t.value:end])
+                    if not name.startswith(('__real@', '__xmm@')):
+                        data = data.rstrip(b'\0') + b'\0'
+            if data is None:
+                data = next((d for n, d in self.runtime_literal_owner.values() if n == name), None)
+            cache[name] = data
+        return cache[name]
+
+    def literal_bytes_at(self, name, a):
+        """Stage 3d: the literal name stands for holds the original's bytes at a (read-only data, no pointer in it)."""
+        data = self.literal_copy_bytes(name)
+        return bool(data) and self.sv.region(a) == 'rdata' and self.prog.read(a, len(data)) == data and \
+            not self.prog.sites_in(a - 3, a + len(data))
 
     def literal_holds(self, name, a):
         """The literal an object defines under name holds the original's bytes at a (literal_is_original), or name is
@@ -3391,6 +3474,9 @@ class Linker:
                   for node in resolve(name)]
 
         roots += [(node, 'root: ' + name[:60]) for name in sorted(extra_roots) for node in resolve(name)]
+        # (stage 3d, D2: a unit's dead _bad_alloc_Message static at its original address stays for identity)
+        roots += [(node, 'root: a unit\'s dead static at its original address, for identity (stage 3d)')
+                  for node in sorted(getattr(self, 'identity_data_roots', ()))]
         for name in sorted(set(library_refs) - set(extra_roots)):
             for node in resolve(name):
                 obj = self.objs_by_oid[node[0]]
@@ -4970,9 +5056,20 @@ class Linker:
         items = [it for it in self.data_items(obj, sec) if it[0] in live]
         if not items:
             return None
+        n = len(sec.data)
+        if not self.is_bss(sec) and any(s.index in obj.undefine for s in sec.symbols):
+            # (a section that also holds variables plan_layout gave globals.obj's storage, D2's dead statics among
+            # them: exactly its live items, one piece each, for section_rows' extent rule would run over the moved
+            # variables' bytes, which are the original's there too, and take their storage back from globals.obj)
+            rows, at = [], 0
+            for s, e, a in items:
+                if s > at:
+                    rows.append((at, s, None))
+                rows.append((s, e, a))
+                at = e
+            return rows + ([(at, n, None)] if at < n else [])
         if not self.is_bss(sec):
             return self.section_rows(obj, sec, items)
-        n = len(sec.data)
         refused = self.__dict__.setdefault('bss_refused', {})
         bases = {a - s for s, e, a in items}
         if len(bases) != 1:
@@ -5156,49 +5253,129 @@ class Linker:
     def plan_literal_addresses(self):
         """D4 of gate G1 (original bytes a unit's literal matches, placed by evidence): a literal COMDAT name that the
         units' verified sites read at several original addresses has one storage per address, as the original had
-        (its units each emitted their own copy of FLT_MAX, 1.0f or "" into their own .rdata). The address most sites
-        read keeps the name. For each other address, the copy of one object whose own sites read it there, and only
-        there, is renamed <name>$fnvlit<address> (a COMDAT of its own), and every site whose original pointer names
-        that address is bound to it: the kept set keeps that copy, data_shapes places it at its address, and the
-        original's bytes there come from a unit, not an island. Before the kept set. Returns counts."""
+        (its units each emitted their own copy of FLT_MAX, 1.0f or "" into their own .rdata). Stage 3d closes stage
+        3c1's open item (the manager's D5): the sites include those whose object's copy step 1 let go and those that
+        name an A1.4 alias onto the literal (bind_literal, plan_bindings); a $SG static is keyed by its object; the
+        name stays at the address the units' maps agree on (else the one most sites read), so that the name a unit
+        maps stands where the unit maps it; every other address gets one unit's copy, renamed <name>$fnvlit<address>
+        (a COMDAT of its own): one whose own sites read it there alone, else one no verified site reads, else another
+        copy (the last copy always keeps the name); every site of an address is bound to that address's copy, and the
+        copies that keep the name stand at its address. The kept set keeps each copy, data_shapes places it at its
+        address, and the original's bytes there come from a unit, not an island. Then lend_literals_to_constants.
+        Before the kept set. Returns counts."""
         stats = collections.Counter()
+        # (stage 3d, the literal item (b): a $SG static is its object's own, so the same name in two objects is two
+        # literals: its sites are keyed by object and name; 3c1's 258 "addresses with no unit copy read there alone"
+        # were mostly such pairs)
         sites = collections.defaultdict(lambda: collections.defaultdict(list))
         for name, obj, secn, n, a in getattr(self, 'literal_sites', ()):
-            sites[name][a].append((obj, secn, n))
-        holders = collections.defaultdict(lambda: collections.defaultdict(list))
-        for (oid, secn), pl in self.literal_places.items():
-            obj = self.objs_by_oid[oid]
-            sec = obj.coff.sections[secn]
-            if not sec.is_comdat or len({a - v for v, a in pl}) != 1:
-                continue
-            for x in sec.symbols:
-                if x.value == 0 and obj.storage_of(x.index) == 2 and LITERAL.match(obj.name_of(x.index)):
-                    for v, a in pl:
-                        holders[obj.name_of(x.index)][a].append((obj, x.index))
+            key = (obj.oid, name) if name.startswith('$SG') else name
+            sites[key][a].append((obj, secn, n))
+        copies = collections.defaultdict(list)      # literal name -> [(obj, symbol index, section)]: its COMDAT copies
+        for obj in self.objs:
+            for x in obj.coff.symbols.values():
+                if x.storage == 2 and x.section > 0 and x.value == 0 and x.index not in obj.rename and \
+                        LITERAL.match(x.name) and obj.coff.sections[x.section].is_comdat:
+                    copies[x.name].append((obj, x.index, x.section))
         self.literal_copies = {}
-        for name, by_a in sorted(sites.items()):
+        self.literal_rows = rows = []
+        for key, by_a in sorted(sites.items(), key=lambda kv: str(kv[0])):
             if len(by_a) < 2:
                 continue
+            if isinstance(key, tuple):
+                stats['$SG statics of one object read at several original addresses: left'] += 1
+                continue
+            name = key
             stats['literal names read at several original addresses'] += 1
-            keep = max(by_a, key=lambda a: (len(by_a[a]), -a))
-            for a, refs in sorted(by_a.items()):
+            # (c) the name stays at the address the units' maps agree on, else at the one most sites read; every
+            # other address the original's sites read gets one unit's copy: one whose own sites read it there alone,
+            # else any copy of the name (its bytes are the original's there), renamed <name>$fnvlit<address>, its
+            # literal places that one address; and every site of an address is bound to that address's copy
+            at = self.sv.raddr.get(name)
+            mapped = next(iter(at)) if at and len(at) == 1 else None
+            keep = mapped if mapped in by_a else max(by_a, key=lambda a: (len(by_a[a]), -a))
+            cands = list(copies.get(name, ()))
+            lent = {}
+            for a in sorted(by_a, key=lambda a: -len(by_a[a])):
                 if a == keep:
                     continue
-                hs = holders.get(name, {}).get(a)
-                if not hs:
-                    stats['... addresses with no unit copy read there alone'] += 1
+                if len(cands) < 2:          # (the last copy keeps the name: an alias onto it must resolve)
+                    stats['... addresses with no copy left to lend: their sites bound to the storage there'] += 1
                     continue
-                obj, si = min(hs, key=lambda h: h[0].oid)
+                alone = [c for c in cands if {x for v, x in self.literal_places.get((c[0].oid, c[2]), ())} == {a}]
+                free = [c for c in cands if not self.literal_places.get((c[0].oid, c[2]))]
+                pick = min(alone or free or cands[1:], key=lambda c: c[0].oid)
+                cands.remove(pick)
+                o, si, secn = pick
                 new = '%s$fnvlit%08x' % (name, a)
-                obj.rename[si] = new
-                self.literal_copies[new] = (name, a, obj.rel)
+                o.rename[si] = new
+                self.literal_places[(o.oid, secn)] = {(0, a)}
+                self.literal_copies[new] = (name, a, o.rel)
+                lent[a] = new
+                stats['... addresses given a unit\'s copy (%s)' % (
+                    'read there alone' if alone else 'one no verified site reads' if free else 'another of its copies')] += 1
+            # (the copies that keep the name stand at its address, whichever the kept set keeps)
+            for o, si, secn in cands:
+                self.literal_places[(o.oid, secn)] = {(0, keep)}
+            for a, refs in by_a.items():
+                want = lent.get(a, name)
+                if a not in lent and a != keep:
+                    want = self.generator.add_storage(a)    # (no copy left: the original's bytes there, counted)
+                    stats['... addresses held by globals.obj\'s storage (no copy left)'] += 1
                 for o, secn, n in refs:
                     t, delta = o.target(secn, n)
-                    if o is obj and t == si:        # (its own sites name the copy already)
+                    if o.name_of(t) == want:
                         continue
-                    o.redirect[(secn, n)] = (o.ext(new), delta)
-                stats['... addresses given a unit\'s own copy'] += 1
-                stats['... sites bound to it'] += len(refs)
+                    o.redirect[(secn, n)] = (o.ext(want), delta)
+                    stats['... sites bound to their address\'s copy'] += 1
+            rows.append(dict(name=name, keep=hx(keep), units_map=hx(mapped) if mapped else None,
+                             addresses={hx(a): len(refs) for a, refs in sorted(by_a.items())},
+                             lent={hx(a): n for a, n in sorted(lent.items())}, copies=len(copies.get(name, ()))))
+        stats.update(self.lend_literals_to_constants())
+        return stats
+
+    def lend_literals_to_constants(self):
+        """Stage 3d, the literal item (c) for the decomp's writable constants: an object's writable section placed at
+        an address of the original's read-only data (the manager's D4 makes it give way to the owner there) whose bytes
+        are a literal a unit defines gets that literal's copy there, renamed <name>$fnvlit<address>, so that a unit,
+        not an island, holds the original's bytes: blk_00ea0000_o2.obj's `static float DAT_010f1ad0` stands for the
+        original's FLT_MAX at 0x010f1ad0 (stage 3c1's debt row), which __real@7f7fffff of another unit gives. Counts."""
+        stats = collections.Counter()
+        by_bytes = collections.defaultdict(list)
+        held = {a for pl in self.literal_places.values() for v, a in pl}
+        for obj in self.objs:
+            for x in obj.coff.symbols.values():
+                if x.storage == 2 and x.section > 0 and x.value == 0 and x.index not in obj.rename and \
+                        x.name.startswith(('__real@', '__xmm@')) and obj.coff.sections[x.section].is_comdat:
+                    by_bytes[bytes(obj.coff.sections[x.section].data)].append((obj, x.index, x.section, x.name))
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or not self.writable_data(sec) or self.is_bss(sec):
+                    continue
+                for s, e, a, ok in obj.places.get(sec.index, ()):
+                    if self.sv.region(a) != 'rdata' or a in held:
+                        continue
+                    data = bytes(sec.data[s:e])
+                    cand = by_bytes.get(data, [])
+                    # (a copy no verified site reads, beyond the one that keeps its name: an alias onto the name must
+                    # still resolve, and a copy some site reads takes that site's address)
+                    spare = [c for c in cand if (c[0].oid, c[2]) not in self.literal_places]
+                    if len(cand) < 2 or not spare or self.prog.read(a, len(data)) != data:
+                        continue
+                    o, si, secn, name = min(spare, key=lambda c: c[0].oid)
+                    cand.remove((o, si, secn, name))
+                    new = '%s$fnvlit%08x' % (name, a)
+                    o.rename[si] = new
+                    self.literal_places[(o.oid, secn)] = {(0, a)}
+                    self.literal_copies[new] = (name, a, o.rel)
+                    # (nothing references it before plan_data_keys binds the constant's references to the owner of its
+                    # address: kept for identity, a root of the kept set)
+                    self.__dict__.setdefault('identity_data_roots', set()).add((o.oid, secn))
+                    held.add(a)
+                    stats['writable constants at a read-only address given a unit\'s copy of the literal '
+                          '(stage 3d)'] += 1
+                    self.literal_rows.append(dict(name=name, constant='%s #%d +%d' % (obj.rel, sec.index, s),
+                                                  lent={hx(a): new}))
         return stats
 
     def trap_referents(self):
@@ -5854,6 +6031,52 @@ class Linker:
                                                                     hx(b)) for (o, s), b in sorted(out.items())]
         return out, stats
 
+    def bind_member_literals(self):
+        """Stage 3d, the literal item: a placed member section's reference to a literal the objects' side defines leads
+        where the original's pointer at its site does. bind_member_relocations leaves such data bound by name, and with
+        one copy per address the name stands at one of them: undname.obj's name table reads "," at 0x01063cd8, where a
+        unit's copy is lent, while the name stays at 0x010a43a4, where the units' maps put it. Each such reference is
+        bound to the owned piece at the original's target when that piece holds the literal's bytes there. Counts."""
+        stats = collections.Counter()
+        prog = self.prog
+        placed = dict(self.member_places)
+        placed.update(getattr(self, 'member_owner_bases', None) or {})
+        placed.update(getattr(self, 'member_writable', None) or {})
+        for (oid, secn), base in sorted(placed.items()):
+            obj = self.objs_by_oid[oid]
+            sec = obj.coff.sections[secn]
+            if secn in obj.remove or secn in obj.drop:
+                continue
+            gone = obj.drop_rel.get(secn, ())
+            own = {s.name for s in obj.coff.symbols.values() if s.storage == 2 and s.section > 0}
+            for n, (off, si, typ) in enumerate(sec.relocs):
+                if typ != DIR32 or n in gone:
+                    continue
+                t0, delta = obj.target(secn, n)
+                name = obj.name_of(t0)
+                if not LITERAL.match(name) or name in own or obj.storage_of(t0) not in (2, WEAK_EXTERNAL):
+                    continue
+                field = struct.unpack_from('<I', bytes(sec.data), off)[0]
+                t = prog.u32(base + off)
+                if t is None:
+                    continue
+                t = (t - field) & 0xffffffff
+                data = self.literal_copy_bytes(name)
+                o = self.owned_piece(t)
+                if o is None or not data or prog.read(t, len(data)) != data:
+                    continue
+                # (the name already leads there: its kept definition is the piece that owns the original's target)
+                if (o[3] is not None and getattr(self, 'definer', {}).get(name) == (o[3].oid, o[4]) and
+                        t == o[0]) or (o[3] is None and o[2] == name):
+                    stats['members\' literal references already leading to the owner there'] += 1
+                    continue
+                c = self.owned_at(t)
+                obj.redirect[(secn, n)] = (obj.ext(c[0]), (c[1] - field) & 0xffffffff)
+                stats['members\' literal references bound by the original\'s pointer (one copy per address)'] += 1
+                self.member_writable_rows['members\' literal references bound by the original\'s pointer'].append(
+                    '%s #%d +%d %s -> %s %s+%d' % (obj.label, secn, off, name, hx(t), c[0], c[1]))
+        return stats
+
     def bind_writable_sites(self):
         """Stage 3d: every relocation that voted for a member's writable section (member_writable_bases) and disagrees
         with the base it stands at is bound by the original's pointer at its site, to the owner of the original's target
@@ -6122,6 +6345,7 @@ class Linker:
                 if len(where) > 3:      # (the census lists what a trim or split took: trap referents, slot -1)
                     rows.append(dict(provider='objects', kind=kind, status=status, bytes=n, **where))
         stats.update(self.bind_writable_sites())       # (stage 3d: before the owned pieces' names are defined)
+        stats.update(self.bind_member_literals())
         stats.update(self.rebind_copies(copies))
         stats.update(self.owned_names(owned))
         # 3. the runtime members' read-only data (and since stage 3d their writable data, at member_writable_bases')
@@ -6343,6 +6567,23 @@ class Linker:
         out['globals.obj .bss$Gplaceholders: names'] = len(ph)
         out['globals.obj .bss$Gplaceholders: bytes'] = sum(((size + 15) & ~15) for size in ph.values())
         return dict(sorted(out.items())), {k: v[:200] for k, v in sorted(rows.items())}
+
+    def member_writable_names(self):
+        """Stage 3d, the manager's D3: {name: original address} of the external names of the runtime members' kept
+        writable sections, by the base the link binds each section at (member_writable_bases), for
+        tools/layout_diff.py: the inventory places a runtime name by the code that reads it, and where that code is a
+        twin's (the narrow _Init_cerr placed as wcerr.obj's _Init_wcerr), its names are the twin's
+        (_Ptr_wcout and _Ptr_wcerr at 0x0126fc50/54, which by the original's pointers are iosptrs.obj's _Ptr_cout and
+        _Ptr_cerr)."""
+        out = {}
+        for (oid, secn), base in sorted((getattr(self, 'member_writable', None) or {}).items()):
+            obj = self.objs_by_oid[oid]
+            if secn in obj.remove:
+                continue
+            for s in obj.coff.sections[secn].symbols:
+                if s.storage == 2 and s.index not in obj.rename:
+                    out[s.name] = hx(base + s.value)
+        return out
 
     def runtime_one_storage(self):
         """Stage 3d, gate G1 (item 4): the runtime's writable variables that go from two storages to one. Before, the
@@ -7083,6 +7324,9 @@ def main():
     if level >= 2:
         result['placement'] = dict(L.place_sections())
         L.log('placement: %s [%.0fs]' % (result['placement'], time.time() - L.t0))
+    if level >= 4:      # (stage 3d, D2: the units' dead _bad_alloc_Message statics at their sections' bases)
+        result['dead statics (stage 3d)'] = dict(L.place_dead_statics())
+        L.log('dead statics: %s' % result['dead statics (stage 3d)'])
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
@@ -7105,6 +7349,7 @@ def main():
         if level >= 4:      # (stage 3c1: one storage per original address of a literal, before the kept set)
             result['literal addresses'] = dict(L.plan_literal_addresses())
             L.log('literal addresses: %s' % result['literal addresses'])
+            result['literal addresses']['rows'] = getattr(L, 'literal_rows', [])[:400]
     provided_by_globals = {r['name'] for r in gl.rows if r['kind'] == 'data' and r['resolution'] in (
         'storage', 'absolute', 'placeholder')} | set(gl.aliases)
     defs = L.definitions()
@@ -7292,8 +7537,19 @@ def main():
         result['data keys'] = dict(L.plan_data_keys())
         L.log('data keys: %s' % result['data keys'])
         # (stage 3d, gate G1: the writable contributions by group and source, and the placeholders' two counts)
-        result['writable census (stage 3d)'], writable_rows = L.writable_census()
+        # (stage 3d, the manager's D1: no placeholder nothing kept references. tools/gen_globals.py gave every name
+        # only code the recipe does not place referenced zero storage after all .bss, so that the baseline linked;
+        # since stage 3a's kept set none of that code is linked, and the block only made .data longer than the
+        # original's and moved .tls and CONST)
         result['placeholders (stage 3d)'] = L.placeholder_census()
+        used_ph = set(result['placeholders (stage 3d)']['referenced_names']) | \
+            ((set(aliases.values()) | set(gl.aliases.values())) & set(gl.placeholders))
+        with open(os.path.join(out_dir, 'code.obj'), 'rb') as f:
+            cobj = coff_lib.CoffObject(f.read(), 'code')
+        used_ph |= {s.name for s in cobj.symbols.values() if s.storage == 2 and s.section == 0} & set(gl.placeholders)
+        result['placeholders (stage 3d)']['dropped'] = len([n for n in gl.placeholders if n not in used_ph])
+        gl.placeholders = {n: size for n, size in gl.placeholders.items() if n in used_ph}
+        result['writable census (stage 3d)'], writable_rows = L.writable_census()
         result['runtime variables at one storage (stage 3d)'], one_storage_rows = L.runtime_one_storage()
         holes = collections.Counter()
         for s, e, why, nonzero in getattr(gl, 'hole_spans', []):
@@ -7341,6 +7597,7 @@ def main():
                            census=L.data_rows, absolute_storage=getattr(L, 'absolute_storage', []),
                            writable_census=result['writable census (stage 3d)'], writable_unkeyed=writable_rows,
                            writable_runtime=result['writable runtime data (stage 3d)'],
+                           writable_names=L.member_writable_names(),
                            runtime_one_storage=one_storage_rows,
                            object_writable=getattr(L, 'object_writable_rows', []),
                            writable_holes=[[hx(s), hx(e), why, nonzero] for s, e, why, nonzero in

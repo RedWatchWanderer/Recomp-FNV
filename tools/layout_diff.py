@@ -1080,9 +1080,17 @@ class Layout:
     def runtime_data_addresses(self):
         """{name: original address} of the runtime's data that A1.3's inventory places (tools/out/undefined.json,
         data_placements: what the original's runtime code addresses there, by name): the runtime members' data symbols
-        count with an original address from stage 3c1 on, as the members' code does by the inventory."""
+        count with an original address from stage 3c1 on, as the members' code does by the inventory; from stage 3d on
+        the members' writable names by the base link.py binds their sections at (link_data_keys.json, writable_names)
+        before the inventory's."""
         if not hasattr(self, '_rt_data'):
             self._rt_data = {}
+            # (stage 3d, the manager's D3: the runtime's writable names by the base link.py binds their sections at,
+            # first: the inventory places a name by the code that reads it, and where that code is a twin's, the
+            # narrow _Init_cerr placed as wcerr.obj's _Init_wcerr, its names are the twin's)
+            rec = self.load(getattr(self.args, 'data_keys', None)) or {}
+            for name, a in rec.get('writable_names', {}).items():
+                self._rt_data[name] = int(a, 16)
             path = getattr(self.args, 'undefined', None)
             if path and os.path.exists(path):
                 with open(path, encoding='utf-8') as f:
@@ -1152,6 +1160,7 @@ class Layout:
             m = order_measures(sized, None, self.between)
             m.pop('at_original_bytes')
             m['breaks_by_provider'] = self.data_breaks(sized)
+            m['not_at_it'] = ['%s %s relink %s' % (hx(a), lab, hx(va)) for a, va, _, lab in one if a != va][:40]
             out[sec] = m
             if sec == '.data':
                 # (stage 3d: by the part of .data the original has the address in; .bss has no bytes, so its symbols at
