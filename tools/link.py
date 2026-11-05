@@ -3932,6 +3932,7 @@ class Linker:
         # leads nowhere on the line, to code the original does not hold, or to other code than the original's target
         # is bound to the owner of that target (canon), as step 2 binds the objects' references
         self.objects_define = game | gen_defs
+        self.objects_refs = objects_refs
         # (runtime data whose original address the placed code gives, A1.3's lib_data, verified by its bytes there:
         # its relocations are bound the same way; setlocal.obj's locale table points at ___init_collate, a 3-byte
         # function the original folded into an identical one placed elsewhere)
@@ -4162,7 +4163,10 @@ class Linker:
         to the game's definition under another name: libcpmt's ??_Gbad_alloc is the game's 0x0044d710), to code the
         original does not hold, or to other code than the original's target, the relocation names the owner of the
         target instead (canon: a listed function, a placed member, an island), the field holding the owner's offset.
-        Data the members and the objects define by name stays bound by name (its places are stage 3c1's)."""
+        Data the members and the objects define by name stays bound by name (its places are stage 3c1's), except
+        where the objects' side owns the original's target: read-only data, and writable storage the objects' code
+        uses where the member's own starts in the original (one storage per original variable, the objects' with the
+        original's layout: the wide-stderr filebuf and wcerr)."""
         stats = collections.Counter()
         prog, sv = self.prog, self.sv
         spans = sorted((a, a + len(self.objs_by_oid[o].coff.sections[s].data), (o, s)) for (o, s), a in places.items())
@@ -4211,6 +4215,7 @@ class Linker:
                 else:
                     name, r = None, ((oid, s.section) if s.section > 0 else None)
                 p2 = placed_at(t) if code else None
+                own = None              # the objects' storage where the member's own starts in the original
                 if r is not None and r[0] != 'game' and r in places:
                     ro = self.objs_by_oid[r[0]]
                     value = s.value if name is None else next(
@@ -4231,20 +4236,37 @@ class Linker:
                         continue
                     why = 'the objects\' code under another name'
                 elif r is not None and not code:
-                    # the runtime's own data stays bound by name (its places are stage 3c1's), except read-only data
-                    # the objects' side owns at the original's target: libcpmt's wide filebuf constructor stores the
-                    # game's vftable (0x010a3138, its slots the game's functions), which the members' copies are not
-                    c = self.canon(t, dry=True) if sv.region(t) in ('rdata', 'const') else None
-                    if c is None or c[0] == name or (c[0] not in self.objects_define and c[0] not in
-                                                     getattr(self.islands, 'defined', ())):
+                    # the runtime's own data stays bound by name (its places are stage 3c1's), except where the objects'
+                    # side owns the original's target. Read-only data: libcpmt's wide filebuf constructor stores the
+                    # game's vftable (0x010a3138, its slots the game's functions), which the members' copies are not.
+                    # Writable storage the objects' code uses where the member's own starts in the original (the
+                    # original's pointer less the field, so that every relocation of one variable goes the same way:
+                    # xlock.obj's mtx + 96, one past the array's end, is no reference to the variable the original
+                    # has after it at 0x0126fb90): else one original variable has two storages, as the wide-stderr
+                    # filebuf at 0x0126fbc0 had, which slot 3's initialiser and its destructor built in the member's
+                    # .bss while the game's initialiser of wcerr (0x0126fc10) handed the stream globals.obj's copy,
+                    # which nothing constructed (a .bss variable has no bytes for data_places to place it by)
+                    region = sv.region(t)
+                    if region in ('data', 'bss'):
+                        c = self.canon((t - field) & 0xffffffff, dry=True)
+                        if c is not None and not c[1] and c[0] in self.objects_refs:
+                            own = (c[0], field)
+                    else:
+                        c = self.canon(t, dry=True) if region in ('rdata', 'const') else None
+                    if c is None or c[0] == name or (own is None and region in ('data', 'bss')) or \
+                            (c[0] not in self.objects_define and c[0] not in getattr(self.islands, 'defined', ())):
                         stats['member relocations: the runtime\'s own data, by name'] += 1
                         continue
                     why = 'read-only data the objects\' side owns at the original\'s target'
+                    if own is not None:
+                        why = 'writable storage the objects\' code uses where the member\'s own starts in the original'
                 elif r is not None:
                     why = 'code the original does not hold'
                 else:
                     why = 'a name nothing on the line defines'
-                if p2 is not None:
+                if own is not None:
+                    c = own
+                elif p2 is not None:
                     c = (owner_name(p2), t - places[p2])
                 else:
                     c = self.canon(t, code_only=code, dry=True)
