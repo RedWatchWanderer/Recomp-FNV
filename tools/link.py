@@ -2313,46 +2313,6 @@ class Linker:
                 obj.places[secn].sort()
         return stats
 
-    def place_dead_statics(self):
-        """Stage 3d, the manager's D2 at G1: each unit's dead _bad_alloc_Message static is the unit's own item of the
-        original's .data. VC9's <new> gives every unit that includes it `static const char *_bad_alloc_Message = "bad
-        allocation";`, which nothing reads, so no relocation and no map places it, and since stage 3a the kept set
-        removed it; the original holds each unit's copy among that unit's .data (108 of the 77 holes' dwords at G1,
-        each pointing at "bad allocation" at 0x0101142c). It stands at the base its section's other placed variables
-        give (those plan_layout gives globals.obj's storage keep their places), verified by its bytes there (a
-        relocated pointer whose target is "bad allocation"), and is kept for identity (a root of the kept set,
-        identity_data_roots), so that no island needs those bytes. Returns counts."""
-        stats = collections.Counter()
-        prog = self.prog
-        self.identity_data_roots = set()
-        for obj in self.objs:
-            for sec in obj.coff.sections[1:]:
-                if sec.is_comdat or not self.writable_data(sec) or self.is_bss(sec):
-                    continue
-                stat = [s for s in sec.symbols if s.storage == 3 and s.name == '__bad_alloc_Message']
-                if not stat:
-                    continue
-                s = stat[0]
-                places = obj.places.get(sec.index, ())
-                if any(st <= s.value < en for st, en, a, ok in places):
-                    stats['dead _bad_alloc_Message statics: already in a placed piece'] += 1
-                    continue
-                bases = {a - st for st, en, a, ok in places}
-                if len(bases) != 1:
-                    stats['dead _bad_alloc_Message statics: %s' % (
-                        'no placed variable in their section' if not bases else 'their section at several bases')] += 1
-                    continue
-                a = next(iter(bases)) + s.value
-                if self.writable_group(a) != 'D' or not self.same_structure(sec, s.value, a, 4) or \
-                        prog.read(prog.u32(a) or 0, 15) != b'bad allocation\0':
-                    stats['dead _bad_alloc_Message statics: not the original\'s bytes at their section\'s base'] += 1
-                    continue
-                obj.places[sec.index].append((s.value, s.value + 4, a, True))
-                obj.places[sec.index].sort()
-                self.identity_data_roots.add((obj.oid, sec.index))
-                stats['dead _bad_alloc_Message statics placed at their section\'s base, kept for identity'] += 1
-        return stats
-
     def ends_inside_an_item(self, a, n):
         """True when n bytes from original address a end strictly inside the inventory's item that holds a (a piece
         that is only a prefix of the original's code there)."""
@@ -3474,8 +3434,9 @@ class Linker:
                   for node in resolve(name)]
 
         roots += [(node, 'root: ' + name[:60]) for name in sorted(extra_roots) for node in resolve(name)]
-        # (stage 3d, D2: a unit's dead _bad_alloc_Message static at its original address stays for identity)
-        roots += [(node, 'root: a unit\'s dead static at its original address, for identity (stage 3d)')
+        # (stage 3d: a unit's copy of a literal lent to a constant's read-only address, which nothing references before
+        # plan_data_keys binds the constant's references to the owner there, stays for identity)
+        roots += [(node, 'root: a unit\'s lent literal copy at its original address, for identity (stage 3d)')
                   for node in sorted(getattr(self, 'identity_data_roots', ()))]
         for name in sorted(set(library_refs) - set(extra_roots)):
             for node in resolve(name):
@@ -5058,9 +5019,9 @@ class Linker:
             return None
         n = len(sec.data)
         if not self.is_bss(sec) and any(s.index in obj.undefine for s in sec.symbols):
-            # (a section that also holds variables plan_layout gave globals.obj's storage, D2's dead statics among
-            # them: exactly its live items, one piece each, for section_rows' extent rule would run over the moved
-            # variables' bytes, which are the original's there too, and take their storage back from globals.obj)
+            # (a section that also holds variables plan_layout gave globals.obj's storage: exactly its live items, one
+            # piece each, for section_rows' extent rule would run over the moved variables' bytes, which are the
+            # original's there too, and take their storage back from globals.obj)
             rows, at = [], 0
             for s, e, a in items:
                 if s > at:
@@ -7367,9 +7328,6 @@ def main():
     if level >= 2:
         result['placement'] = dict(L.place_sections())
         L.log('placement: %s [%.0fs]' % (result['placement'], time.time() - L.t0))
-    if level >= 4:      # (stage 3d, D2: the units' dead _bad_alloc_Message statics at their sections' bases)
-        result['dead statics (stage 3d)'] = dict(L.place_dead_statics())
-        L.log('dead statics: %s' % result['dead statics (stage 3d)'])
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
