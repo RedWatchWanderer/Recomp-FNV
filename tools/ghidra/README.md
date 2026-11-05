@@ -22,7 +22,7 @@ thunks.
 ## Running it
 
 ```
-powershell -File tools\ghidra\analyze_image.ps1 -MaxCpu 8 -HeapSize 8G
+powershell -ExecutionPolicy Bypass -File tools\ghidra\analyze_image.ps1 -MaxCpu 8 -HeapSize 8G
 ```
 
 With no project at `C:\fnv-toolchain\ghidra_v2` it imports and analyses the plain image (about 20 minutes on 8 cores)
