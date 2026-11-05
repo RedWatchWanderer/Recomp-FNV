@@ -493,14 +493,16 @@ independent checks, each by a different method (`docs/image_diff/spec.md`). All 
 `C:\fnv-toolchain\image_diff\snapshot\` (under your toolchain root), which no tool makes: it is a copy, read-only
 afterwards. It holds:
 
-- the relink, its map, `code.obj`, `globals.obj`, `aliases.obj` (from `C:\fnv-toolchain\link\`);
+- the relink, its map, `code.obj`, `globals.obj`, `aliases.obj` (from `C:\fnv-toolchain\link\`; milestone 3's snapshots
+  also hold `imports.obj`, which no check of the re-trial missed);
 - `tools_out\`: `link.json`, `link_globals_map.json`, `code_islands.json`, `rtti_worklist.json` and `out_of_scope.json`
   (from `tools/out/`);
 - `SNAPSHOT.txt`, written by hand. The checks find three lines in it by pattern: `reloc.py`, `bytes.py`,
   `linkrecords.py`, `symbols.py`, `reach.py` and `runtime.py` read the commit after `last changed in commit: `;
   `pe.py`, `symbols.py`, `reach.py`, `runtime.py` and `ghidra_compare.py` read `sha256 relink: ` and
   `sha256 original <path>: `, each followed by 64 lowercase hex digits, and `pe.py` refuses to run when a file
-  differs. These three lines are what the checks need (the kit trial's file held them among lines of free text):
+  differs. These three lines are what the checks need (the kit trial's file held them among lines of free text, the
+  re-trial's these three alone):
 
   ```
   tools/link.py last changed in commit: b3c3fdd
@@ -510,9 +512,9 @@ afterwards. It holds:
 
   The commit is `git log -1 --format=%h -- tools/link.py`.
 
-`rtti_worklist.json` comes from a second link made without the original's RTTI. Make it before the normal link,
-because both links write `tools/out/link_globals_map.json`, which `rtti_classes.py` reads. Under another root, write
-yours in these paths (the kit trial ran the three, 131 s, 12 s and 133 s):
+`rtti_worklist.json` comes from a second link made without the original's RTTI, made before the normal link, because
+both links write `tools/out/link_globals_map.json`, which `rtti_classes.py` reads. Under another root, write yours in
+these paths (the kit trial ran the three on the code before milestone 3, 131 s, 12 s and 133 s):
 
 ```
 python tools/link.py --no-original-rtti --out-dir C:/fnv-toolchain/link_nortti
@@ -520,12 +522,21 @@ python tools/rtti_classes.py --exe C:/fnv-toolchain/link_nortti/FalloutNV_relink
 python tools/link.py
 ```
 
-The list you make differs in detail from the one in the project's snapshots, which came from an early relink: the
-same 2,328 classes, 2,154 wrong declarations and 10 unreadable records, but 2,123 class records name other relink
-addresses. W1, W4 and W8, which read it, came out with the project's numbers in the trial.
+**The list cannot be remade with today's `link.py`.** The first command stops, exit 1 after about 150 s, with
+"link.py: src/bssystem/archive.obj #273 trimmed to [0, 16) is not the original's at 0x0111ce9c": `tools/link.py:6331`,
+the check that a section trimmed to the original's item has that item's structure, part of milestone 3's data
+placement, which the section fails with the decomp's own RTTI kept (the re-trial, twice at the same place). It also
+leaves `tools/out/code_islands.json`, `link_globals_map.json` and `link_places.json` its own; the third command makes
+them again. Milestone 3's snapshots carried the first snapshot's list from one to the next, so a reader who needs the
+checks copies that list into `tools/out/rtti_worklist.json` as the re-trial did (the project's, from `snapshot_3f`)
+and runs the third command. Making the RTTI-kept link work again is a follow-up.
+
+The list the kit trial made differed in detail from the one in the project's snapshots, which came from an early
+relink: the same 2,328 classes, 2,154 wrong declarations and 10 unreadable records, but 2,123 class records name other
+relink addresses. W1, W4 and W8, which read it, came out with the project's numbers in that trial.
 
 W7 also reads your image's `_oep.exe` (section 4), which the probe makes when it runs your image. Without such a run,
-make it with the probe's own function:
+make it with the probe's own function (0.2 s in the re-trial, the copy the project's byte for byte):
 
 ```
 python -c "import sys; sys.path.insert(0, 'tools'); import launch_probe as p; from pe_info import Image; i = p.TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'; print(p.real_entry_copy(i, Image(i), p.STEAM_REAL_ENTRY))"
@@ -544,28 +555,33 @@ Every item the checks look at gets a class:
 | OK | the item matches |
 
 Each finding also gets a severity: stop, debt (known) or note. Four checks read the snapshot, and two of them the
-built objects too. The commands are at the top of each report; the times are the kit trial's:
+built objects too. The commands are at the top of each report; the times are the re-trial's, on milestone 3's relink
+(the kit trial's in brackets):
 
 | check | report | command | time |
 |---|---|---|---|
-| W1 relocations | `docs/image_diff/reloc.md` | `python tools/image_diff/reloc.py` | 31 s |
-| W2 declared sizes | `docs/image_diff/symbols.md` | `python tools/image_diff/symbols.py` (reads the objects; `--ghidra=` without W3's export: Windows PowerShell drops an empty `""`) | 24 s |
-| W4 the link's own records | `docs/image_diff/linkrecords.md` | `python tools/image_diff/linkrecords.py` | 30 s |
-| W5 bytes from the objects' side | `docs/image_diff/bytes.md` | `python tools/image_diff/bytes.py`; `bytes_calls.py` for the evidence needs capstone 5.0.9 | 48 s |
+| W1 relocations | `docs/image_diff/reloc.md` | `python tools/image_diff/reloc.py` | 32 s [31 s] |
+| W2 declared sizes | `docs/image_diff/symbols.md` | `python tools/image_diff/symbols.py` (reads the objects; `--ghidra=` without W3's export: Windows PowerShell drops an empty `""`). **Stops on today's records**: `KeyError: 'text'` at `symbols.py:810`, since `link_globals_map.json` has islands of kind `text`, which its table of section names lacks; its update is a follow-up | stops after 16 s [24 s] |
+| W4 the link's own records | `docs/image_diff/linkrecords.md` | `python tools/image_diff/linkrecords.py`. **Stops on today's records**: `KeyError: 'thunks'` at `linkrecords.py:1027`, since `code_islands.json`'s summary no longer counts the thunks (there are none since stage 3b2); its update is a follow-up | stops after 14 s [30 s] |
+| W5 bytes from the objects' side | `docs/image_diff/bytes.md` | `python tools/image_diff/bytes.py`; `bytes_calls.py` for the evidence needs capstone 5.0.9 | 52 s [48 s] |
 
 Three more need something besides the snapshot:
 
 | check | report | command | time and needs |
 |---|---|---|---|
 | W3 a fresh Ghidra analysis | `docs/image_diff/ghidra.md` | `python tools/image_diff/ghidra_run.py analyze relink`, then `… original`, `… export relink`, `… export original`, `ghidra_eh.py`, `ghidra_compare.py compare` | about 20 min per analysis; Ghidra |
-| W7 PE structure, exception and start-up tables | `docs/image_diff/pe.md` | `python tools/image_diff/pe.py` | 22 s; your image's `_oep.exe` (above); the optional cross-check needs pefile 2024.8.26 and capstone 5.0.7 |
-| W8 reachability | `docs/image_diff/reach.md` | `python tools/image_diff/reach.py`, then `reach_records.py` | 32 s and 13 s; W3's export when present |
+| W7 PE structure, exception and start-up tables | `docs/image_diff/pe.md` | `python tools/image_diff/pe.py` | 18 s [22 s]; your image's `_oep.exe` (above); the optional cross-check needs pefile 2024.8.26 and capstone 5.0.7 |
+| W8 reachability | `docs/image_diff/reach.md` | `python tools/image_diff/reach.py`, then `reach_records.py`; `--coarse` for its second variant | 35 s and 14 s [32 s and 13 s], coarse 29 s; W3's export when present, else `tools/out/ghidra_functions.json`, step 6's (which its record still labels "A1.3") |
+
+The two optional helpers name their own library versions: the project's machine has capstone 5.0.7, which W7's
+cross-check names, and no pefile, so the re-trial ran neither `bytes_calls.py` (5.0.9) nor the cross-check.
 
 The eighth, W6 runtime state and saves (`docs/image_diff/runtime.md`), runs the game through the probe. Its commands
 are in that report's "Files and how to repeat it": runs of each program, then `runtime.py compare`; saves by
 structure with `fos_diff.py`. Each check writes `tools/out/image_diff_<method>.json`, addresses and names only. The
-kit trial ran W1, W2, W4, W5, W7 and W8 as these tables give them; W3, W6, `bytes_calls.py` and the cross-check
-[unverified: from those checks' reports].
+kit trial ran W1, W2, W4, W5, W7 and W8 as these tables give them, on the code before milestone 3; the re-trial ran
+W1, W5, W7 and W8 (both variants) on milestone 3's relink, and met W2 and W4's stops; W3, W6, `bytes_calls.py` and the
+cross-check [unverified: from those checks' reports].
 
 A compile step lays the eight checks side by side; its report, with the list of link rules, is
 [`docs/image_diff/compiled.md`](image_diff/compiled.md) [unverified for its content: not re-checked for this
@@ -590,7 +606,10 @@ the first's): stop, debt, note and OK in the columns' order, counted over the JS
 Milestone 3 (2026-11-05) reran four of these checks at every stage, each on that stage's snapshot; on the final relink
 (`C:\fnv-toolchain\image_diff\snapshot_3f`): W1 1, 270, 4,136, 144,739; W5 1, 0, 1,110, 171,744; W7 0, 0, 74, 49,276;
 W8 0, 146, 82, 85,460 (coarse 0, 146, 85, 85,291): stop, debt, note, OK (`docs/link.md`, "Checks of the executable").
-W2, W3, W4 and W6 were not rerun after the link rules.
+The re-trial ran the same four on its own relink and snapshot, with the project's work list (above), and got these
+numbers item for item (W8 by address, kind, class and severity: 51 and 50 of its items carry another of their
+address's names, a pick that varies between runs), W8 reading step 6's Ghidra export where milestone 3's read W3's.
+W2, W3, W4 and W6 were not rerun after the link rules; W2 and W4 stop on today's records (above).
 
 [unverified: each row from that check's report. Where a report gives stop and debt and not the notes, the notes here
 are its findings minus the two: W1 8,774 (its "the rest"), W3 4,698, W7 747, W8 362. W2's row is over its 18,152
@@ -612,20 +631,22 @@ run's 11, which `compiled.md` explains, and slot 0 of `hkpCollisionFilterList`'s
 from another object: the same `sub ecx, 8; jmp` thunk as the original's, which W3 judges by name. Every stop left
 is explained in `docs/link.md` ("What link.py does", after the seven rules).
 
-**The relink this document makes today** is the final relink's link rules on the inventory of the redone Ghidra
-analysis (step 6), `C:\fnv-toolchain\image_diff\snapshot_v2\` on the project's machine. Its counts, stop, debt, note
-and OK:
+**The relink this document makes today** is milestone 3's (`C:\fnv-toolchain\image_diff\snapshot_3f\` on the
+project's machine). Its counts, stop, debt, note and OK:
 
 | check | the relink of today | measured |
 |---|---|---|
-| W1 reloc | 4, 279, 7,642, 140,654 | on `snapshot_v2` by the session that switched the inventory, and by the kit trial on its own relink, item for item the same |
-| W2 symbols | 1, 115, 1,179, 16,857 (the 82 interior slots aside) | by the kit trial only: the "after rules" numbers |
-| W4 linkrecords | 33, 210, 114, 176,628 (without W3's export) | by the kit trial only: the "after rules" numbers |
-| W5 bytes | 6, 12, 6,946, 167,327 | as W1 |
-| W7 pe | 3, 10, 711, 47,945 | by the kit trial only: the "after rules" numbers |
-| W8 reach | 0, 146, 248, 85,295 | as W1, in both of its variants (W3's export, and `--ghidra-export none`); 53 debt rows name a vftable by another of its identical names, a pick that varies between runs |
+| W1 reloc | 1, 270, 4,136, 144,739 | on `snapshot_3f` by milestone 3, and by the re-trial on its own relink, item for item the same |
+| W2 symbols | stops (`KeyError: 'text'`, above) | by the re-trial |
+| W4 linkrecords | stops (`KeyError: 'thunks'`, above) | by the re-trial |
+| W5 bytes | 1, 0, 1,110, 171,744 | as W1 |
+| W7 pe | 0, 0, 74, 49,276 | as W1 |
+| W8 reach | 0, 146, 82, 85,460; coarse 0, 146, 85, 85,291 | as W1, by address, kind, class and severity, with W3's export (milestone 3) and with step 6's (the re-trial); the name an item carries can be another of its address's names, which varies between runs |
 
-W3 and W6 were not run on it: their "after rules" numbers describe the final relink only.
+W3 and W6 were not run on it: their "after rules" numbers describe the relink of link rules 1-7 only. The relink of
+before milestone 3 (link rules 1-7 on the redone analysis's inventory, `snapshot_v2`) gave W1 4, 279, 7,642, 140,654;
+W2 1, 115, 1,179, 16,857; W4 33, 210, 114, 176,628; W5 6, 12, 6,946, 167,327; W7 3, 10, 711, 47,945; W8 0, 146, 248,
+85,295 (the kit trial's).
 
 **Play, as milestone 2 did** (launches 42-73 of `docs/link.md`; the kit trial):
 
@@ -635,7 +656,8 @@ W3 and W6 were not run on it: their "after rules" numbers describe the final rel
 4. that save loaded through the Load menu after a relaunch, 30 s, exit code 0.
 
 The kit trial ran all four on its relink with Ghidra (steps 8 and 9, and the load test of step 9), and the first three
-on its relink without Ghidra. Then your own image through the same scripts [unverified: the trial did not run it]. The
+on its relink without Ghidra; the re-trial all four on milestone 3's relink (launches 127 to 129). Then your own image
+through the same scripts [unverified: neither trial ran it]. The
 project's original also loaded the relink's save to the same view [unverified: launch 71]. To compare two saves by
 structure, never byte for byte:
 
@@ -645,7 +667,8 @@ python tools/image_diff/fos_diff.py A.fos B.fos
 
 It lists the header, plugins, global data, change forms by type and flag, and the form ID arrays (in a second, no
 game needed). The trial's saves of its two relinks and a save of the project's final relink parsed to the last byte,
-the same header, plugins and record types, with the spread of three plays between them (3,578 to 3,582 change forms).
+the same header, plugins and record types, with the spread of three plays between them (3,578 to 3,582 change forms);
+the re-trial's save against stage 3f's launch 125 save the same way, 3,603 change forms against 3,582.
 
 ## 6. The licence, in plain words
 
