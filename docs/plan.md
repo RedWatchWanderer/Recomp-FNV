@@ -186,7 +186,10 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       Stage 3b1 done 2026-11-04 (every kept code section keyed by original address, the code at original + K with
       14 placeholders for stage 3b2's pieces, launches 109 and 110; `docs/link.md` step 6). Stage 3b2 done 2026-11-04
       (the runtime from the user's own libraries at its original addresses, the import table generated, K = 0: `.text`
-      equal to the original's outside the relocated pointers; launches 111 and 112; `docs/link.md` step 7). Next: 3c1.
+      equal to the original's outside the relocated pointers; launches 111 and 112; `docs/link.md` step 7). Stage 3c1 done
+      2026-11-05 (read-only data at its original addresses: `.rdata` the original's size at its address, every piece in
+      place, equal outside relocated pointers and the three known values; launches 114 to 117, launch 113 the midpoint's
+      failure; `docs/link.md` step 8; one open item for 3d). Next: 3c2.
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).
