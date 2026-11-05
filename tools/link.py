@@ -50,6 +50,12 @@ link.exe sees them (tools/coff_edit.py; the objects in C:/fnv-toolchain/obj are 
                original's pointer at its site (the original's linker read the objects first and folded identical
                COMDATs), and linked whole from archives of our own named as yours are, before your libraries, which
                then supply nothing (/VERBOSE counts it). NVAPI's stubs are generated, DirectInput's tables are code.
+  headers      Milestone 3, stage 3e: the resource section is an object of our own in the original's layout
+               (tools/gen_rsrc.py, in place of a .res through cvtres), and a /STUB of link.exe's own default stub,
+               padded to a length computed from the Rich header link.exe will write (plan_stub), puts the PE header at
+               the original's e_lfanew. After the link, post_link writes what Windows' resource updater wrote into the
+               original's file after its link (the resource section's slack filled with its pattern) and recomputes
+               the CheckSum as /RELEASE does.
 
 After the link the executable is checked against the original (headers, imports per DLL, TLS, entry point) and the
 map against the prune; tools/check_inittab.py checks the initialiser tables, tools/launch_probe.py runs it once.
@@ -60,7 +66,8 @@ docs/link.md.
 
 Inputs: the objects (tools/build_objs.py), tools/out/out_of_scope.json (tools/out_of_scope.py) and your plain image.
 Outputs, all outside the repository unless noted: C:/fnv-toolchain/link/FalloutNV_relink.exe (+ .map, .rsp, .log),
-edited objects in C:/fnv-toolchain/link/obj, globals.obj, code.obj, aliases.obj, original.res, import libraries;
+edited objects in C:/fnv-toolchain/link/obj, globals.obj, code.obj, aliases.obj, imports.obj, rsrc.obj, stub.bin
+(import libraries before the final step);
 tools/out/link.json and tools/out/code_islands.json (addresses and names only, gitignored). The executable, the
 objects and everything generated from the image hold the game's bytes: never commit or share them.
 
@@ -86,6 +93,7 @@ import coff_lib                                                                 
 from coff_edit import CoffEdit                                                          # noqa: E402
 from gen_code import CodeIslands, code_name                                             # noqa: E402
 from gen_globals import Generator, CoffWriter, SYM_ABSOLUTE                             # noqa: E402
+from gen_rsrc import write_rsrc, fill_slack                                             # noqa: E402
 from link_check import make_import_libs, parse, run_tool                                # noqa: E402
 from out_of_scope import hx                                                             # noqa: E402
 from pe_info import tls as tls_directory                                                # noqa: E402
@@ -6823,54 +6831,181 @@ class Linker:
         return out
 
 
-def resource_entries(img):
-    """[(type, name, language, bytes, codepage)] of the image's resource tree; type/name an int or a string."""
-    rva, size = img.dir('RESOURCE')
-    out = []
+# Milestone 3, stage 3e (docs/milestone3_plan.md, decision c): the PE header at your image's e_lfanew. link.exe writes
+# the DOS stub, then its Rich header (DanS and three zero dwords, 16 bytes; 8 per record; 'Rich' and the key, 8), then
+# 8, 16 or 24 bytes of zeros, 8 * (1 + ((key >> 5) % 3)), then the PE header. The key is the Rich header's checksum
+# over the stub and the records (rich_checksum), so the zeros follow the stub's length and every record's count: the
+# rule was measured at the stage's gate G1 on 69 links of link.exe 9.0 (tiny probes over stub lengths, record counts
+# and stub contents, and the relinks of the stages before), and default_stub checks it again on your link.exe.
+RICH_DANS = 0x536e6144          # 'DanS', XORed with the key, opens the Rich header
 
-    def label(ident):
-        if ident & 0x80000000:
-            o = img.off(rva + (ident & 0x7fffffff))
-            n, = struct.unpack_from('<H', img.data, o)
-            return img.data[o + 2:o + 2 + 2 * n].decode('utf-16-le')
-        return ident
 
-    def entries(dir_rva):
-        o = img.off(dir_rva)
-        nnamed, nid = struct.unpack_from('<HH', img.data, o + 12)
-        for i in range(nnamed + nid):
-            ident, offset = struct.unpack_from('<II', img.data, o + 16 + 8 * i)
-            yield label(ident), offset
+def comp_id(path, data=None):
+    """The (product, build) of an object's @comp.id symbol: the Rich header record link.exe counts the object under;
+    (0, 0) for an object without one (ours: CoffWriter writes none). Reads the symbol table only."""
+    if data is None:
+        with open(path, 'rb') as f:
+            head = f.read(20)
+            symptr, symcount = struct.unpack_from('<II', head, 8)
+            f.seek(symptr)
+            table = f.read(18 * symcount)
+    else:
+        symptr, symcount = struct.unpack_from('<II', data, 8)
+        table = data[symptr:symptr + 18 * symcount]
+    i = 0
+    while i < symcount:
+        raw, value, section, typ, storage, naux = struct.unpack_from('<8sIhHBB', table, 18 * i)
+        if raw == b'@comp.id':
+            return value >> 16, value & 0xffff
+        i += 1 + naux
+    return 0, 0
 
-    for typ, o1 in entries(rva):
-        for name, o2 in entries(rva + (o1 & 0x7fffffff)):
-            for lang, o3 in entries(rva + (o2 & 0x7fffffff)):
-                data_rva, length, codepage, _ = struct.unpack_from('<IIII', img.data, img.off(rva + o3))
-                out.append((typ, name, lang, img.data[img.off(data_rva):img.off(data_rva) + length], codepage))
+
+def rich_records(objects, archives):
+    """The Rich header records link.exe writes for these inputs, but its own: {(product, build): count} over every
+    object on the line and every member of the archives (link.py's own: /INCLUDE pulls each member whole)."""
+    out = collections.Counter(comp_id(p) for p in objects)
+    for p in archives:
+        ar = coff_lib.Archive(p)
+        out.update(comp_id(None, ar.data[start:start + size]) for name, start, size in ar.members)
     return out
 
 
-def write_res(img, path):
-    """A .res file (what rc.exe writes) holding every resource of the image, for link.exe to convert."""
-    def ident(v):
-        if isinstance(v, int):
-            return struct.pack('<HH', 0xffff, v)
-        return v.encode('utf-16-le') + b'\0\0'
+def rich_header(data):
+    """(e_lfanew, offset of DanS, key, {(product, build): count}) of an image's first bytes; (e_lfanew, None, None, {})
+    when it has no Rich header."""
+    e, = struct.unpack_from('<I', data, 0x3c)
+    at = data.find(b'Rich', 0x40, e)
+    if at < 0:
+        return e, None, None, collections.Counter()
+    key, = struct.unpack_from('<I', data, at + 4)
+    dans = at - 4
+    while dans >= 0x40 and struct.unpack_from('<I', data, dans)[0] ^ key != RICH_DANS:
+        dans -= 4
+    records = collections.Counter()
+    for o in range(dans + 16, at, 8):
+        cid, count = struct.unpack_from('<II', data, o)
+        records[((cid ^ key) >> 16, (cid ^ key) & 0xffff)] += count ^ key
+    return e, dans, key, records
 
-    out = bytearray(struct.pack('<IIHHHHIHHII', 0, 32, 0xffff, 0, 0xffff, 0, 0, 0, 0, 0, 0))
-    entries = resource_entries(img)
-    for typ, name, lang, data, codepage in entries:
-        head = ident(typ) + ident(name)
-        while (8 + len(head)) % 4:
-            head += b'\0'
-        flags = 0x1010 if typ in (3, 14) else 0x0030
-        head += struct.pack('<IHHII', 0, flags, lang, 0, 0)
-        out += struct.pack('<II', len(data), 8 + len(head)) + head + data
-        while len(out) % 4:
-            out += b'\0'
+
+def rich_checksum(stub, records):
+    """The Rich header's key: the stub's length, plus each byte of the stub rotated left by its offset (e_lfanew's four
+    bytes skipped), plus each record's @comp.id value rotated left by its count."""
+    def rol(v, n):
+        n &= 31
+        return ((v << n) | (v >> (32 - n))) & 0xffffffff if n else v
+    key = len(stub)
+    for i, b in enumerate(stub):
+        if not 0x3c <= i < 0x40:
+            key = (key + rol(b, i)) & 0xffffffff
+    for (product, build), count in records.items():
+        key = (key + rol(product << 16 | build, count)) & 0xffffffff
+    return key
+
+
+def pe_header_offset(stub_length, records, key):
+    """Where link.exe puts the PE header after a stub of this length (a multiple of 8) and the Rich header."""
+    return stub_length + 16 + 8 * len(records) + 8 + 8 * (1 + (key >> 5) % 3)
+
+
+def default_stub(out_dir):
+    """link.exe's own default DOS stub and its own Rich record, read from a link of one object of ours (a `ret`, no
+    @comp.id) into out_dir/stub_probe: the bytes before the Rich header (e_lfanew zeroed: link.exe writes it), and the
+    probe's records without the object's (0, 0). The probe checks the rule of pe_header_offset on your link.exe."""
+    folder = os.path.join(out_dir, 'stub_probe')
+    os.makedirs(folder, exist_ok=True)
+    w = CoffWriter()
+    n, _ = w.section('.text', 0x60500020, b'\xc3', 1)
+    w.symbol('_fnv_stub_probe', 0, n, 0x20, 2)
+    obj, exe = os.path.join(folder, 'probe.obj'), os.path.join(folder, 'probe.exe')
+    w.write(obj)
+    code, text = run_tool('link', ['/NOLOGO', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS', '/ENTRY:fnv_stub_probe',
+                                   '/NODEFAULTLIB', '/INCREMENTAL:NO', '/OUT:' + exe, obj], os.path.join(folder, 'probe.log'))
+    if code:
+        raise SystemExit('link.py: the stub probe did not link:\n%s' % text[-800:])
+    with open(exe, 'rb') as f:
+        data = f.read(0x1000)
+    e, dans, key, records = rich_header(data)
+    if dans is None:
+        raise SystemExit('link.py: your link.exe wrote no Rich header (the stub rule is link.exe 9.0\'s)')
+    stub = bytearray(data[:dans])
+    struct.pack_into('<I', stub, 0x3c, 0)
+    if rich_checksum(stub, records) != key or pe_header_offset(dans, records, key) != e:
+        raise SystemExit('link.py: your link.exe places its PE header by another rule than link.exe 9.0\'s '
+                         '(the stub probe in %s)' % folder)
+    return bytes(stub), records - collections.Counter({(0, 0): 1})
+
+
+def plan_stub(img, objects, archives, out_dir):
+    """Stage 3e: the /STUB that puts the PE header at your image's e_lfanew. link.exe's own default stub, padded with
+    zeros to the shortest length (a multiple of 8) for which pe_header_offset gives the original's e_lfanew, with the
+    records link.exe will write (rich_records, and its own from default_stub). Its DOS header is link.exe's, equal to
+    your image's. Written to out_dir/stub.bin."""
+    target, = struct.unpack_from('<I', img.data, 0x3c)
+    stub, own = default_stub(out_dir)
+    records = rich_records(objects, archives) + own
+    for length in range(len(stub) + (-len(stub)) % 8, target, 8):
+        key = rich_checksum(stub + bytes(length - len(stub)), records)
+        if pe_header_offset(length, records, key) == target:
+            break
+    else:
+        raise SystemExit('link.py: no length of link.exe\'s stub puts the PE header at your image\'s e_lfanew 0x%x'
+                         % target)
+    path = os.path.join(out_dir, 'stub.bin')
     with open(path, 'wb') as f:
-        f.write(out)
-    return len(entries)
+        f.write(stub + bytes(length - len(stub)))
+    return dict(path=path, length=length, default_stub=len(stub), e_lfanew='0x%x' % target, records=len(records),
+                key='%08x' % key, zeros_after_the_rich_header=8 * (1 + (key >> 5) % 3),
+                record_counts={'%d.%d' % k: v for k, v in sorted(records.items())})
+
+
+def pe_checksum(data):
+    """The PE CheckSum as link.exe's /RELEASE writes it (imagehlp's CheckSumMappedFile): the file's 16-bit words summed
+    with end-around carry, the CheckSum field itself taken as zero, plus the file's length."""
+    e, = struct.unpack_from('<I', data, 0x3c)
+    buf = bytearray(data)
+    buf[e + 88:e + 92] = bytes(4)
+    if len(buf) % 2:
+        buf.append(0)
+    total = sum(struct.unpack('<%dH' % (len(buf) // 2), bytes(buf)))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return (total + len(data)) & 0xffffffff
+
+
+def post_link(exe):
+    """Stage 3e (the manager's G1, D3a): what Windows' resource updater wrote into the original's file after its link
+    outside the resource section's contents, by its rule, and the CheckSum after it: the section's file-alignment slack
+    filled with the updater's pattern (gen_rsrc.fill_slack; link.exe writes zeros there), the CheckSum recomputed as
+    /RELEASE computes it. No byte of your image. pe_checksum must first reproduce link.exe's own CheckSum."""
+    with open(exe, 'rb') as f:
+        data = bytearray(f.read())
+    e, = struct.unpack_from('<I', data, 0x3c)
+    by_link, = struct.unpack_from('<I', data, e + 88)
+    if pe_checksum(data) != by_link:
+        raise SystemExit('link.py: pe_checksum does not reproduce the CheckSum link.exe wrote (%08x)' % by_link)
+    filled = fill_slack(data)
+    checksum = pe_checksum(data)
+    struct.pack_into('<I', data, e + 88, checksum)
+    with open(exe, 'wb') as f:
+        f.write(data)
+    return dict(rsrc_slack_filled=filled, checksum_by_link_exe='%08x' % by_link, checksum='%08x' % checksum)
+
+
+def stub_check(exe, image, plan):
+    """After the link: the PE header at your image's e_lfanew, the Rich header's records and key as planned, the DOS
+    header before e_lfanew equal to your image's."""
+    with open(exe, 'rb') as f:
+        new = f.read(0x1000)
+    with open(image, 'rb') as f:
+        old = f.read(0x1000)
+    e, dans, key, records = rich_header(new)
+    target, = struct.unpack_from('<I', old, 0x3c)
+    planned = {'%d.%d' % k: v for k, v in sorted(records.items())} == plan['record_counts']
+    return dict(e_lfanew='0x%x' % e, original='0x%x' % target, rich_header_at='0x%x' % dans if dans else None,
+                records=len(records), records_as_planned=planned, key_as_planned='%08x' % (key or 0) == plan['key'],
+                dos_header_equal=new[:0x3c] == old[:0x3c], ok=e == target and planned)
 
 
 MAP_LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
@@ -7680,8 +7815,9 @@ def main():
         libs += [os.path.join(args.msvc_root, 'SDK', 'Lib', lib)
                  for lib in sorted({l for l in L.sv.import_libs.values() if l})]
         libs += make_import_libs(L.sv.missing_imports(), os.path.join(out_dir, 'implib'))
-    res = os.path.join(out_dir, 'original.res')
-    result['resources'] = write_res(L.prog.img, res)
+    # stage 3e: the resource section as an object of our own, in the original's layout (tools/gen_rsrc.py)
+    rsrc = os.path.join(out_dir, 'rsrc.obj')
+    result['resources'] = write_rsrc(L.prog.img, rsrc)
     name = EXE if args.step == 'final' else 'step_%s.exe' % args.step
     stem = os.path.splitext(name)[0]
     options = list(LINK_OPTIONS) + ['/OUT:' + os.path.join(out_dir, name), '/MAP:' + os.path.join(out_dir, stem + '.map')]
@@ -7701,7 +7837,14 @@ def main():
     elif args.pdb:
         options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
     options += ['/INCLUDE:' + n for n in includes]
-    all_inputs = paths + generated + [alias_path, res] + imports_obj + libs
+    all_inputs = paths + generated + [alias_path, rsrc] + imports_obj + libs
+    stub = None
+    if level >= 4:      # stage 3e: the PE header at your image's e_lfanew, by a stub of computed length (plan_stub)
+        stub = plan_stub(L.prog.img, [p for p in all_inputs if p.lower().endswith('.obj')], member_libs, out_dir)
+        options.append('/STUB:' + stub['path'])
+        result['stub'] = stub
+        L.log('stub: %d bytes, %d Rich records, key %s: e_lfanew %s' % (stub['length'], stub['records'], stub['key'],
+                                                                         stub['e_lfanew']))
     rsp = os.path.join(out_dir, stem + '.rsp')
     with open(rsp, 'w', encoding='latin-1') as f:
         f.write('\n'.join(options + ['"%s"' % p for p in all_inputs]) + '\n')
@@ -7758,6 +7901,9 @@ def main():
             pulled_from_your_runtime_libraries=['%s by %s (referenced in %s)' % (m, f, r) for lib, m, f, r in pulled])
         exe = os.path.join(out_dir, name)
         if code == 0 and os.path.exists(exe):
+            # stage 3e: what the resource updater wrote after the original's link, and the CheckSum after it
+            result['post-link'] = post_link(exe)
+            L.log('post-link: %s' % result['post-link'])
             removed = [L.removed_info[n] for n in sorted(getattr(L, 'removed_nodes', ()))]
             for oid, secn in sorted(getattr(L, 'member_removed', ())):
                 obj = L.objs_by_oid[oid]
@@ -7766,6 +7912,11 @@ def main():
                                                                if s.storage in (2, 3)), kind_of_section(sec)))
             result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image, removed,
                                          L.tls_names, getattr(L.islands, 'placeholders', ()))
+            if stub:        # (not a gate: the image runs with its PE header anywhere; the layout is what it misses)
+                result['checks']['stub'] = stub_check(exe, args.image, stub)
+                if not result['checks']['stub']['ok']:
+                    L.log('link.py: the PE header is not at your image\'s e_lfanew: %s'
+                          % json.dumps(result['checks']['stub']))
             if not result['checks']['rva0']['ok']:      # a gate: the image must not be run
                 gate_failed = True
                 L.log('link.py: GATE FAILED: references to RVA 0 outside the runtime\'s own (a name bound to a removed '

@@ -14,6 +14,10 @@ What it measures (one key of the JSON each):
                As a diagnostic only, the bytes that differ outside the dwords both images relocate (code in place
                whose data is not yet differs only there).
   file         the whole file compared at the same offset, the link's time stamp and checksum (8 bytes) set aside
+  (stage 3e)   header_fields: every PE header and section header field at its file offset; rich: e_lfanew, the DOS
+               header, link.exe's stub and Rich header; rsrc_items: .rsrc item by item (tables, data entries, strings,
+               data, the gaps) and its file-alignment slack; reloc: the base relocation directory and the section
+               after it; file_runs: every run of differing bytes at the same offset, nothing zeroed, by what it is
   groups       the relink's section groups from its map, and the original's .text groups (.text, .text$x, .text$yc,
                .text$yd) inferred from the inventory: the original has no map
   functions    every listed address of the recipe against the relink's address of the listed function's own symbol:
@@ -66,7 +70,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-from pe_info import Image, imports, tls as tls_directory, debug as debug_directory   # noqa: E402
+from pe_info import Image, imports, tls as tls_directory, debug as debug_directory, DIRECTORY_NAMES   # noqa: E402
 
 TOOLCHAIN = (os.environ.get('FNV_TOOLCHAIN') or 'C:/fnv-toolchain').replace('\\', '/').rstrip('/')
 IMAGE = TOOLCHAIN + '/image/FalloutNV_1.4.0.525_plain.exe'
@@ -80,6 +84,25 @@ HEADER_FIELDS = ('linker_version', 'size_of_code', 'size_of_initialized_data', '
                  'os_version', 'image_version', 'subsystem_version', 'size_of_image', 'size_of_headers', 'checksum',
                  'subsystem', 'dll_characteristics_raw', 'stack_reserve', 'stack_commit', 'heap_reserve',
                  'heap_commit', 'number_of_directories')
+# Stage 3e: the PE header's fields by their offset from e_lfanew (the signature, the COFF header, the PE32 optional
+# header, the 16 data directories), and a section header's
+PE_FIELDS = [('Signature', 0, 4), ('Machine', 4, 2), ('NumberOfSections', 6, 2), ('TimeDateStamp', 8, 4),
+             ('PointerToSymbolTable', 12, 4), ('NumberOfSymbols', 16, 4), ('SizeOfOptionalHeader', 20, 2),
+             ('Characteristics', 22, 2), ('Magic', 24, 2), ('MajorLinkerVersion', 26, 1), ('MinorLinkerVersion', 27, 1),
+             ('SizeOfCode', 28, 4), ('SizeOfInitializedData', 32, 4), ('SizeOfUninitializedData', 36, 4),
+             ('AddressOfEntryPoint', 40, 4), ('BaseOfCode', 44, 4), ('BaseOfData', 48, 4), ('ImageBase', 52, 4),
+             ('SectionAlignment', 56, 4), ('FileAlignment', 60, 4), ('MajorOperatingSystemVersion', 64, 2),
+             ('MinorOperatingSystemVersion', 66, 2), ('MajorImageVersion', 68, 2), ('MinorImageVersion', 70, 2),
+             ('MajorSubsystemVersion', 72, 2), ('MinorSubsystemVersion', 74, 2), ('Win32VersionValue', 76, 4),
+             ('SizeOfImage', 80, 4), ('SizeOfHeaders', 84, 4), ('CheckSum', 88, 4), ('Subsystem', 92, 2),
+             ('DllCharacteristics', 94, 2), ('SizeOfStackReserve', 96, 4), ('SizeOfStackCommit', 100, 4),
+             ('SizeOfHeapReserve', 104, 4), ('SizeOfHeapCommit', 108, 4), ('LoaderFlags', 112, 4),
+             ('NumberOfRvaAndSizes', 116, 4)] + [
+    ('%s directory %s' % (d, part), 120 + 8 * i + 4 * j, 4) for i, d in enumerate(DIRECTORY_NAMES)
+    for j, part in enumerate(('RVA', 'size'))]
+SECTION_FIELDS = [('Name', 0, 8), ('VirtualSize', 8, 4), ('VirtualAddress', 12, 4), ('SizeOfRawData', 16, 4),
+                  ('PointerToRawData', 20, 4), ('PointerToRelocations', 24, 4), ('PointerToLinenumbers', 28, 4),
+                  ('NumberOfRelocations', 32, 2), ('NumberOfLinenumbers', 34, 2), ('Characteristics', 36, 4)]
 
 
 def hx(v):
@@ -465,6 +488,193 @@ class Layout:
         c.update(original_bytes=len(a), relink_bytes=len(b), first_difference=hx(c['first_difference']),
                  longest_run_at=hx(c['longest_run_at']), note='file offsets; time stamp and checksum zeroed')
         return c
+
+    # -- stage 3e: the headers field by field, .rsrc by item, .reloc, and every differing run of the file -------------
+    def where(self, img, off):
+        """What a file offset of an image holds: a header field, a section's bytes (and how far into it), a section's
+        file-alignment slack past its virtual size, or what follows the last section."""
+        e, = struct.unpack_from('<I', img.data, 0x3c)
+        if off < 0x3c:
+            return 'DOS header'
+        if off < 0x40:
+            return 'e_lfanew'
+        if off < e:
+            return 'DOS stub and Rich header (0x40..e_lfanew)'
+        nsec, = struct.unpack_from('<H', img.data, e + 6)
+        optsize, = struct.unpack_from('<H', img.data, e + 20)
+        table = e + 24 + optsize
+        for name, at, size in PE_FIELDS:
+            if e + at <= off < e + at + size:
+                return name
+        if table <= off < table + 40 * nsec:
+            i, k = divmod(off - table, 40)
+            field = next(n for n, at, size in SECTION_FIELDS if at <= k < at + size)
+            return 'section header %s.%s' % (img.sections[i]['name'], field)
+        if off < img.sections[0]['rawptr']:
+            return 'headers, after the section table'
+        for s in img.sections:
+            if s['rawptr'] <= off < s['rawptr'] + s['rawsize']:
+                k = off - s['rawptr']
+                if k >= s['vsize']:
+                    return '%s slack (past the virtual size)' % s['name']
+                return s['name']
+        return 'past the last section'
+
+    def header_fields(self):
+        """Every PE header field and section header field, original against relink, at its file offset in each."""
+        o, n = self.orig, self.new
+        eo, = struct.unpack_from('<I', o.data, 0x3c)
+        en, = struct.unpack_from('<I', n.data, 0x3c)
+        out = [dict(field='e_lfanew', offset=['0x3c', '0x3c'], original=hx(eo), relink=hx(en), equal=eo == en)]
+        for name, at, size in PE_FIELDS:
+            fmt = {1: '<B', 2: '<H', 4: '<I'}[size]
+            vo, = struct.unpack_from(fmt, o.data, eo + at)
+            vn, = struct.unpack_from(fmt, n.data, en + at)
+            out.append(dict(field=name, offset=[hx(eo + at), hx(en + at)], original=hx(vo), relink=hx(vn),
+                            equal=vo == vn))
+        for i in range(max(len(o.sections), len(n.sections))):
+            section = (o.sections[i] if i < len(o.sections) else n.sections[i])['name']
+            for name, at, size in SECTION_FIELDS:
+                vals = []
+                for img, e in ((o, eo), (n, en)):
+                    if i >= len(img.sections):
+                        vals.append((None, None))
+                        continue
+                    optsize, = struct.unpack_from('<H', img.data, e + 20)
+                    p = e + 24 + optsize + 40 * i + at
+                    raw = img.data[p:p + size]
+                    v = raw.rstrip(b'\0').decode('latin-1') if name == 'Name' else hx(int.from_bytes(raw, 'little'))
+                    vals.append((hx(p), v))
+                out.append(dict(field='section %d %s.%s' % (i + 1, section, name), offset=[vals[0][0], vals[1][0]],
+                                original=vals[0][1], relink=vals[1][1], equal=vals[0][1] == vals[1][1]))
+        return out
+
+    def rich(self):
+        """The relink's DOS stub and Rich header (link.exe's), and the DOS header before e_lfanew against the
+        original's: the bytes from 0x40 to e_lfanew are a known difference (docs/milestone3_plan.md, Part 3)."""
+        o, n = self.orig.data, self.new.data
+        eo, = struct.unpack_from('<I', o, 0x3c)
+        en, = struct.unpack_from('<I', n, 0x3c)
+        at = n.find(b'Rich', 0x40, en)
+        out = dict(e_lfanew=[hx(eo), hx(en)], dos_header_equal=o[:0x3c] == n[:0x3c],
+                   area_bytes=[eo - 0x40, en - 0x40],
+                   area_equal_bytes=sum(1 for i in range(0x40, min(eo, en)) if o[i] == n[i]))
+        if at >= 0:
+            key, = struct.unpack_from('<I', n, at + 4)
+            dans = at - 4
+            while dans >= 0x40 and struct.unpack_from('<I', n, dans)[0] ^ key != 0x536e6144:
+                dans -= 4
+            out.update(stub_bytes=dans, rich_header=[hx(dans), hx(at + 8)], records=(at - dans - 16) // 8,
+                       zeros_before_the_pe_header=en - at - 8,
+                       zeros=all(b == 0 for b in n[at + 8:en]))
+        out['original_has_a_rich_signature'] = o.find(b'Rich', 0x40, eo) >= 0
+        return out
+
+    def rsrc_items(self):
+        """.rsrc item by item at the same offset: every directory table, data entry, name string and data item of the
+        original's directory, the gaps between them, the section's file-alignment slack."""
+        o, n = self.orig, self.new
+        rva, size = o.dir('RESOURCE')
+        if not rva or not n.dir('RESOURCE')[0]:
+            return {}
+        items = []
+
+        def walk(t):
+            off = o.off(t)
+            nn, ni = struct.unpack_from('<HH', o.data, off + 12)
+            items.append(('table', t, 16 + 8 * (nn + ni)))
+            for i in range(nn + ni):
+                ident, child = struct.unpack_from('<II', o.data, off + 16 + 8 * i)
+                if ident & 0x80000000:
+                    k, = struct.unpack_from('<H', o.data, o.off(rva + (ident & 0x7fffffff)))
+                    items.append(('string', rva + (ident & 0x7fffffff), 2 + 2 * k))
+                if child & 0x80000000:
+                    walk(rva + (child & 0x7fffffff))
+                else:
+                    items.append(('data entry', rva + child, 16))
+                    d, length = struct.unpack_from('<II', o.data, o.off(rva + child))
+                    items.append(('data', d, length))
+        walk(rva)
+        spans = sorted((a, a + k) for _, a, k in items)
+        end = rva
+        for a, b in spans:
+            if a > end:
+                items.append(('gap', end, a - end))
+            end = max(end, b)
+        if end < rva + size:
+            items.append(('gap', end, rva + size - end))
+        sec = o.section_of(rva)
+        nsec = n.section_of(rva)
+        counts = collections.OrderedDict()
+        for kind, a, k in items:
+            x = o.data[o.off(a):o.off(a) + k]
+            try:
+                y = n.data[n.off(a):n.off(a) + k]
+            except ValueError:
+                y = b''
+            c = counts.setdefault(kind, dict(items=0, equal=0, bytes=0, equal_bytes=0))
+            c['items'] += 1
+            c['equal'] += x == y
+            c['bytes'] += k
+            c['equal_bytes'] += sum(1 for p, q in zip(x, y) if p == q)
+        slack_o = o.data[sec['rawptr'] + sec['vsize']:sec['rawptr'] + sec['rawsize']]
+        slack_n = n.data[nsec['rawptr'] + nsec['vsize']:nsec['rawptr'] + nsec['rawsize']] if nsec else b''
+        return dict(items=counts, slack=dict(original=len(slack_o), relink=len(slack_n),
+                                             equal_bytes=sum(1 for p, q in zip(slack_o, slack_n) if p == q),
+                                             relink_zeros=all(b == 0 for b in slack_n)))
+
+    def reloc_section(self):
+        """.reloc: the base relocation directory's bytes, and what follows it to the section's end in each image."""
+        out = {}
+        for label, img in (('original', self.orig), ('relink', self.new)):
+            rva, size = img.dir('BASERELOC')
+            s = img.section_of(rva)
+            tail = img.data[s['rawptr'] + size:s['rawptr'] + s['rawsize']]
+            out[label] = dict(directory=[hx(img.base + rva), size], virtual_size=s['vsize'], raw_size=s['rawsize'],
+                              after_the_directory=s['vsize'] - size, zeros_after_the_directory=not any(tail))
+        o, n = self.orig, self.new
+        ro, so = o.dir('BASERELOC')
+        rn, sn = n.dir('BASERELOC')
+        out['directory_bytes_equal'] = (ro, so) == (rn, sn) and o.data[o.off(ro):o.off(ro) + so] == \
+            n.data[n.off(rn):n.off(rn) + sn]
+        return out
+
+    def file_runs(self, limit=400):
+        """Every run of differing bytes at the same file offset, nothing zeroed, each by what it is in the original
+        (where()), and the original's bytes past the relink's end: the list of differences stage 3f's checkpoint
+        reads (docs/milestone3_plan.md, 3f)."""
+        a, b = self.orig.data, self.new.data
+        n = min(len(a), len(b))
+        runs, start = [], None
+        block = 4096
+        for s in range(0, n, block):
+            x, y = a[s:min(s + block, n)], b[s:min(s + block, n)]
+            if x == y and start is None:
+                continue
+            for i in range(len(x)):
+                if x[i] != y[i]:
+                    if start is None:
+                        start = s + i
+                elif start is not None:
+                    runs.append((start, s + i))
+                    start = None
+        if start is not None:
+            runs.append((start, n))
+        by = collections.OrderedDict()
+        rows = []
+        for lo, hi in runs:
+            what = self.where(self.orig, lo)
+            what_end = self.where(self.orig, hi - 1)
+            label = what if what == what_end else '%s .. %s' % (what, what_end)
+            d = by.setdefault(label, dict(runs=0, bytes=0))
+            d['runs'] += 1
+            d['bytes'] += hi - lo
+            rows.append([hx(lo), hi - lo, label])
+        tail = len(a) - n
+        if tail:
+            by['the original past the relink\'s end (%s)' % self.where(self.orig, n)] = dict(runs=1, bytes=tail)
+        return dict(runs=len(runs), bytes=sum(hi - lo for lo, hi in runs), original_past_the_relink=tail,
+                    relink_past_the_original=len(b) - n, by_what=by, rows=rows[:limit])
 
     # -- the original's .text groups ----------------------------------------------------------------------------
     def text_pieces(self):
@@ -1524,6 +1734,8 @@ class Layout:
         out = collections.OrderedDict(
             label=self.args.label, relink=self.args.relink, headers=self.headers(), sections=self.sections(),
             file=self.file(),
+            header_fields=self.header_fields(), rich=self.rich(), rsrc_items=self.rsrc_items(),
+            reloc=self.reloc_section(), file_runs=self.file_runs(),
             groups=dict(relink=[dict(name=k, start=hx(v['start']), end=hx(v['end']), sections=v['sections'],
                                      bytes=v['bytes']) for k, v in groups.items()],
                         original_text=[dict(name=n, start=hx(lo), end=hx(hi), bytes=hi - lo) for n, lo, hi in bounds],
@@ -1716,6 +1928,41 @@ def summary(r):
                                                    'padding_between_data')}))
     lines.append('debug directory: original %d entries, relink %d' % (len(r['debug']['original']),
                                                                      len(r['debug']['relink'])))
+    # stage 3e: the headers, .rsrc by item, .reloc, and every differing run of the file
+    rh = r.get('rich')
+    if rh:
+        lines.append('headers (stage 3e): e_lfanew %s [%s]; the DOS header before it %s; 0x40..e_lfanew %d bytes [%d], '
+                     '%d equal; the relink\'s stub %s bytes, its Rich header %s with %s records, then %s zeros%s' % (
+                         rh['e_lfanew'][1], rh['e_lfanew'][0], 'equal' if rh['dos_header_equal'] else 'differs',
+                         rh['area_bytes'][1], rh['area_bytes'][0], rh['area_equal_bytes'], rh.get('stub_bytes'),
+                         rh.get('rich_header'), rh.get('records'), rh.get('zeros_before_the_pe_header'),
+                         '; the original has no Rich signature' if not rh['original_has_a_rich_signature'] else ''))
+        differ = [f for f in r['header_fields'] if not f['equal']]
+        lines.append('  header fields that differ (%d of %d): %s' % (len(differ), len(r['header_fields']), '; '.join(
+            '%s at %s: %s [%s]' % (f['field'], f['offset'][1] if f['offset'][0] == f['offset'][1] else
+                                   '%s [%s]' % (f['offset'][1], f['offset'][0]), f['relink'], f['original'])
+            for f in differ)))
+    ri = r.get('rsrc_items')
+    if ri:
+        lines.append('  .rsrc by item at the same offset: %s; the slack past the virtual size: %d of %d bytes equal%s' % (
+            '; '.join('%s %d of %d equal (%d of %d bytes)' % (k, v['equal'], v['items'], v['equal_bytes'], v['bytes'])
+                      for k, v in ri['items'].items()),
+            ri['slack']['equal_bytes'], ri['slack']['original'],
+            ' (the relink\'s is zeros)' if ri['slack']['relink_zeros'] else ''))
+    rl = r.get('reloc')
+    if rl:
+        lines.append('  .reloc: the base relocation directory %s; after it, to the virtual size: %d bytes [%d], zeros %s '
+                     '[%s]; virtual size %d [%d], raw %d [%d]' % (
+                         'equal' if rl['directory_bytes_equal'] else 'differs', rl['relink']['after_the_directory'],
+                         rl['original']['after_the_directory'], rl['relink']['zeros_after_the_directory'],
+                         rl['original']['zeros_after_the_directory'], rl['relink']['virtual_size'],
+                         rl['original']['virtual_size'], rl['relink']['raw_size'], rl['original']['raw_size']))
+    fr = r.get('file_runs')
+    if fr:
+        lines.append('  every differing run at the same file offset (nothing zeroed): %d runs, %d bytes; the original\'s '
+                     '%d bytes past the relink\'s end; by what: %s' % (
+                         fr['runs'], fr['bytes'], fr['original_past_the_relink'],
+                         '; '.join('%s %d/%d' % (k, v['runs'], v['bytes']) for k, v in fr['by_what'].items())))
     return '\n'.join(lines)
 
 

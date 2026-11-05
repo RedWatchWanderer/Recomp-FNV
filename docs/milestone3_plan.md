@@ -992,6 +992,76 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
   same offset]; `.reloc` 821,732 bytes equal; every directory but the security directory equal; every header field
   equal but the wrapper's, the stamps and the checksum; the kit's checkpoint updated.
 - **Depends on**: 3d. **Boot**: yes, short.
+- **What the stage found** (gate G1; `docs/link.md`, "What `link.py` does", step 11):
+  - **The stub's length is not 152 for 11 records by a formula of the record count.** link.exe writes 8, 16 or 24
+    bytes of zeros after the Rich header, 8 × (1 + ((key >> 5) mod 3)), where the key is the Rich header's checksum
+    over the stub and every record's count (69 links, 0 mismatches). The plan's 24 zeros were one value of the three.
+    link.py computes the length at every link from the records link.exe will write. A modified build that adds an
+    object can need another length.
+  - **The original's `.rsrc` was written after its link by Windows' resource updater** (BeginUpdateResource /
+    UpdateResource / EndUpdateResource). Every padding run is its pattern PADDINGXXPADDING, the file-alignment slack
+    included. A probe through the updater gave exactly the original's version 4.0, code page (GetACP(), 1252),
+    alignment 4 and fill. Part 1's "another tool after the link" is that updater.
+  - **SizeOfInitializedData does not follow the sections.** link.exe writes the sum of the initialized sections'
+    virtual sizes rounded to the file alignment, `.data`'s `.bss` tail included, under every input form. The
+    original's value is the updater's rewrite, the sum of the raw sizes.
+  - **`.reloc`'s size is link.exe's estimate**: 2c + 10 × min(c, P), with c the counted DIR32 fixups and P the pages
+    before `.reloc`. It reproduces this stage's and every earlier stage's size from their inputs exactly. The
+    original's 821,732 needs about 38,000 fixups that no input of the original's kind supplies, and the updater keeps
+    `.reloc`'s size when it moves it.
+- **Decided at G1** (the manager's answers):
+  - D1: the stub as computed (the probe link, the `@comp.id` tally, the post-link `stub_check`).
+  - D2: the updater's fill inside the section is written as a rule, a constant of a Microsoft tool like the version
+    and the code page, not a byte of the game.
+  - D3a: a post-link step fills the slack past `.rsrc`'s virtual size by the updater's rule and recomputes the CheckSum
+    as `/RELEASE` does. Both are records of rules; Part 3's line allows a post-link step that writes no byte of the
+    image. `.rsrc` is then equal raw.
+  - D3b: SizeOfInitializedData stays a known difference of 4 bytes, with its cause: the updater's rewrite, with
+    `.reloc`'s raw size in the sum.
+  - D4: `.reloc`'s size is a known difference: its VirtualSize and SizeOfRawData, and the original's 76,288 zero bytes
+    past the relink's end. No padding, no fitted object.
+  - So the acceptance reads: `.rsrc` equal raw; every directory but the security directory equal; every header field
+    equal but the wrapper's (NumberOfSections, AddressOfEntryPoint, SizeOfImage, the security entry, `.bind`'s
+    section header), the link's own (TimeDateStamp, CheckSum), SizeOfInitializedData, and `.reloc`'s two sizes.
+- **Measured** (`docs/link.md`, "What `link.py` does", step 11, and "Checks of the executable"; commits f59a0b7,
+  8904607, 2965821). The stage relink is `link_m3e/s1` (G1's first link was `link_m3e/1`, before the post-link step).
+  By `tools/layout_diff.py --label 3e`:
+  - e_lfanew 0x120 [0xf0 after 3d; the plan's 0x108 was the baseline's]. The DOS header before it is equal. 0x40..0x120
+    holds link.exe's 184-byte stub, its Rich header (7 records) and 24 zeros, 224 bytes [224].
+  - `.rsrc` at 0x01274000, 834,184 bytes virtual, **834,560 of 834,560 raw bytes equal** [30,928 after 3d]: tables 24
+    of 24, strings 2 of 2, data entries 17 of 17, data 17 of 17, gaps 4 of 4, slack 376 of 376.
+  - `.reloc`: the base relocation directory equal, 734,888 bytes; the section 745,156 bytes [821,732], a known
+    difference.
+  - Every directory equal but the security directory's.
+  - 20 of 151 header fields differ, each on the list of known differences: NumberOfSections, AddressOfEntryPoint,
+    SizeOfImage, the security entry's 2 and `.bind`'s section header's 10 (the wrapper's); TimeDateStamp and CheckSum
+    (the link's own); SizeOfInitializedData; `.reloc`'s VirtualSize and SizeOfRawData.
+  - Everything stage 3d measured is unchanged:
+    - `.text`, `.data`, `.tls` and `CONST` equal raw; `.rdata` but the GUID and the debug stamp (20 bytes);
+    - every listed function, island, key and data symbol at its original address;
+    - the base relocations 351,931 in both; the runtime's 702 sections equal raw;
+    - the generated objects byte-identical to stage 3d's (`globals.obj`, `code.obj`, `aliases.obj`, `imports.obj`),
+      `code_islands.json` 75e3d977.
+  - The file: 16,002,821 of 16,549,704 bytes equal at the same offset [15,198,974]. 24 runs differ, 258 bytes, each a
+    known difference, and the original has 546,632 bytes past the relink's end (`.reloc`'s tail, `.bind`, the
+    signature).
+  - link.exe: 0 unresolved, 0 LNK2005, 4 LNK4078 (`.fnvrm`). The RVA-0, placeholder, alignment (16,230 keyed pieces at
+    their address) and TLS (708 bytes, 596 names) gates pass, and so does `stub_check`. check_inittab: 51,142 slots,
+    17,728 entries, 0 that are not a function's start.
+  - The kit's checkpoint (`docs/rebuild.md` step 7's five-field command, which reads e_lfanew from the file: the
+    stamps now at 0x128 and 0x178, as Part 3 predicted): `23c1fa3b...` on two links, `s1` and `s1b`, with
+    `code_islands.json` and the generated objects byte-identical.
+  - Static checks on `snapshot_3e` (stop / debt / note / OK, 3d's in brackets): W1 1 / 270 / 4,136 / 144,739 [the
+    same]; W5 1 / 0 / 1,110 / 171,744 [the same]; W7 0 / 0 / 74 / 49,276 [0 / 0 / 93 / 49,257]; W8 0 / 146 / 82 /
+    85,460, coarse 0 / 146 / 85 / 85,291 [the same]. Stops and debts are 3d's item by item; W7's 19 notes that turned
+    OK are the resource directory entry, the section `.rsrc` and the 17 resources' code pages.
+  - The boot (`docs/link.md`, launches 122 and 123), on the link into the link folder with the same checkpoint: the
+    main menu; Goodsprings, the walk and the save (1,553,362 bytes); the game's own exit with code 0; 0 exceptions;
+    your files as they were.
+- **Left for 3f** (the manager's, at the merge): Part 2's "The headers" and Part 3's table still state the 152-byte
+  stub and the 24 zeros, which this section corrects. 3f's checkpoint command is the list of known differences by
+  file offset and size in `docs/link.md`, "Checks of the executable".
+- **Done 2026-11-05.**
 
 ### 3f. The whole image
 
