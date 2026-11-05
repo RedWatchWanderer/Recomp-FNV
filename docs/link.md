@@ -21,6 +21,9 @@ Link options are the original's (findings section 10): `link.exe` 9.00.30729.01,
 /OPT:REF /OPT:ICF /RELEASE /MANIFEST:NO`, the stock `libcmt.lib`/`libcpmt.lib`/`oldnames.lib`, the SDK import
 libraries plus the seven `tools/link_check.py` makes, and a `.res` rebuilt from the resources of your image at link
 time (17 resources; the original's manifest comes with it, hence `/MANIFEST:NO`). `--pdb` adds a PDB for debugging.
+The milestone 3 stages since changed several of these: `/OPT:NOREF,NOICF` (step 5), the runtime members and the import
+table as objects (steps 7 and 9), `/DEBUG` (step 8), and since stage 3e `rsrc.obj` in place of the `.res` and
+`/STUB:` with a stub of computed length (step 11).
 
 ## The problem: the recipe binds addresses, the linker binds names
 
