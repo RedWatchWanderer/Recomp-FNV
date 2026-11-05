@@ -720,7 +720,8 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    section's data ends at its virtual size (past it the file holds only padding), so the island now ends there. It is
    writable as the original's section is (0xc0000040, `Globals.island_flags`). Nothing else changed among globals.obj's
    2,078 sections. `CONST`'s address follows `.data`'s end: the relink's `.data` is 987,872 bytes [977,564], so `.tls`
-   stands at 0x01275000 [0x01272000] and `CONST` at 0x01276000 [0x01273000] until stage 3d.
+   stands at 0x01275000 [0x01272000] and `CONST` at 0x01276000 [0x01273000] until stage 3d, which brings both to their
+   original addresses (step 10).
 
    The stage's relink, `link_m3c2/s1` (linked twice, and into the link folder, with the same checkpoint; booted by
    launches 118 and 119), measured by `tools/layout_diff.py --label 3c2`:
@@ -733,6 +734,139 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
      into writable data, the record's GUID and the debug directory's time stamp;
    - globals.obj holds 731,975 bytes of your image in 2,076 islands;
    - link.exe reports 0 unresolved, 0 LNK2005 and 4 LNK4078 (all `.fnvrm`), and 0 members come from your libraries.
+10. **Writable data at its original addresses** (milestone 3, stage 3d: `docs/milestone3_plan.md`, section 3d;
+    `writable_groups`, `member_writable_bases`, `plan_common`, `object_writable_bases`, `writable_rows`,
+    `bind_writable_sites`, `bind_member_literals`, `plan_literal_addresses`, `lend_literals_to_constants` and
+    `Globals.hole_starts`, with the read-only data's keys). The original's `.data` has two parts. **D** is its
+    initialised data, from 0x01183000 to the end of its raw data at 0x011c3200 (262,656 bytes in the file). **B** is
+    the zero-filled rest, up to 0x01271a9c, where link.exe lays the `.bss` contributions after the initialised ones.
+    Every kept writable piece is named by its original address, `.data$G<address>` in D and `.bss$G<address>` in B, for
+    step 8's reason: link.exe lays plain `.data` and plain `.bss` before every keyed contribution of their name. Stage
+    3c2's relink had 14,216 bytes of plain `.data` and 8,348 of plain `.bss` (4,460 of them the runtime's COMMON
+    variables), so every key stood off its address; this one has none. D has 492 keys: globals.obj's 223 islands
+    (248,406 bytes), the objects' 202 sections (7,152) and the runtime members' 67 (6,412). B has 57: globals.obj's 7
+    islands (711,524 bytes), the members' 47 sections (3,344) and the objects' 3 (10 bytes).
+    - **One owner per original address**, as in step 8: the runtime's own variable first, then an object's verified
+      piece, else globals.obj's storage. `.bss` has no bytes to compare. So a `.bss` piece owns its address only where
+      it ends where the original's next item starts, or before it by alignment only (`writable_rows`, the size test; 0
+      refused). A section that also holds variables `plan_layout` gave globals.obj's storage keeps exactly its live
+      items, one piece each, so that no extent takes their storage back.
+    - **The runtime's writable sections, by the original's pointers** (`member_writable_bases`). A member's `.data` or
+      `.bss` section takes the base that the original's pointers vote for. The votes come from the sites of the
+      member's placed code and data, the objects' verified sites that name it, and the inventory's places of its names.
+      D's sections are verified by their bytes there, B's by their part. A unique match of its bytes in D places a
+      section that no pointer reaches. 114 sections are placed and 0 refused. By source (a section may have votes from
+      several):
+      - 104 by the placed runtime code;
+      - 4 by verified sites of the objects' code;
+      - 12 by the placed runtime data;
+      - 38 by the inventory's names;
+      - 3 by their bytes: `wcerr.obj`'s `.data` at 0x011ac634 and 0x011ac8e0, and `_fpinit_.obj`'s 8 bytes at
+        0x011c1730.
+
+      Where votes disagree, the member's own stand: `iosptrs.obj`'s `.bss` goes at 0x0126fc4c on its own 4 votes,
+      against 4 votes of `wcerr.obj`'s placed code for 0x0126fc3c.
+    - **The original's iostreams there are not your SP1 libcpmt's.** By its pointers, the code at 0x00ec3a1b is the
+      narrow `_Init_cerr`: it reads `_Ptr_cout` and writes `_Ptr_cerr`, iosptrs' variables at 0x0126fc50 and
+      0x0126fc54. The inventory places it as `wcerr.obj`'s `_Init_wcerr`, which has the same bytes.
+      - The region before iosptrs, 0x0126fbc0..0x0126fc4c, is `cerr.obj`'s layout: the filebuf, the stream, a flag at
+        0x0126fc48 and `_Init_locks` at 0x0126fc49 (SP1's `wcerr.obj` has its flags first). The link does not take
+        `cerr.obj`, and globals.obj's storage holds the region.
+      - The placed code's 2 references to `_Ptr_wcout` and `_Ptr_wcerr` are bound by the original's pointer to
+        `_Ptr_cout` and `_Ptr_cerr` (`bind_writable_sites`).
+      - `tools/layout_diff.py` counts those two names where the relink binds them (`link_data_keys.json`,
+        `writable_names`; the manager's D3).
+      - `wcerr.obj`'s, `wcout.obj`'s and `wclog.obj`'s own streams (`.bss`, 144 bytes each) leave: nothing kept refers
+        to them.
+    - **COMMON variables** (`plan_common`). These are names the members declare COMMON (a size and no section) that
+      nothing defines; link.exe allocates them in plain `.bss`, before every key. There are 25. The original's
+      pointers and the inventory place 22 of them unanimously in B, and those become globals.obj's storage at their
+      original addresses: the original's block 0x01270930..0x01271a9c, 4,460 bytes of zeros. Their 23 declarations
+      become references to it. The 3 that no pointer places and nothing kept names leave (`___sbh_initialized`,
+      `___setlc_active`, `___unguarded_readlc_active`). Some members also declare `__FPinit`,
+      `__pDestructExceptionObject` and `__matherr_flag` COMMON, but those are defined (members' `.rdata`,
+      `_matherr_.obj`'s `.data`), so they are not COMMON variables.
+    - **The objects' writable sections with no verified place** (`object_writable_bases`) are placed by the pointers of
+      their own kept pieces. zlib's `zutil.obj` is placed this way: its strings at 0x011ad694, which `z_errmsg` points
+      at, and its 2 bytes of `.bss` at 0x011f9130. Failing that, a unique match of their bytes in D places them:
+      `blk_00ac0000`'s type descriptors of `facet` at 0x011ac8c0 and `codecvt_base` at 0x011ac91c.
+    - **Decomp constants at read-only addresses** (the manager's D4). 13 of the objects' `.data` sections (100 bytes)
+      hold items the original has in `.rdata`: `_NEG_FLT_MAX`, `_INVALID_FLOAT` and `_DAT_01015f5c` among them, and the
+      2 sections of items at several places (20 bytes). They leave, and their references go to the owner of the
+      read-only address: globals.obj's island, or a unit's literal copy (below). The source fix that retires them: the
+      declarations made const, re-matched (The debt).
+    - **The members' writable sections that no pointer places** leave: the 47 empty ones that define nothing, and the
+      19 that nothing kept refers to (14 `.data`, 57 bytes; 5 `.bss`, 510 bytes). 13 of those `.data` sections are the
+      members' own `_bad_alloc_Message` statics (next item), and the 14th is `heapinit.obj`'s `__amblksiz`. The 5 `.bss`
+      are the three wide streams above, `crtmboxw.obj`'s 20 bytes and `undname.obj`'s flags.
+    - **Every hole held** (step 8's rule, for D and B; the manager's G2 rows). Every run that the original holds and no
+      owned piece, island or runtime piece holds gets storage: 77 rows (1,032 bytes) in D, and 2 in B (68 bytes of
+      zeros: 0x011c3200..0x011c3208 and 0x012707c4..0x01270800).
+      - 108 of D's dwords (432 bytes) point at "bad allocation" (0x0101142c). VC9's `<new>` gives every unit that
+        includes it `static const char *_bad_alloc_Message`, which nothing reads. So no relocation or map places it, and
+        the original keeps each unit's copy among that unit's `.data`.
+      - The units cannot provide them: the decomp's 28 objects that define the static hold it alone in a 4-byte
+        section, so no placed variable gives a base to place it by. 27 have no placed variable there, and the one base
+        the 28th gives does not hold the original's pointer. A rule that placed each at such a base (the manager's D2
+        at G1) placed none, and is gone. The source fix: the units' statics declared as the original's units had
+        them, beside their variables.
+      - Your libraries' members hold 13 such statics, each in a `.data` section of its own: 4 bytes, or 5 for
+        `ios.obj`, whose section also holds `_Sync`. They leave as unreferenced. One of them is reached by a pointer:
+        libcmt's `___initstdio` points one past `__iob`'s
+        end, 0x011c1c88. There the original holds a pointer to "bad allocation" right before `frame.obj`'s type
+        descriptor at 0x011c1c8c: by its place, `frame.obj`'s own copy. That row counts as referenced; the other 76 rows
+        are kept for identity.
+      - The rest of D's holes: 33 other pointers (132 bytes), 219 other bytes and 249 zeros.
+    - **The placeholders** (the manager's D1): globals.obj's `.bss$Gplaceholders`, 140 names of 7,278 bytes (7,616 with
+      padding) after all of `.bss`, is no longer written: no kept section references one of them.
+    - **One literal copy per address** (stage 3c1's open item; the manager's D5).
+      - `bind_literal` records the sites whose object's copy step 1 let go (372) and the A1.4 aliases onto a literal
+        (7,084 sites). `plan_literal_addresses` keys the `$SG` statics by object, so only 9 names are read at several
+        original addresses.
+      - For each of those names, the copy kept for the name stays at the address the units' maps agree on (else the
+        one read most). One unit's copy is lent to each other address, renamed `<name>$fnvlit<address>` and keyed there
+        (9 copies); the 316 sites that read there are bound to it.
+      - Where a D4 constant holds a literal's bytes (FLT_MAX at 0x01099908, 0x010f1ad0 and 0x010f1b24), a unit's copy of
+        `__real@7f7fffff` is lent there too (`lend_literals_to_constants`). A copy read only where its name stands gives
+        way, and its 1 site is bound to the kept copy.
+      - A lent copy is kept for identity as a root of the kept set, since nothing references it until the constants'
+        references are bound to the owner there. FLT_MAX's row of the debt is retired.
+      - A member's reference to a literal it does not define is bound by the original's pointer to the copy at that
+        address (`bind_member_literals`: 9, `undname.obj`'s "," at 0x01063cd8 among them; 16 already led there).
+    - **`.tls` and `CONST` at their addresses**: with `.data` at the original's size, `.tls` (the original's template,
+      rule 1) stands at 0x01272000 and `CONST` (step 9) at 0x01273000.
+    - **The alignment gate covers the writable keys** (`check_exe`, `alignment`): every keyed piece of `.data$G`,
+      `.bss$G` and `.tls$G` stands at its original address modulo 16 too, by the map's section.
+
+    A modified build follows `docs/milestone3_plan.md`'s rule 5. A kept writable section with no original address takes
+    `.data$G~<n>` or `.bss$G~<n>`, after every original piece of its part. `.data$G~` moves `.bss`, which follows it,
+    and `.bss$G~` moves nothing while `.data` stays inside its last page (1,380 bytes before `.tls`). Plain `.data` or
+    `.bss` would sort before every key and move them all. The unmodified build has none.
+
+    The stage's relink is `link_m3d/s2`. It was linked twice and into the link folder with the same checkpoint, linked
+    again as `link_m3d/s3` after D2's rule was removed (the same checkpoint and generated objects), and booted by
+    launches 120 and 121. Measured by `tools/layout_diff.py --label 3d`:
+    - `.data` is at 0x01183000, 977,564 bytes virtual and 262,656 raw, the original's sizes, every raw byte equal.
+      `.tls` is at 0x01272000 (1,024 of 1,024 raw bytes equal), and `CONST` at 0x01273000 (512 of 512).
+    - Every data symbol is at its original address, in one run with 0 breaks:
+      - `.data`: 28,220 of 28,220 (D 4,049, B 24,171) [0 of 28,073 after 3c2];
+      - `.rdata`: 28,530 of 28,530 [28,528 of 28,533]. It lists 4 addresses fewer than at G1 (28,534), because their
+        only names are now lent copies' names, which no unit's map lists (FLT_MAX's at 0x010f1ad0 and 0x010f1b24 among
+        them);
+      - `.tls` 28 and `CONST` 2.
+    - D's 492 keys and B's 57 are at their original addresses, one run each, 0 breaks.
+    - 0 relocated dwords differ in any section. `.text` is equal raw (12,441,088 of 12,441,088 bytes). `.rdata` has
+      1,716,716 of 1,716,736 bytes equal; the 20 that differ are the record's GUID (16) and the debug directory's time
+      stamp (4).
+    - The base relocations are the original's: 351,931 in both, none on one side only [341,935 in common after 3c2].
+    - The runtime's 702 sections are equal raw.
+    - globals.obj holds 732,375 bytes of your image in 2,098 islands.
+    - link.exe reports 0 unresolved, 0 LNK2005 and 4 LNK4078 (all `.fnvrm`). The RVA-0, placeholder, alignment (16,230
+      keyed pieces at their address: `.rdata` 15,680, `.data` 549, `.tls` 1) and TLS (708 bytes, 596 names) gates
+      pass.
+    - The file has 15,198,974 of the original's 16,549,704 bytes equal at the same offset (the relink is 16,003,072
+      bytes). What differs is stage 3e's and 3f's: the headers, `.rsrc`, `.reloc`'s size, the record's GUID and the
+      debug time stamp, and the wrapper's `.bind` and signature.
 
 ## Measured, step by step
 
@@ -798,8 +932,13 @@ Two kinds (stage 3b1): what something in the link **references**, which a missin
 | read-only data shorter than the original's item (stage 3a, binding rule 5): where a verified site reaches an object's definition that ends before the original's item does and the rest of the item holds data, the original's copy of the item (0x01015f5c, 0x01017d10, 0x010959f4, 0x010ec990; the one at 0x01015f5c was inside an island already). A source fix retires each: the declaration's size, re-matched byte for byte | `globals.obj` | referenced | 4 items | 124 (112 new) |
 | holes of `.rdata` held for identity (stage 3c1, the manager's G1 rows): the float-block heads before the runtime-initialised constants (FLT_MAX and the like), Havok units' unreferenced SSE constant pairs, text no unit names (AbstractHeap's messages, a source path) and a 492-byte run in the runtime's region (0x011008c0). No unit names those bytes: they are the price of byte identity | `globals.obj` | for identity | 139 runs: 24 new islands, 115 islands extended back | 2,556 |
 | holes of `.rdata` the original references, data no object defines (A1.4's kind, stage 3c1): MapMenu's 14 icon path strings (692 bytes, read by its `.data` table at 0x011a0408; source fix: the strings declared in its unit, re-matched), 3 strings at 0x01065620 read by a `.data` table at 0x0119b40c (36; their unit likewise) and 8 bytes at 0x01032754 (read from `.data`, 0x0118c354; likewise) | `globals.obj` | referenced | 3 islands | 736 |
-| FLT_MAX at 0x010f1ad0 (stage 3c1), which a unit reads there through a copy step 1 let go while the kept copy stands elsewhere: stage 3d retires it with one literal copy per address. (`undname.obj`'s name table and strings, 1,752 bytes held here at 3c1a's end, are the data-only member's own since stage 3c1b) | `globals.obj` | referenced | 1 item, inside an island | 4 |
+| FLT_MAX at 0x010f1ad0 (stage 3c1), which a unit read there through a copy step 1 let go while the kept copy stood elsewhere: **retired by stage 3d**, one literal copy per address (a unit's copy of `__real@7f7fffff` is lent to that address, step 10). (`undname.obj`'s name table and strings, 1,752 bytes held here at 3c1a's end, are the data-only member's own since stage 3c1b) | `globals.obj` | referenced | 0 | 0 |
 | the 2 SpeedTree EH tables whose tail differs (stage 3c1, G1): globals.obj's copies own them, the unit's COMDATs leave. Source fix: the functions' EH as the original's | `globals.obj` | referenced | 2 tables | 240 |
+| holes of `.data` held for identity (stage 3d, the manager's G2 rows): 107 of the 108 dead `_bad_alloc_Message` pointers to "bad allocation" (428 bytes). VC9's `<new>` gives every unit that includes it the static, which nothing reads. The decomp's 28 objects that define it hold it alone in a 4-byte section, so no placed variable gives a base to place it by. Source fix: the units' statics declared as the original's units had them, beside their variables. Also 33 other pointers (132 bytes), 219 other bytes and 249 zeros. No unit names those bytes | `globals.obj` | for identity | 76 runs | 1,028 |
+| a hole of `.data` the original references (stage 3d): the 108th `_bad_alloc_Message` pointer, at 0x011c1c88, one past libcmt's `__iob`. `___initstdio` points there as its loop's end. By its place before `frame.obj`'s type descriptor (0x011c1c8c) it is `frame.obj`'s own copy, which leaves with the members' unreferenced sections (step 10). Placing the members' statics by their neighbours would make it the member's | `globals.obj` | referenced | 1 run | 4 |
+| holes of `.bss` (stage 3d): zeros that no piece holds, at 0x011c3200..0x011c3208 and 0x012707c4..0x01270800; none of your bytes | `globals.obj` | for identity | 2 runs | 68 (zeros) |
+| the decomp's writable constants at read-only addresses (stage 3d, the manager's D4): 13 objects' `.data` sections whose items the original has in `.rdata` (`_NEG_FLT_MAX`, `_INVALID_FLOAT`, `_DAT_01015f5c` among them) leave. Their references go to the owner there: globals.obj's island (those bytes were in it since stage 3c1), or, at FLT_MAX's three addresses, a unit's lent literal copy. Source fix: the declarations made const, re-matched | `globals.obj` | referenced | 13 sections | 100 |
+| the runtime's COMMON variables (stage 3d): the 22 that link.exe would allocate in plain `.bss`, before every key, now globals.obj's storage at the original's block 0x01270930..0x01271a9c. The members' 23 declarations reference it. Zeros, none of your bytes: a record of the layout, like the `.bss` variables' row | `globals.obj` | referenced | 22 names | 4,460 (zeros) |
 
 After the seven rules globals.obj held 737,610 bytes of your image in 2,033 islands; after stage 3a it holds 737,624
 in 2,029 (`tools/out/link.json`, `globals`). The change, island by island against the baseline link
@@ -821,6 +960,18 @@ The holes' rows above add 4,904. After stage 3c1b it holds 732,456 bytes in 2,07
 it (1,402 bytes). After stage 3c2 it holds 731,975 bytes in 2,076 islands: `CONST`'s island is NVAPI's 31 bytes, no
 longer the raw section's 512 (step 9).
 
+After stage 3d it holds 732,375 bytes of your image in 2,098 islands. The count leaves out relocated dwords, so the
+holes' pointers add nothing to it. Island by island against stage 3c2's (`link_globals_map.json`, bytes of the islands):
+- `.data`: 247,430 to 248,406 bytes, in 223 islands [206]. The 77 holes held add 1,032. The sections of the members
+  and objects that now stand at their addresses take 56, 40 of them `zutil.obj`'s strings at 0x011ad694.
+- `.bss`: 707,465 to 711,524 bytes, in 7 islands [5].
+  - Added: the COMMON block (+4,460) and the 2 holes (+68).
+  - Taken by members' and objects' own sections: the six member sections now at their addresses (−464, the 454
+    bytes of the dead copies they replace and 10 of padding between them); `codecvt<char>::id` at 0x011c33e0, now the
+    objects' COMDAT (−4); and a byte at `zutil.obj`'s `.bss` (−1).
+- `.rdata`: 905,979 to 905,967 bytes, in 1,864 islands [1,861]. Three islands are split around the units' literal
+  copies at 0x0109a918, 0x010f1ad0 and 0x010f1b24 (−12).
+
 `tools/out/code_islands.json` lists every range with the reason it was needed; `tools/out/link_globals_map.json`
 every data island. Each is a place where source should replace the original's bytes.
 
@@ -841,7 +992,16 @@ every data island. Each is a place where source should replace the original's by
   Before stage 3a, 271: kernel32 lacked `CreateFileW` and `GlobalMemoryStatus`, user32 the six window-hook and
   window-text functions, wsock32 #12, all called from listed functions the prune left out and dead in the original
   too (`docs/image_diff/reach.md`, `pe.md`).
-- **Sections** (stage 3b2's relink; bytes, the original's in brackets, stage 3b1's in parentheses):
+- **Sections** since stage 3d (the original's in brackets):
+  - `.text` 12,440,971, `.rdata` 1,716,300, `.data` 977,564 (262,656 of it in the file), `.tls` 709 and `CONST` 31:
+    each the original's size, at the original's address;
+  - `.rsrc` 834,208 [834,184];
+  - `.reloc` 745,156 [821,732]. Its base relocation directory is the original's, 734,888 bytes; the rest of both
+    sections is zeros, link.exe's reservation;
+  - no `.bind` (the Steam wrapper's).
+
+  The file is 16,003,072 bytes [16,549,704]. Stage 3b2's relink, in bytes (the original's in brackets, stage 3b1's in
+  parentheses):
   - `.text`: 12,440,971 [12,440,971] (12,681,274)
   - `.rdata`: 1,847,380 [1,716,300] (1,861,422)
   - `.data`: 987,808, of which 264,704 in the file [977,564, 262,656] (988,336, 265,216)
@@ -861,12 +1021,13 @@ every data island. Each is a place where source should replace the original's by
   Since stage 3c1a `.rdata` is 1,716,300 bytes, the original's size, every group of it at its original address, and
   `CONST` is a section of its own (512 bytes [31]; read-only where the original's is writable: stage 3c2). Since stage
   3c2 `CONST` is the original's 31 bytes, writable (0xc0000040), at 0x01276000 [0x01273000] until stage 3d brings
-  `.data` (987,872 bytes [977,564]) to the original's size.
+  `.data` (987,872 bytes [977,564]) to the original's size; since stage 3d it stands there.
 - **Directories**: TLS present without callbacks, resources, base relocations; since stage 3c1 a debug directory with
   the CodeView record (`/DEBUG`), both at their original addresses; no load-config.
 - **Alignment** (since stage 3c1, a gate like RVA 0's, exit 3; `checks`, `alignment`): every packed SSE instruction
   with an absolute operand reaches a target aligned as the original's (1,502 of 1,502), every keyed piece of `.rdata`
-  at its original address (15,585 of 15,585 after 3c1a, 15,674 of 15,674 after 3c1b).
+  at its original address (15,585 of 15,585 after 3c1a, 15,674 of 15,674 after 3c1b). Since stage 3d the gate covers
+  every keyed piece of `.data` and `.tls` too: 16,230 of 16,230 (`.rdata` 15,680, `.data` 549, `.tls` 1).
 - **Static checks on stage 3c1's relink** (`C:\fnv-toolchain\image_diff\snapshot_3c1`, of `link_m3c1b/19`; stop / debt
   / note / OK, stage 3b2's in brackets): W1 1 / 270 / 4,209 / 144,659 [3 / 270 / 4,242 / 144,445]; W5 1 / 0 / 1,127 /
   171,649 [5 / 0 / 1,143 / 172,938]; W7 0 / 0 / 146 / 49,204 [2 / 0 / 146 / 49,202]; W8 0 / 146 / 82 / 85,460 [0 / 146
@@ -880,6 +1041,42 @@ every data island. Each is a place where source should replace the original's by
   Item by item W1 and W5 are unchanged. In W8, 57 debt items (51 coarse) carry another of the names their address
   has: the map lists the names that share an address in an order that follows the objects' folder. Keyed by address,
   kind, class and severity, both variants equal stage 3c1's.
+- **Static checks on stage 3d's relink** (`C:\fnv-toolchain\image_diff\snapshot_3d`, of `link_m3d/s2`, its files
+  verified against its `SNAPSHOT.txt` before and after; stop / debt / note / OK, stage 3c2's in brackets; the record is
+  `C:\fnv-toolchain\link_m3d\checks_3d.txt`):
+
+  | check | stage 3d | [stage 3c2] |
+  |---|---|---|
+  | W1 | 1 / 270 / 4,136 / 144,739 | 1 / 270 / 4,209 / 144,659 |
+  | W5 | 1 / 0 / 1,110 / 171,744 | 1 / 0 / 1,127 / 171,649 |
+  | W7 | 0 / 0 / 93 / 49,257 | 0 / 0 / 95 / 49,255 |
+  | W8 | 0 / 146 / 82 / 85,460 | the same |
+  | W8 coarse | 0 / 146 / 85 / 85,291 | 0 / 146 / 83 / 85,291 |
+
+  The stops are 3c2's: W1's class hierarchy descriptor at 0x0113e89c, and W5's loop bound in `hkxEnvironmentParser`.
+  The debts are 3c2's, item by item, by address and kind. The notes, by kind:
+  - W1 −73: data and table items at writable addresses where "the relink places nothing" are now placed (holes held,
+    the runtime's sections at their bases) or OK. Other items are re-keyed by a few bytes, where the relink's names
+    now start at the original address. 2 notes are new: 0x011c1650, an 8-byte identity hole read as a longer table,
+    and 0x01180610, the same item as one of 3c2's table notes, read as data.
+  - W5 −17:
+    - 23 data notes "no storage stands for it" are gone, since storage stands at the address now;
+    - 8 OK became notes: runtime variables that the members' own sections now hold, which W5's placements do not know;
+    - 5 strings became OK;
+    - 1 new note is an identity hole (0x011c1650);
+    - 7 items went with D4's 13 constants.
+  - W7 −2: the base relocation directory (734,888 bytes) and the section `.data` now equal the original's.
+  - W8 coarse +2: 0x011c1750 and 0x011c1cd0, identity holes of 8 and 4 bytes before the runtime's floating-point
+    tables. The coarse variant reads an item that ends at the names as the hole island's copy of the tables after it;
+    the fine variant reads each piece by itself (OK).
+
+  **W5's one classification for this stage** (`tools/image_diff/bytes.py`, commit 55fa33f): a zero-filled cut is a
+  note, not a stop, where the relink's storage ends at the start of a runtime member's own section and that section
+  stands at the same address in both images. W5 reads the item before such a section as running on to the next name
+  it knows, past the member's first variable, which nothing names: `ios.obj`'s `_Fpz` at 0x0126faf0 and
+  `iosptrs.obj`'s `_Ptr_cin` at 0x0126fc4c. So it saw the storage cut at 0x0126fae8 and 0x0126fc49, which were the
+  stage's two new stops before the classification (3 / 0 / 1,108 / 171,744). Rerun on `snapshot_3c2`, it changes
+  nothing (`C:\fnv-toolchain\link_m3d\checks_3c2_rerun`).
 - **Initialiser tables** (`tools/check_inittab.py`): since stage 3b2, `__xc_a..__xc_z` has 61,685 slots holding
   17,728 entries, the original's count: the 17,725 game initialisers and the runtime's 3, in the original's slots.
   Stage 3b1 had 61,684 slots and 17,741 entries, with 16 of the runtime libraries' own. `__xi_a..__xi_z` has 8. Every
@@ -914,7 +1111,7 @@ save), where the probe also runs the game with no debugger and drives it (below 
 rules of the static checks. 106 boots the relink of the inventory on the redone Ghidra analysis
 (`docs/ghidra_reanalysis.md`, "The switch, measured"). 107 and 108 boot milestone 3's stage 3a (step 5), 109 and 110
 its stage 3b1 (step 6), 111 and 112 its stage 3b2 (step 7), 113 to 117 its stage 3c1 (step 8), 118 and 119 its stage
-3c2 (step 9).
+3c2 (step 9), 120 and 121 its stage 3d (step 10).
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -993,6 +1190,8 @@ its stage 3b1 (step 6), 111 and 112 its stage 3b2 (step 7), 113 to 117 its stage
 | 117 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 187 s (1,551,497 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3c1's play |
 | 118 | + stage 3c2 (`link_m3c2/s1`: the import table's hints from your import libraries, the DLLs' export name tables and your image's record; `CONST` as the original's 31 writable bytes; `C:\fnv-toolchain\image_diff\snapshot_3c2`), linked into the link folder after its checkpoint was reproduced (b7b55a83...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3c2's boot |
 | 119 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 186 s (1,554,760 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3c2's play |
+| 120 | + stage 3d (`link_m3d/s2`: the writable data keyed by original address, `.data` at the original's size, `.tls` and `CONST` at their addresses, the runtime's state at one storage, one literal copy per address; `C:\fnv-toolchain\image_diff\snapshot_3d`), linked into the link folder after its checkpoint was reproduced (268391f6...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3d's boot |
+| 121 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 94 s, the DLC boxes, the walk, the save at 186 s (1,553,514 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3d's play |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |
@@ -1196,17 +1395,46 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
 - **Copies of data** (A1.4): names at an address a unit's static owns are generated copies of the original's bytes:
   right for constants, wrong if written. (A name inside another object's writable external variable now shares its
   storage: `plan_layout` provides both from `globals.obj`.) Statics at a known writable address now get the
-  original's layout too (launch 29). The C and C++ runtime's state at the original's addresses is such a copy too.
-  The relink never writes it, while the libraries keep the live state in their own variables, equal to the
-  original's at run time. A copied initialiser even builds a second `std::wcout` at the original's address
-  (`runtime.md`).
+  original's layout too (launch 29). Until stage 3d the C and C++ runtime's state at the original's addresses was such
+  a copy too. The relink never wrote it, while the libraries kept the live state in their own variables elsewhere in
+  `.bss`, and a copied initialiser even built a second `std::wcout` at the original's address (`runtime.md`).
+
+  **Since stage 3d the runtime's state has one storage, at the original's address** (step 10). 114 of the members'
+  writable sections stand at their original addresses, so the game's code and the runtime's code reach the same
+  variables (`__iob`, `___security_cookie`, the locale tables and the rest).
+  - Six of them stand where globals.obj's islands held copies that nothing wrote. They are 522 bytes, in place of 454
+    bytes of island:
+    - `ios.obj`'s `.bss` at 0x0126faf0;
+    - `xlock.obj`'s mutex at 0x0126fb30, in which the game's `g_0126fb90` (its `_Init_locks`, 2 references) is now
+      defined;
+    - `locale0.obj`'s two sections, at 0x0126fb94 (with the game's `id` of `CharFacet38` at 0x0126fba4, 4 references)
+      and at 0x0126fbbc;
+    - `iosptrs.obj`'s at 0x0126fc4c (with the game's `g_0126fc94`, iosptrs' `_Init_locks`, 2 references);
+    - `xmbtowc.obj`'s `__CPLocHash` at 0x0126fc98.
+  - The 22 COMMON variables are globals.obj's storage at the original's addresses (0x01270930..0x01271a9c), and every
+    member's declaration references it: `___sbh_cntHeaderList`, `___sbh_pHeaderList`, `___sbh_threshold`,
+    `___sbh_pHeaderScan`, `___sbh_sizeHeaderList`, `___sbh_indGroupDefer`, `___active_heap`, `__nhandle`,
+    `___pioinfo`, `__debugger_hook_dummy`, `___use_sse2_mathfcns`, `__pmatherr`, `___sse2_available`, `___piob`,
+    `__bufin`, `__nstream`, `___env_initialized`, `___onexitend`, `___onexitbegin`, `___mbctype_initialized`,
+    `___dyn_tls_init_callback` and `__acmdln`. Before, link.exe allocated them in plain `.bss`, apart from the
+    original's addresses that the game's code reads.
+  - The members' own wide streams (`wcerr.obj`'s, `wcout.obj`'s and `wclog.obj`'s, 144 bytes each) are gone, as
+    nothing kept referred to them.
+  - The region before iosptrs, 0x0126fbc0..0x0126fc4c (`cerr.obj`'s layout), is globals.obj's storage, the one storage
+    the game's initialiser and slot 3's runtime initialiser both build on since stage 3b2 (the wide-stderr filebuf,
+    below).
+
+  What a static check sees of it: W5's placements do not know the members' own sections, so 8 runtime variables there
+  are notes, and W5's one classification for the stage covers the two members whose first variable nothing names
+  ("Checks of the executable").
 
   **R8 (`compiled.md`) is closed by stage 3b2**, earlier than planned, by step 1's runtime-owner rule as the original's
   linker applied it (step 7; the manager's D3): objects first, and the library's copy only where it is placed code or
   a strict definition of an original member. The 5 references to `codecvt<char>::id` (0x011c33e0) reach one storage,
   globals.obj's `g_011c33e0`: the game's initialiser and 4 reads in `FUN_00ad4fd0`. A sixth reference, to
   0x011c33e4, reaches the variable there. No member references the id, and the objects' COMDAT copy of it has 0
-  references. The address is stage 3c1's and 3d's.
+  references. Since stage 3d that COMDAT stands at 0x011c33e0 as the owner, with `g_011c33e0` defined in it: still one
+  storage, now at the original's address.
 
   **The wide-stderr filebuf** (0x0126fbc0, `wflog` here before) **is closed by stage 3b2** too, by step 7's binding
   of writable storage (the manager's decision at G2). Slot 3's initialiser and its destructor now build and destroy
@@ -1218,7 +1446,10 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   By the original's own pointers the filebuf is `wcerr.cpp`'s, not `wclog`'s: `wcerr.obj`'s placed `_Init_wcerr`
   (0x00ec3a1b) points at 0x0126fc10 as `wcerr`, the stream the game builds on 0x0126fbc0. The inventory places the two
   functions, byte for byte the same in `wclog.obj` and `wcerr.obj`, in `wclog.obj` by name. That is an attribution for
-  the inventory to correct (`docs/milestone3_plan.md`, 3b2).
+  the inventory to correct (`docs/milestone3_plan.md`, 3b2). Stage 3d reads it further (step 10). By its pointers, the
+  code at 0x00ec3a1b is the narrow `_Init_cerr`: it reads `_Ptr_cout` and writes `_Ptr_cerr` (0x0126fc50,
+  0x0126fc54). The region 0x0126fbc0..0x0126fc4c is `cerr.obj`'s layout, not SP1's `wcerr.obj`'s, which has its flags
+  first. So the correction is `cerr.obj` (`docs/milestone3_plan.md`, 3d).
 - **Traps**: 110 fields of the image point at `_fnv_unreachable` (INT3), all past the end of the item they belong
   to (the rest of the 146 vftable slots and 2 table entries are in pruned pieces). A crash there means the decomp's
   class or table is longer than the original's and something calls into the extra part. One was reachable that way
@@ -1230,13 +1461,16 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   (step 7). Milestone 2 had 271, all from the same DLLs. Not imported then: `CreateFileW`, `GlobalMemoryStatus`,
   user32's window hook and window-text functions, and wsock32 #12. Their callers were among the functions not placed,
   and every one of them is dead in the original too.
-- **Layout**: since stage 3b2 the code stands at its original addresses, `.text` equal to the original's outside the
-  relocated dwords; the data does not (stage 3c1). Anything that relies on data addresses (the game's own pointer
-  arithmetic across variables, hard-coded addresses in scripts or plugins such as NVSE) will not work until
-  milestone 3 is done. Nor does the layout hold still between links: a change in `code.obj` alone (the v2
-  inventory's six thunk islands for three) made link.exe keep other copies of identical code for 3,260 static names,
-  by our reading its `/OPT:ICF` folding, and moved `WinMain` by 320 bytes (`docs/ghidra_reanalysis.md`, "The switch,
-  measured"), so milestone 3 has to pin those choices (a trial with `/OPT:NOICF`, or an order for them).
+- **Layout**: since stage 3d the code and all the data stand at their original addresses. `.text`, `.data`, `.tls`
+  and `CONST` equal the original's raw, and `.rdata` does too but for the record's GUID and the debug directory's time
+  stamp; the 351,931 base relocations are the original's. So the game's own pointer arithmetic across variables, and
+  hard-coded addresses in scripts or plugins such as NVSE, meet the original's layout; no plugin has been run on the
+  relink yet. What still differs is stage 3e's and 3f's: the headers, `.rsrc`, `.reloc`'s size, and the wrapper's
+  `.bind` and signature. Before milestone 3 the layout did not hold still between links either. A change in
+  `code.obj` alone (the v2 inventory's six thunk islands for three) made link.exe keep other copies of identical code
+  for 3,260 static names, by our reading its `/OPT:ICF` folding, and moved `WinMain` by 320 bytes
+  (`docs/ghidra_reanalysis.md`, "The switch, measured"). Milestone 3 pins those choices: `/OPT:NOICF` since stage
+  3a, and every piece keyed by its original address.
 
 ## RTTI hierarchies: option A (decided by the manager, 2026-11-03)
 
