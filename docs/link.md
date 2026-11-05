@@ -996,8 +996,8 @@ every data island. Each is a place where source should replace the original's by
   - `.text` 12,440,971, `.rdata` 1,716,300, `.data` 977,564 (262,656 of it in the file), `.tls` 709 and `CONST` 31:
     each the original's size, at the original's address;
   - `.rsrc` 834,208 [834,184];
-  - `.reloc` 745,156 [821,732]. Its base relocation directory is the original's, 734,888 bytes; the rest of both
-    sections is zeros, link.exe's reservation;
+  - `.reloc` 745,156 [821,732]. Its base relocation directory is the original's, 734,888 bytes. The rest of both
+    sections is zeros; why their sizes differ is stage 3e's question;
   - no `.bind` (the Steam wrapper's).
 
   The file is 16,003,072 bytes [16,549,704]. Stage 3b2's relink, in bytes (the original's in brackets, stage 3b1's in
