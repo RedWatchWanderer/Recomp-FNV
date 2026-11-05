@@ -18,7 +18,7 @@ machine. `[unverified: <where>]` marks a statement taken from that document, or 
 |---|---|
 | Works | The rebuild links with no unresolved symbol. It boots to the main menu, starts a new game in Goodsprings, walks among the town's actors, saves, quits with exit code 0, and loads that save after a relaunch, all without a debugger (launches 42-73 of `docs/link.md`, and the kit trial below); after link rules 1-7 the same
 sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. The kit trial, following this document from a fresh clone, rebuilt the project's current relink byte for byte apart from the link's time stamp, and booted it, played the Goodsprings test, saved, and loaded that save, each run ending with exit code 0 and your files as they were; without Ghidra it rebuilt another relink, which booted, played and saved the same way (section 3, step 6). |
-| Does not work yet | Not byte-identical to your executable (milestone 3), so nothing is at its original address. One crash while walking in five runs without a debugger (launch 62), not seen in 12 walks since link rules 1 and 2 (section 7). The snapshot's relink wrote extra change records into every save and had seven casts testing the wrong class; link rules 1 and 3 fixed both (section 7). Part of the program still comes from your own executable at link time (the debt, section 1). |
+| Does not work yet | Not byte-identical to your executable yet (milestone 3 in progress): since its stages 3b1 and 3b2 the code stands at its original addresses and `.text` equals the original's outside the relocated pointers, but the data does not yet. One crash while walking in five runs without a debugger (launch 62), not seen in 12 walks since link rules 1 and 2 (section 7). The snapshot's relink wrote extra change records into every save and had seven casts testing the wrong class; link rules 1 and 3 fixed both (section 7). Part of the program still comes from your own executable at link time (the debt, section 1). |
 | For whom | Someone with Fallout: New Vegas 1.4.0.525 on Windows who wants the plain game rebuilt from source, to study the engine or to build changes on. Not for playing. Nothing here changes the game yet: spellcasting (Track B) comes later, as patches on top of this. |
 
 ## 1. What you get, and what you do not get
@@ -570,9 +570,10 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 
 ## 7. Known limits
 
-- **Not byte-identical (milestone 3 not reached).** Nothing sits at its original address; for example the function
-  the original has at `0x0069be00` is at `0x00ca1ea0` in the snapshot's relink. Anything that relies on fixed addresses
-  therefore will not work with the relink until then [unverified: `docs/link.md`, "Hazards", Layout]. That includes
+- **Not byte-identical yet (milestone 3 in progress).** Since stages 3b1 and 3b2 the code stands at its original
+  addresses (`.text` equal to the original's outside the relocated pointers; before them the function the original has
+  at `0x0069be00` sat at `0x00ca1ea0`), but the data does not yet (stages 3c1 to 3d). Anything that relies on fixed data
+  addresses therefore will not work with the relink until then (`docs/link.md`, "Hazards", Layout). That includes
   NVSE and its plugins, and scripts with hard-coded addresses.
 - **Launch 62's crash, not seen since link rules 1 and 2.** One access violation while walking without a debugger,
   in five such runs (launch 62). Not seen in 12 debugger-free walks plus 2 loads since (launches 77-93 of

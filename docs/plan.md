@@ -184,7 +184,9 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       tool is `tools/layout_diff.py`). Stage 3a done 2026-11-04 (the original's link options, the kept set by original
       address, seven binding rules, launches 107 and 108; `docs/milestone3_plan.md` section 3a, `docs/link.md` step 5).
       Stage 3b1 done 2026-11-04 (every kept code section keyed by original address, the code at original + K with
-      14 placeholders for stage 3b2's pieces, launches 109 and 110; `docs/link.md` step 6). Next: 3b2.
+      14 placeholders for stage 3b2's pieces, launches 109 and 110; `docs/link.md` step 6). Stage 3b2 done 2026-11-04
+      (the runtime from the user's own libraries at its original addresses, the import table generated, K = 0: `.text`
+      equal to the original's outside the relocated pointers; launches 111 and 112; `docs/link.md` step 7). Next: 3c1.
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).

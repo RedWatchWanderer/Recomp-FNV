@@ -52,7 +52,10 @@ proof, never as an assumption:
    one, 0x00ecc4db; the plain image's header points at the Steam stub in `.bind`), each function is compared
    instruction by instruction. Lengths and bytes must match outside relocated fields and branch displacements.
    Every call out of it is followed into the next pair while the relink's target is libcmt/libcpmt code. Data the
-   runtime names and T does not know pairs only when it is one-to-one.
+   runtime names and T does not know pairs only when it is one-to-one. Since milestone 3's stage 3b2 a relocated
+   dword inside the code extends a function's reach only when it points into `.text`: the IAT then stands right after
+   `.text` at its original address in both images, and a call through a slot there had read as a branch past the
+   function's `ret` (`compare_code`, one classification; the stage 3b1 snapshot's counts are unchanged by it).
 4. **Runtime functions proven on demand** (`prove_runtime`): the same walk from any pair met later. It is committed
    only if every function it reaches compares equal and every data pair stays one-to-one. Equal bytes alone prove
    little for a thunk: `mov ecx, offset obj; jmp dtor` has the same bytes for every object. Candidate comparisons
