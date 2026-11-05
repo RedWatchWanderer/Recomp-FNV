@@ -170,6 +170,7 @@ class Obj:
         self.splits = {}                # code section -> [[start, end, key or None (a dead piece: removed), alignment]]
         self.trims = {}                 # data section -> (lo, hi): the bytes it keeps (stage 3c1, Linker.data_shapes)
         self.late_defs = []             # (name, section, value): public names defined after the trims and splits
+        self.values = {}                # symbol -> its new value (stage 3d: a COMMON variable's size 0, a reference)
         self.weak_default = {}          # weak external -> the symbol index its default becomes (Linker.plan_kept_set)
         self.comdat_sym, self.assoc = {}, {}
         for s in self.coff.symbols.values():
@@ -273,11 +274,12 @@ class Obj:
                 used.add(d)
                 if self.storage_of(d) == WEAK_EXTERNAL:
                     work.append(d)
-        # (a runtime member's COMMON variable, an undefined external with a size, is a definition: it stays)
+        # (a runtime member's COMMON variable, an undefined external with a size, is a definition: it stays; stage
+        # 3d: unless its size became 0, globals.obj's storage at the original address being the definition)
         common = getattr(self, 'label', None) is not None
         return [s.index for s in self.coff.symbols.values()
                 if s.storage in (2, WEAK_EXTERNAL) and self.section_of(s.index) == 0 and s.index not in used
-                and not (common and s.storage == 2 and s.value)] + \
+                and not (common and s.storage == 2 and self.values.get(s.index, s.value))] + \
             [i for i in self.new_ext.values() if i not in used]
 
     def add_relocation(self, sec, off, name, field):
@@ -293,7 +295,7 @@ class Obj:
         return bool(self.rename or self.undefine or self.promote or self.new_ext or self.redirect or self.drop
                     or self.extra_defs or self.selection or any(self.drop_rel.values()) or self.added
                     or self.constants or self.section_names or self.remove or self.weak_default or self.keys
-                    or self.splits or self.trims or self.late_defs)
+                    or self.splits or self.trims or self.late_defs or self.values)
 
     def write(self, path):
         with open(self.path, 'rb') as f:
@@ -315,6 +317,8 @@ class Obj:
             ed.undefine(si)
         for si, target in sorted(self.weak_default.items()):
             ed.set_weak_default(si, target)
+        for si, value in sorted(self.values.items()):  # (stage 3d: a COMMON variable becomes a plain reference)
+            ed.set_value(si, value)
         for si in self.orphans():
             ed.rename(si, ORPHAN)
         for si in self.promote:
@@ -440,9 +444,13 @@ class Globals(Generator):
         starts = [s for s, e in spans]
         tried = self.__dict__.setdefault('hole_tried', set())
         out = []
-        for lo, hi, g in L.data_groups():
-            if g not in L.DATA_PREFIX:
-                continue
+        # (stage 3d: the parts of .data too, once the writable pieces are keyed: a hole of .data holds your image's
+        # bytes, for identity, as .rdata's; a hole of .bss zeros, none of your bytes, which only the addresses after it
+        # need: rows 'bss')
+        groups = [g for g in L.data_groups() if g[2] in L.DATA_PREFIX]
+        if getattr(L, 'hold_writable_holes', False):
+            groups += L.writable_groups()
+        for lo, hi, g in groups:
             i, at, gaps = max(0, bisect.bisect_right(starts, lo) - 1), lo, []
             while i < len(spans) and spans[i][0] < hi:
                 s, e = spans[i]
@@ -465,6 +473,12 @@ class Globals(Generator):
                     if start > glo and L.data_alignment(start, start - glo) is None:
                         start = glo
                 why = 'referenced' if any(v in prog.refs for v in range(start, ghi)) else 'identity'
+                if g in ('D', 'B'):
+                    why = 'bss' if g == 'B' else 'writable ' + why
+                    # (stage 3d: each hole of .data and .bss, its bytes and whether they are zeros, for gate G1's rows)
+                    if (start, ghi) not in tried:
+                        self.__dict__.setdefault('hole_spans', []).append(
+                            (start, ghi, why, bool((prog.read(start, ghi - start) or b'').strip(b'\0'))))
                 j = bisect.bisect_right(self.fine_bounds, start)
                 inner = []
                 while j < len(self.fine_bounds) and self.fine_bounds[j] < ghi:
@@ -539,6 +553,10 @@ class Globals(Generator):
             if a in short and size:
                 bogus.add(a + size)
         bogus -= self.linker.data_starts
+        # (stage 3d: a region's edge is a wall, whatever ends there: the end of .data's raw data, past which the
+        # original has only .bss, had been taken for the end of a moved variable, and the island before it ran 8 bytes
+        # into .bss as initialised zeros, which moves the raw size)
+        bogus -= {b for r in self.sv.regions for b in r[:2]}
         # Rule 2: no copy of a vftable ends inside the original's run, wherever a unit names a slot or declares a
         # shorter array (TrapEntry's 2 slots at 0x0104e3e8 were cut after the first by a 4-byte stub's end); only the
         # start of another vftable ends one
@@ -698,7 +716,7 @@ class Globals(Generator):
         if isl['kind'] == 'text' and self.linker.level >= 4:   # DirectInput's tables: keyed and aligned as code is
             return isl['start'], self.linker.code_alignment(isl['start']) or 16
         key = getattr(self.linker, 'data_island_keys', {}).get(isl['start'])
-        if key and isl['kind'] == 'rdata':
+        if key and isl['kind'] in ('rdata', 'data', 'bss'):     # (stage 3d: the writable islands too)
             return isl['start'], key[1]
         return super().island_frame(isl)
 
@@ -4676,6 +4694,45 @@ class Linker:
             and bool(sec.data) and not sec.name.startswith(('.CRT$', '.tls', '.idata', '.rtc$', '.debug', '.drectve',
                                                              '.rdata$T'))
 
+    # -- the writable data keys (milestone 3, stage 3d) ---------------------------------------------------------------
+    # The original's .data image section holds its initialised data up to the end of its raw data, 'D' (every .data
+    # group: the objects' contributions, then the libraries'), and its uninitialised data after it, 'B' (every .bss
+    # group, then link.exe's own allocation of the COMMON variables). link.exe lays every .data group before every .bss
+    # group, so a writable piece is keyed with the prefix of the part the original has it in: a piece of the other kind
+    # there would sort among the wrong part's keys and move the boundary, which is the raw size. (Kept apart from
+    # data_groups: rule 6 reads a read-only piece at an address outside .rdata's groups as one at a writable address.)
+    WRITABLE_PREFIX = {'D': '.data$G', 'B': '.bss$G'}
+
+    def writable_groups(self):
+        """[(start, end, group)] of the original's .data image section: its initialised part 'D', to the end of its raw
+        data (the file holds nothing past it), and its uninitialised part 'B', to its virtual size."""
+        if getattr(self, '_writable_groups', None) is None:
+            img = self.prog.img
+            s = next(x for x in img.sections if x['name'] == '.data')
+            lo = img.base + s['rva']
+            raw = lo + min(s['rawsize'], s['vsize'])
+            self._writable_groups = [(lo, raw, 'D'), (raw, lo + s['vsize'], 'B')]
+        return self._writable_groups
+
+    def writable_group(self, a):
+        for lo, hi, g in self.writable_groups():
+            if lo <= a < hi:
+                return g
+        return None
+
+    @staticmethod
+    def writable_data(sec):
+        """A section of writable data the image's .data takes, initialised or not: not code, not a TLS, CRT or import
+        table piece (link.exe's own groups), not CONST (an image section of its own)."""
+        f = sec.flags
+        return bool(f & SCN_MEM_WRITE) and not f & (coff_lib.IMAGE_SCN_CNT_CODE | SKIP_SECTION) and \
+            bool(f & (coff_lib.IMAGE_SCN_CNT_INITIALIZED_DATA | coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA)) and \
+            not sec.name.startswith(('.tls', '.CRT$', '.idata', '.debug', '.drectve', 'CONST', '.rtc$'))
+
+    @staticmethod
+    def is_bss(sec):
+        return bool(sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA)
+
     def data_items(self, obj, sec):
         """[(start, end, original address)] of a read-only section's verified items, sorted: link.py's places (a
         vftable to the end of the original's run) and its kept literals (each to its extent, literal_bytes). An item
@@ -4783,6 +4840,71 @@ class Linker:
                 shapes[(oid, secn)] = [(0, len(sec.data), base)]
                 stats['runtime members\' pieces: %s' % ('a COMDAT an object defines too (objects first)' if shared
                                                         else 'the runtime\'s own item (first)')] += 1
+        # (stage 3d: the writable data, .data and .bss. The runtime's own variable first, a member's section at the base
+        # the placed code's pointers give (member_writable_bases), unless a COMDAT an object defines too (objects first,
+        # as for read-only data); then an object's verified piece (writable_rows); else globals.obj's storage, the
+        # debt rule "writable variables get the original's layout" (plan_layout's moves stay as they are). A piece where
+        # the original's item is of the other kind (initialised against .bss), or read-only, gives way to the storage
+        # there, as rule 6 does for read-only pieces at writable addresses)
+        self.writable_keys = writable = set()
+        object_names = getattr(self, '_object_def_names', None)
+        self.object_writable, owstats = self.object_writable_bases(shapes)
+        stats.update(owstats)
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or not self.writable_data(sec) or not len(sec.data):
+                    continue
+                key = (obj.oid, sec.index)
+                if key not in cache:
+                    cache[key] = self.writable_rows(obj, sec)
+                rows = cache[key]
+                if rows is None and key in self.object_writable:
+                    # (no verified place: the object's own verified pieces point at it, or its bytes stand once in the
+                    # original's initialised data, object_writable_bases)
+                    rows = [(0, len(sec.data), self.object_writable[key])]
+                if rows is None:
+                    stats['writable: sections with no verified item'] += 1
+                    continue
+                shapes[key] = rows
+                writable.add(key)
+                several = sec.is_comdat and sum(1 for r in rows if r[2] is not None) > 1
+                want = 'B' if self.is_bss(sec) else 'D'
+                refused = getattr(self, 'bss_refused', {}).get(key)
+                for lo, hi, a in rows:
+                    if a is None:
+                        continue
+                    g = self.writable_group(a)
+                    if refused:
+                        copies.append((obj, sec.index, lo, hi, a, (a, None), 'size'))
+                        stats['writable: .bss pieces not of the original\'s size (%s): globals.obj owns'
+                              % refused.split(' at ')[0].split(' (')[0]] += 1
+                    elif several:
+                        copies.append((obj, sec.index, lo, hi, a, (a, None), 'several places'))
+                        stats['writable: pieces of a COMDAT holding items of several places: globals.obj owns'] += 1
+                    elif g is None or self.writable_group(a + max(hi - lo, 1) - 1) != g:
+                        copies.append((obj, sec.index, lo, hi, a, (a, None), 'read-only'))
+                        stats['writable: pieces at a read-only original address: globals.obj owns (rule 6)'] += 1
+                    elif g != want:
+                        copies.append((obj, sec.index, lo, hi, a, (a, None), 'the other kind'))
+                        stats['writable: pieces of the other kind than the original\'s part (%s in %s): '
+                              'globals.obj owns' % (want, g)] += 1
+                    else:
+                        pieces.append((a, a + hi - lo, 1, not sec.is_comdat, obj.oid, obj, sec.index, lo, hi))
+        for (oid, secn), base in sorted((getattr(self, 'member_writable', None) or {}).items()):
+            obj = self.objs_by_oid[oid]
+            sec = obj.coff.sections[secn]
+            if secn in obj.remove or not self.writable_data(sec) or not len(sec.data):
+                continue
+            if object_names is None:
+                object_names = self._object_def_names = {s.name for o in self.objs for s in o.coff.symbols.values()
+                                                         if s.storage == 2 and s.section > 0}
+            shared = sec.is_comdat and any(s.storage == 2 and s.name in object_names for s in sec.symbols)
+            pieces.append((base, base + len(sec.data), 2 if shared else 0, not sec.is_comdat, oid, obj, secn, 0,
+                           len(sec.data)))
+            shapes[(oid, secn)] = [(0, len(sec.data), base)]
+            writable.add((oid, secn))
+            stats['writable: runtime members\' pieces: %s' % ('a COMDAT an object defines too (objects first)' if shared
+                                                              else 'the runtime\'s own variable (first)')] += 1
         # (the extent rule's runs end where another piece starts inside them: no other owner there)
         if runs:
             starts = sorted(p[0] for p in pieces)
@@ -4830,15 +4952,61 @@ class Linker:
             shape = ('removed (a copy)' if not live else 'whole' if len(rows) == 1 else
                      'trimmed' if len(live) == 1 and len(rows) <= 3 and (len(rows) == 1 or rows[0][2] is None or
                                                                           rows[-1][2] is None) else 'split')
-            stats['sections: %s' % shape] += 1
+            stats['%ssections: %s' % ('writable: ' if key in writable else '', shape)] += 1
         return owned, shapes, copies, stats
 
-    def section_rows(self, obj, sec):
+    def writable_rows(self, obj, sec):
+        """Stage 3d, section_rows for a kept writable section of an object: [(lo, hi, original address or None)], or
+        None when it has no verified item. Initialised data takes section_rows' rule: the items at one base whose bytes
+        over their span are the original's make one piece, else one piece per item. Uninitialised data has no bytes for
+        that rule (piece_matches takes any place of .bss), so its size decides: its items at one base, no item of the
+        original inside it but its own (globals.obj's boundaries: a name, a placement, a part's end), and its end where
+        the original's next item starts, or before it by alignment only (less than 16 bytes); else its items give way to
+        globals.obj's storage there (the debt rule): self.bss_refused says why, and data_shapes makes them copies."""
+        # (only the items a live definition starts: plan_layout made most of the objects' writable variables references
+        # to globals.obj's storage, the debt rule, and their places must not take the address back)
+        live = {s.value for s in sec.symbols if s.storage in (2, 3) and s.index not in obj.undefine and
+                s.name != sec.name}
+        items = [it for it in self.data_items(obj, sec) if it[0] in live]
+        if not items:
+            return None
+        if not self.is_bss(sec):
+            return self.section_rows(obj, sec, items)
+        n = len(sec.data)
+        refused = self.__dict__.setdefault('bss_refused', {})
+        bases = {a - s for s, e, a in items}
+        if len(bases) != 1:
+            refused[(obj.oid, sec.index)] = 'several places'
+            rows, at = [], 0
+            for s, e, a in items:
+                if s > at:
+                    rows.append((at, s, None))
+                rows.append((s, e, a))
+                at = e
+            return rows + ([(at, n, None)] if at < n else [])
+        base = next(iter(bases))
+        own = {a for s, e, a in items}
+        bounds = self.generator.bounds
+        i = bisect.bisect_right(bounds, base)
+        inner = []
+        while i < len(bounds) and bounds[i] < base + n:
+            if bounds[i] not in own:
+                inner.append(bounds[i])
+            i += 1
+        nxt = bounds[i] if i < len(bounds) else base + n
+        if inner:
+            refused[(obj.oid, sec.index)] = 'an item of the original inside it at %s' % hx(inner[0])
+        elif nxt - (base + n) >= 16:
+            refused[(obj.oid, sec.index)] = 'shorter than the original\'s item (the next starts at %s)' % hx(nxt)
+        return [(0, n, base)]
+
+    def section_rows(self, obj, sec, items=None):
         """[(lo, hi, original address or None)] covering a read-only data section: one live row for its items' span
         where their bytes there are the original's (trimmed of what is not), else one row per item and dead rows
-        between them (data_shapes); None when the section has no verified item."""
+        between them (data_shapes); None when the section has no verified item. (Stage 3d: a writable section's
+        items given, writable_rows.)"""
         n = len(sec.data)
-        items = self.data_items(obj, sec)
+        items = self.data_items(obj, sec) if items is None else items
         if not items:
             return None
         bases = {a - s for s, e, a in items}
@@ -5376,6 +5544,397 @@ class Linker:
                 break
         return out
 
+    def member_writable_bases(self):
+        """Stage 3d: ({(oid, section): original address} of the runtime members' kept writable data, .data and .bss;
+        {COMMON name: original address}; counts). A member's writable section stands where the original's pointers put
+        it. Every DIR32 relocation of a placed member section (its code at the inventory's places, its read-only data at
+        member_owner_bases', its initialised data at plan_runtime_members' verified places) that names a symbol of a
+        kept writable section of a member votes for that section's base: the image's dword at the site, less the field
+        and the symbol's value. So does a relocation at a verified site of the objects' kept sections that names it
+        (unless the objects' side defines the name: theirs is the one link.exe takes), and the inventory's place of a
+        runtime name (A1.3's lib_data: where the original's runtime code reads it). A placed writable section votes in
+        its turn (data pointing at data). A base stands when every vote agrees and the section lies in the part of the
+        original's .data of its kind ('D' initialised, 'B' not), and for initialised data when its bytes are the
+        original's there, relocated fields aside. For .bss no bytes can say more, but the section is the one the
+        original linked (the same member of your SP1 libraries), so its layout is the original's. An initialised
+        section no pointer places stands where its bytes are the only match in the original's initialised data (as
+        3c1's unique matches of read-only data). A COMMON variable (an undefined external with a size, which link.exe
+        allocates after every .bss contribution) has no section: its votes give its own address."""
+        stats = collections.Counter()
+        prog, sv = self.prog, self.sv
+        objects_define = getattr(self, 'objects_define', set())
+        defs, common = {}, {}
+        for obj in self.members:
+            for s in obj.coff.symbols.values():
+                if s.storage != 2 or s.index in obj.rename:
+                    continue
+                if s.section > 0 and s.section not in obj.remove:
+                    defs.setdefault(s.name, (obj, s.section, s.value))
+                elif s.section == 0 and s.value:
+                    common[s.name] = max(common.get(s.name, 0), s.value)
+        # (a COMMON declaration of a name a member or the objects' side defines is no COMMON variable: link.exe takes the
+        # definition, _fpinit_.obj's __FPinit and frame.obj's __pDestructExceptionObject in .rdata, _matherr_.obj's
+        # __matherr_flag in .data)
+        common = {n: size for n, size in common.items() if n not in defs and n not in objects_define}
+        votes = collections.defaultdict(collections.Counter)
+        own_votes = collections.defaultdict(collections.Counter)    # (from the section's own member: by symbol)
+        cvotes = collections.defaultdict(collections.Counter)
+        why = collections.defaultdict(collections.Counter)
+        self.member_writable_sites = sites = collections.defaultdict(list)  # node -> [(obj, section, n, base)]
+
+        def vote(obj, secn, n, off, sec, t, source):
+            tsi, delta = obj.target(secn, n)
+            name = obj.name_of(tsi)
+            s = obj.sym(tsi)
+            field = (struct.unpack_from('<I', bytes(sec.data), off)[0] + delta) & 0xffffffff
+            own = False
+            if s is not None and s.section > 0 and obj.storage_of(tsi) in (2, 3) and tsi not in obj.rename:
+                if getattr(obj, 'label', None) is None:
+                    return              # (an object's own definition)
+                tgt, own = (obj, s.section, s.value), True
+            elif name in objects_define:
+                return                  # (the objects' side defines the name: link.exe takes theirs)
+            elif name in common:
+                cvotes[name][(t - field) & 0xffffffff] += 1
+                return
+            else:
+                tgt = defs.get(name)
+            if tgt is None:
+                return
+            tobj, tsecn, value = tgt
+            tsec = tobj.coff.sections[tsecn]
+            if tsecn in tobj.remove or not self.writable_data(tsec):
+                return
+            node = (tobj.oid, tsecn)
+            b = (t - field - value) & 0xffffffff
+            votes[node][b] += 1
+            if own:
+                own_votes[node][b] += 1
+            why[node][source] += 1
+            sites[node].append((obj, secn, n, b, t))
+        seen = set()
+
+        def from_placed(work, source):
+            for node, base in work:
+                if node in seen:
+                    continue
+                seen.add(node)
+                obj = self.objs_by_oid[node[0]]
+                sec = obj.coff.sections[node[1]]
+                if node[1] in obj.remove:
+                    continue
+                gone = obj.drop_rel.get(node[1], ())
+                for n, (off, si, typ) in enumerate(sec.relocs):
+                    if typ != DIR32 or n in gone:
+                        continue
+                    t = prog.u32(base + off)
+                    if t is not None:
+                        vote(obj, node[1], n, off, sec, t, source)
+        from_placed(sorted(self.member_places.items()), 'the placed runtime code')
+        from_placed(sorted(getattr(self, 'member_data_places', {}).items()), 'the placed runtime data')
+        from_placed(sorted((getattr(self, 'member_owner_bases', None) or {}).items()), 'the placed runtime data')
+        names = set(defs) | set(common)
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or sec.index in obj.drop or sec.flags & SKIP_SECTION or \
+                        sec.index not in obj.places:
+                    continue
+                gone = obj.drop_rel.get(sec.index, ())
+                for n, (off, si, typ) in enumerate(sec.relocs):
+                    if typ != DIR32 or n in gone or obj.name_of(obj.target(sec.index, n)[0]) not in names:
+                        continue
+                    p, ok = obj.site(sec.index, off)
+                    if ok and p in prog.site_set:
+                        vote(obj, sec.index, n, off, sec, prog.u32(p), 'a verified site of the objects\' code')
+        for a, size, name, member in sv.lib_data:
+            if not name or name in objects_define:
+                continue
+            if name in common:
+                cvotes[name][a] += 1
+            elif name in defs and self.writable_data(defs[name][0].coff.sections[defs[name][1]]):
+                obj, secn, value = defs[name]
+                votes[(obj.oid, secn)][(a - value) & 0xffffffff] += 1
+                why[(obj.oid, secn)]['the inventory\'s place of the name'] += 1
+
+        def verified(sec, base):
+            image = prog.read(base, len(sec.data))
+            mask = sec.mask()
+            return image is not None and all(mask[i] or sec.data[i] == image[i] for i in range(len(sec.data)))
+        out, refused = {}, {}
+        self.member_writable_rows = rows = collections.defaultdict(list)
+        while True:
+            new = []
+            for node, c in sorted(votes.items()):
+                if node in out or node in refused:
+                    continue
+                obj = self.objs_by_oid[node[0]]
+                sec = obj.coff.sections[node[1]]
+                where = '%s #%d %s (%d bytes)' % (obj.label, node[1], sec.name, len(sec.data))
+                if len(c) != 1 and len(own_votes.get(node, ())) == 1:
+                    # (the section's own member names its symbols, statics included, so its placed code's votes
+                    # stand; another member's reference by name may be a twin's: the original's _Init_cerr, the
+                    # narrow one, is placed as wcerr.obj's byte-identical _Init_wcerr, whose _Ptr_wcout and _Ptr_wcerr
+                    # are iosptrs.obj's _Ptr_cout and _Ptr_cerr by the original's pointers. Such a reference is bound
+                    # by the original's pointer afterwards, bind_writable_sites)
+                    b = next(iter(own_votes[node]))
+                    rows['writable runtime sections placed by their own member\'s votes, others disagreeing'].append(
+                        '%s at %s (%s)' % (where, hx(b), ', '.join('%s x%d' % (hx(x), k) for x, k in c.most_common(4))))
+                    c = collections.Counter({b: c[b]})
+                if len(c) != 1:
+                    refused[node] = 'the pointers disagree'
+                    rows['writable runtime sections the pointers place at two bases'].append(
+                        '%s: %s' % (where, ', '.join('%s x%d' % (hx(b), k) for b, k in c.most_common(4))))
+                    continue
+                b = next(iter(c))
+                want = 'B' if self.is_bss(sec) else 'D'
+                if self.writable_group(b) != want or self.writable_group(b + max(len(sec.data), 1) - 1) != want:
+                    refused[node] = 'the other part of .data'
+                    rows['writable runtime sections placed outside the part of their kind'].append(
+                        '%s at %s (%s)' % (where, hx(b), self.writable_group(b)))
+                    continue
+                if want == 'D' and not verified(sec, b):
+                    refused[node] = 'other bytes'
+                    rows['writable runtime sections whose bytes are not the original\'s at the pointers\' base'].append(
+                        '%s at %s' % (where, hx(b)))
+                    continue
+                out[node] = b
+                new.append((node, b))
+                for source in why[node]:
+                    stats['writable runtime sections placed, by %s' % source] += 1
+            if not new:
+                break
+            from_placed(new, 'the placed runtime data')
+        for node, b in out.items():         # (a later vote of a section placed early: the pointers disagree)
+            if len(votes[node]) != 1 and own_votes.get(node) != collections.Counter({b: own_votes[node][b]}):
+                rows['writable runtime sections the pointers place at two bases'].append(
+                    '%s #%d: %s' % (self.objs_by_oid[node[0]].label, node[1], dict(votes[node])))
+        # (the unique matches of initialised data no pointer places: its bytes stand exactly once in the original's
+        # initialised .data, relocated fields aside; the longest run of unrelocated bytes, 8 or more, is the key)
+        lo, hi = self.writable_groups()[0][:2]
+        blob = bytes(prog.read(lo, hi - lo))
+        for obj in self.members:
+            for sec in obj.coff.sections[1:]:
+                node = (obj.oid, sec.index)
+                if node in out or sec.index in obj.remove or not self.writable_data(sec) or self.is_bss(sec) or \
+                        len(sec.data) < 8:
+                    continue
+                mask = sec.mask()
+                runs, i, n = [], 0, len(sec.data)
+                while i < n:
+                    j = i
+                    while j < n and not mask[j]:
+                        j += 1
+                    if j > i:
+                        runs.append((j - i, i))
+                    i = j + 1
+                if not runs or max(runs)[0] < 8:
+                    continue
+                size, k0 = max(runs)
+                key = bytes(sec.data[k0:k0 + size])
+                hits, at = [], blob.find(key)
+                while at >= 0 and len(hits) < 2:
+                    b = lo + at - k0
+                    if verified(sec, b) and self.writable_group(b + len(sec.data) - 1) == 'D':
+                        hits.append(b)
+                    at = blob.find(key, at + 1)
+                if len(hits) == 1:
+                    out[node] = hits[0]
+                    stats['writable runtime sections placed, by a unique match of their bytes'] += 1
+                    rows['writable runtime sections placed by a unique match of their bytes'].append(
+                        '%s #%d %s (%d bytes) at %s' % (obj.label, sec.index, sec.name, len(sec.data), hx(hits[0])))
+        commons = {}
+        for name, size in sorted(common.items()):
+            c = cvotes.get(name)
+            if not c:
+                rows['COMMON variables no pointer places'].append('%s (%d bytes)' % (name, size))
+                continue
+            if len(c) != 1 or self.writable_group(next(iter(c))) != 'B':
+                rows['COMMON variables placed at two addresses or outside .bss'].append('%s: %s' % (name, dict(c)))
+                continue
+            commons[name] = next(iter(c))
+        stats['COMMON variables of the members'] = len(common)
+        stats['COMMON variables placed by the pointers and the inventory'] = len(commons)
+        stats['writable runtime sections placed'] = len(out)
+        stats['writable runtime sections refused'] = len(refused)
+        self.common_sizes = common
+        return out, commons, stats
+
+    def object_writable_bases(self, shapes):
+        """Stage 3d: (oid, section) -> original address of the objects' kept writable sections no verified place
+        holds, and counts. As for the members' (member_writable_bases): a relocation of the object's own kept piece at a
+        verified site (a verified place, or a read-only piece data_shapes keys at its original address: its bytes the
+        original's over its extent) that names a symbol of the section, a static too, votes for the section's base;
+        every vote must agree, the section lie in the part of .data of its kind, and initialised data hold the
+        original's bytes there. zlib's zutil.obj keeps its error strings in .data and .bss (a /Od C unit: no string
+        pooling), which z_errmsg, keyed in .rdata at its original address, points at. Else an initialised section whose
+        bytes stand exactly once in the original's initialised data stands there (a type descriptor of a runtime class
+        the objects define: its name is the key)."""
+        stats = collections.Counter()
+        prog = self.prog
+        out = {}
+        lo, hi = self.writable_groups()[0][:2]
+        blob = None
+        for obj in self.objs:
+            cand = {sec.index for sec in obj.coff.sections[1:] if sec.index not in obj.remove and
+                    self.writable_data(sec) and len(sec.data) and not obj.places.get(sec.index)}
+            if not cand:
+                continue
+            votes = collections.defaultdict(collections.Counter)
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or sec.index in obj.drop or sec.flags & SKIP_SECTION:
+                    continue
+                live = [(x, y, a) for x, y, a in shapes.get((obj.oid, sec.index)) or () if a is not None]
+                if not live and sec.index not in obj.places:
+                    continue
+                gone = obj.drop_rel.get(sec.index, ())
+                for n, (off, si, typ) in enumerate(sec.relocs):
+                    if typ != DIR32 or n in gone:
+                        continue
+                    tsi, delta = obj.target(sec.index, n)
+                    s = obj.sym(tsi)
+                    if s is None or s.section not in cand or tsi in obj.rename or tsi in obj.undefine:
+                        continue
+                    p = next((a + off - x for x, y, a in live if x <= off and off + 4 <= y), None)
+                    if p is None:
+                        p, ok = obj.site(sec.index, off)
+                        if not ok:
+                            continue
+                    if p not in prog.site_set:
+                        continue
+                    field = (struct.unpack_from('<I', bytes(sec.data), off)[0] + delta) & 0xffffffff
+                    votes[s.section][(prog.u32(p) - field - s.value) & 0xffffffff] += 1
+            for secn in sorted(cand):
+                sec = obj.coff.sections[secn]
+                want = 'B' if self.is_bss(sec) else 'D'
+                c = votes.get(secn)
+                if c:
+                    b = next(iter(c))
+                    if len(c) != 1:
+                        stats['objects\' writable sections their own pointers place at two bases'] += 1
+                        continue
+                    if self.writable_group(b) != want or self.writable_group(b + len(sec.data) - 1) != want:
+                        stats['objects\' writable sections their own pointers place outside the part of their kind'] += 1
+                        continue
+                    if want == 'D' and not self.same_structure(sec, 0, b, len(sec.data)):
+                        stats['objects\' writable sections whose bytes are not the original\'s at their own pointers\' '
+                              'base'] += 1
+                        continue
+                    out[(obj.oid, secn)] = b
+                    stats['objects\' writable sections placed by their own pointers'] += 1
+                    continue
+                if want != 'D' or len(sec.data) < 8:
+                    continue
+                mask = sec.mask()
+                runs, i, n = [], 0, len(sec.data)
+                while i < n:
+                    j = i
+                    while j < n and not mask[j]:
+                        j += 1
+                    if j > i:
+                        runs.append((j - i, i))
+                    i = j + 1
+                if not runs or max(runs)[0] < 8:
+                    continue
+                if blob is None:
+                    blob = bytes(prog.read(lo, hi - lo))
+                size, k0 = max(runs)
+                key = bytes(sec.data[k0:k0 + size])
+                hits, at = [], blob.find(key)
+                while at >= 0 and len(hits) < 2:
+                    b = lo + at - k0
+                    if self.same_structure(sec, 0, b, len(sec.data)) and self.writable_group(b + n - 1) == 'D':
+                        hits.append(b)
+                    at = blob.find(key, at + 1)
+                if len(hits) == 1:
+                    out[(obj.oid, secn)] = hits[0]
+                    stats['objects\' writable sections placed by a unique match of their bytes'] += 1
+        self.object_writable_rows = ['%s #%d %s (%d bytes) at %s' % (self.objs_by_oid[o].rel, s,
+                                                                    self.objs_by_oid[o].coff.sections[s].name,
+                                                                    len(self.objs_by_oid[o].coff.sections[s].data),
+                                                                    hx(b)) for (o, s), b in sorted(out.items())]
+        return out, stats
+
+    def bind_writable_sites(self):
+        """Stage 3d: every relocation that voted for a member's writable section (member_writable_bases) and disagrees
+        with the base it stands at is bound by the original's pointer at its site, to the owner of the original's target
+        (an owned piece, else globals.obj's storage there): wcerr.obj's placed code, which is the original's narrow
+        _Init_cerr by its pointers, reads iosptrs.obj's _Ptr_cout and writes _Ptr_cerr where its names say _Ptr_wcout
+        and _Ptr_wcerr. Counts."""
+        stats = collections.Counter()
+        bases = getattr(self, 'member_writable', None) or {}
+        store = {}
+        for r in self.generator.storage:
+            store.setdefault(int(r['address'], 16), r['name'])
+        for node, rows in sorted(getattr(self, 'member_writable_sites', {}).items()):
+            base = bases.get(node)
+            if base is None:
+                continue
+            for obj, secn, n, b, t in rows:
+                if b == base:
+                    continue
+                c = self.owned_at(t)
+                if c is None or c[0] is None:
+                    name = store.get(t)
+                    if name is None and self.generator.island_containing(t) is not None:
+                        name = store[t] = self.generator.add_storage(t)
+                    c = (name, 0) if name else None
+                if c is None:
+                    stats['writable references disagreeing with their section\'s base: no owner of the original\'s '
+                          'target, left'] += 1
+                    continue
+                field = struct.unpack_from('<I', bytes(obj.coff.sections[secn].data), obj.coff.sections[secn].relocs[n][0])[0]
+                obj.redirect[(secn, n)] = (obj.ext(c[0]), (c[1] - field) & 0xffffffff)
+                stats['writable references bound by the original\'s pointer (another member\'s twin)'] += 1
+                self.member_writable_rows['writable references bound by the original\'s pointer'].append(
+                    '%s #%d reloc %d -> %s %s+%d' % (getattr(obj, 'label', obj.rel), secn, n, hx(t), c[0], c[1]))
+        return stats
+
+    def plan_common(self, commons):
+        """Stage 3d: the runtime's COMMON variables at their original addresses. link.exe allocates a COMMON variable
+        (an undefined external with a size) after every .bss contribution, in an order of its own (the relink's is not
+        the original's), so they stood in plain .bss before every .bss$G key; the original's are the last 4,460 bytes of
+        its .bss. Each one the pointers place becomes globals.obj's storage at its original address (zeros, none of your
+        bytes: not debt) and every member's declaration of it a plain reference (its size 0), so that the storage is its
+        one definition. One that no pointer places and no kept relocation names is no variable of the link: its
+        declarations become unused references too (Obj.orphans takes them away), and its bytes in the original are a
+        hole of .bss, held as zeros like the others. One no pointer places that a kept section names stays COMMON
+        (counted: it would stand in plain .bss). Returns counts."""
+        stats = collections.Counter()
+        used = set(getattr(self, 'objects_refs', set()))
+        for obj in self.members:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or sec.index in obj.drop or sec.flags & SKIP_SECTION:
+                    continue
+                gone = obj.drop_rel.get(sec.index, ())
+                for n in range(len(sec.relocs)):
+                    if n not in gone:
+                        used.add(obj.name_of(obj.target(sec.index, n)[0]))
+        names = set(self.generator_names())
+        for name, a in sorted(commons.items()):
+            if name not in names:
+                self.generator.add_named(name, a)
+            stats['COMMON variables: globals.obj\'s storage at their original address'] += 1
+        kept = set()
+        for obj in self.members:
+            for s in obj.coff.symbols.values():
+                if s.storage != 2 or s.section != 0 or not s.value or s.name not in self.common_sizes:
+                    continue            # (a declaration of a name something defines: link.exe takes the definition)
+                if s.name in commons:
+                    obj.values[s.index] = 0
+                    stats['COMMON declarations made references to globals.obj\'s storage'] += 1
+                elif s.name not in used:
+                    obj.values[s.index] = 0
+                    self.member_writable_rows['COMMON variables no pointer places and nothing kept names: gone'].append(
+                        '%s (%s, %d bytes)' % (s.name, obj.label, s.value))
+                    stats['COMMON declarations of a variable nothing kept names: unused references'] += 1
+                else:
+                    kept.add(s.name)
+        for name in sorted(kept):
+            self.member_writable_rows['COMMON variables a kept section names that no pointer places: left COMMON'].append(
+                '%s (%d bytes)' % (name, self.common_sizes.get(name, 0)))
+        stats['COMMON variables left COMMON (plain .bss)'] = len(kept)
+        return stats
+
     def plan_data_keys(self):
         """Stage 3c1 of docs/milestone3_plan.md: every kept read-only data piece named by its original address with
         the prefix of the group the original has it in (data_groups), and aligned by data_alignment, so that link.exe
@@ -5429,11 +5988,20 @@ class Linker:
         store = {}
         for r in self.generator.storage:
             store.setdefault(int(r['address'], 16), r['name'])
-        writable, several_places = set(), set()
+        writable, several_places, gave_way = set(), set(), {}
         for k, c in enumerate(copies):
             obj, secn, lo, hi, a, own, kind = c
-            if kind not in ('writable', 'several places', 'rtti'):
+            if kind not in ('writable', 'several places', 'rtti', 'read-only', 'the other kind', 'size'):
                 continue
+            if kind in ('read-only', 'the other kind', 'size'):
+                # (stage 3d: a writable piece giving way to the owner of its original address, which may be a piece
+                # an object or the runtime owns there: a constant the decomp declares writable, 9 of them in .rdata,
+                # whose original bytes another unit's literal holds at that address)
+                o = self.owned_piece(a)
+                if o is not None and not (o[3] is obj and o[4] == secn):
+                    copies[k] = (obj, secn, lo, hi, a, (o[0], o[2]), kind)
+                    gave_way[(obj.oid, secn)] = kind
+                    continue
             at, name = a, store.get(a)
             if name is None and self.generator.island_containing(a) is not None:
                 # (an island holds a, but no name stands there: an island a pointer started has none; a storage name
@@ -5442,11 +6010,15 @@ class Linker:
             if name is None:
                 shapes[(obj.oid, secn)] = [(x, y, a if x == lo else b) for x, y, b in shapes[(obj.oid, secn)]]
                 copies[k] = None
-                stats['pieces at a writable original address with no storage of globals.obj there: left'] += 1
+                stats['pieces at a writable original address with no storage of globals.obj there: left' if kind in (
+                    'writable', 'several places', 'rtti') else
+                    'writable: pieces giving way to globals.obj\'s storage (%s) with none there: left' % kind] += 1
                 continue
             copies[k] = (obj, secn, lo, hi, a, (at, name), kind)
             if kind == 'writable':
                 writable.add((obj.oid, secn))
+            elif kind in ('read-only', 'the other kind', 'size'):
+                gave_way[(obj.oid, secn)] = kind       # (stage 3d: a writable piece globals.obj's storage owns)
             else:
                 several_places.add((obj.oid, secn))
         copies = [c for c in copies if c is not None]
@@ -5461,9 +6033,17 @@ class Linker:
                     if len(wb) > 1:
                         stats['writable sections with several original places (stage 3d)'] += 1
                         stats['writable sections with several original places (stage 3d), bytes'] += len(sec.data)
-                if sec.index in obj.remove or not self.readonly_data(sec):
+                # (stage 3d: the writable sections take the same shapes, keyed .data$G or .bss$G by the part of the
+                # original's .data they stand in; an empty one that defines nothing leaves, as it would align its group)
+                rw = self.writable_data(sec)
+                if rw and not len(sec.data) and sec.index not in obj.remove:
+                    if not any(x.storage in (2, 3) for x in sec.symbols):
+                        obj.remove.add(sec.index)
+                        stats['writable: empty sections that define nothing: removed (objects)'] += 1
                     continue
-                kind = self.data_section_kind(obj, sec)
+                if sec.index in obj.remove or not (self.readonly_data(sec) or rw):
+                    continue
+                kind = self.writable_section_kind(obj, sec) if rw else self.data_section_kind(obj, sec)
                 n = len(sec.data)
                 places = obj.places.get(sec.index, ())
                 where = dict(object=obj.rel, section=sec.index, name=sec.name)
@@ -5486,11 +6066,14 @@ class Linker:
                         obj.drop.add(sec.index)
                     note('objects', kind, 'removed: writable in the original (rule 6: globals.obj\'s storage)'
                          if (obj.oid, sec.index) in writable else
+                         'removed: globals.obj\'s storage owns the address (%s)' % gave_way[(obj.oid, sec.index)]
+                         if (obj.oid, sec.index) in gave_way else
                          'removed: items of several places, globals.obj\'s copies own them'
                          if (obj.oid, sec.index) in several_places else 'removed: a copy of what another piece owns',
                          n, **where)
                     continue
-                if any(self.data_group(r[2]) not in self.DATA_PREFIX for i, r in live):
+                if any((self.writable_group(r[2]) is None) if rw else (self.data_group(r[2]) not in self.DATA_PREFIX)
+                       for i, r in live):
                     note('objects', kind, 'outside the groups of keyed data', n, **where)
                     continue
                 own = self.section_alignment(sec)
@@ -5538,17 +6121,26 @@ class Linker:
                 stats['objects: sections %s' % status] += 1
                 if len(where) > 3:      # (the census lists what a trim or split took: trap referents, slot -1)
                     rows.append(dict(provider='objects', kind=kind, status=status, bytes=n, **where))
+        stats.update(self.bind_writable_sites())       # (stage 3d: before the owned pieces' names are defined)
         stats.update(self.rebind_copies(copies))
         stats.update(self.owned_names(owned))
-        # 3. the runtime members' read-only data
+        # 3. the runtime members' read-only data (and since stage 3d their writable data, at member_writable_bases')
         bases = getattr(self, 'member_owner_bases', None) or self.member_data_bases()
+        wbases = getattr(self, 'member_writable', None) or {}
         referenced = None
         for obj in self.members:
             for sec in obj.coff.sections[1:]:
-                if sec.index in obj.remove or not self.readonly_data(sec):
+                rw = self.writable_data(sec)
+                if rw and not len(sec.data) and sec.index not in obj.remove:
+                    if not any(x.storage in (2, 3) for x in sec.symbols):
+                        obj.remove.add(sec.index)
+                        self.member_removed.add((obj.oid, sec.index))
+                        stats['writable: empty sections that define nothing: removed (members)'] += 1
                     continue
-                kind = self.data_section_kind(obj, sec)
-                base = bases.get((obj.oid, sec.index))
+                if sec.index in obj.remove or not (self.readonly_data(sec) or rw):
+                    continue
+                kind = self.writable_section_kind(obj, sec) if rw else self.data_section_kind(obj, sec)
+                base = (wbases if rw else bases).get((obj.oid, sec.index))
                 where = dict(object=obj.label, section=sec.index, name=sec.name,
                              names=sorted(s.name for s in sec.symbols if s.storage == 2)[:3])
                 shape = shapes.get((obj.oid, sec.index))
@@ -5572,30 +6164,57 @@ class Linker:
                                         referenced.add(o.name_of(si))
                     names = {s.name for s in sec.symbols if s.storage == 2}
                     targets = {s.index for s in obj.coff.symbols.values() if s.section == sec.index}
-                    inner = any(si in targets for s2 in obj.coff.sections[1:]
-                                if s2.index != sec.index and s2.index not in obj.remove for off, si, typ in s2.relocs)
+                    if rw:
+                        # (stage 3d: as a live relocation of the member's kept sections sees it, after the bindings:
+                        # wcerr.obj's and wclog.obj's .bss, every reference of their placed code bound to the objects'
+                        # storage at the original's address (stage 3b2's G2), are no one's)
+                        inner = any(obj.target(s2.index, k)[0] in targets for s2 in obj.coff.sections[1:]
+                                    if s2.index != sec.index and s2.index not in obj.remove and s2.index not in obj.drop
+                                    and not s2.flags & SKIP_SECTION and not s2.name.startswith('.debug$')
+                                    for k in range(len(s2.relocs)) if k not in obj.drop_rel.get(s2.index, ()))
+                    else:
+                        inner = any(si in targets for s2 in obj.coff.sections[1:]
+                                    if s2.index != sec.index and s2.index not in obj.remove for off, si, typ in s2.relocs)
                     if not names & referenced and not inner:
                         # (the kept-set rule: no original address and nothing kept reaches it, ios.obj's ?_BADOFF)
                         obj.remove.add(sec.index)
+                        if rw:
+                            self.member_removed.add((obj.oid, sec.index))
                         note('members', kind, 'removed: no original address, nothing refers to it', len(sec.data),
                              **where)
                         continue
                     note('members', kind, 'no original address', len(sec.data), **where)
                     continue
-                group = self.data_group(base)
-                if group not in self.DATA_PREFIX:
-                    note('members', kind, 'outside the groups of keyed data (%s)' % group, len(sec.data), base=hx(base),
-                         **where)
-                    continue
+                if rw:
+                    group = self.writable_group(base)
+                    if group is None:
+                        note('members', kind, 'outside the parts of .data', len(sec.data), base=hx(base), **where)
+                        continue
+                else:
+                    group = self.data_group(base)
+                    if group not in self.DATA_PREFIX:
+                        note('members', kind, 'outside the groups of keyed data (%s)' % group, len(sec.data),
+                             base=hx(base), **where)
+                        continue
                 pieces.append([base, base + len(sec.data), self.section_alignment(sec), 'members', (obj, sec.index),
                                kind])
-        # 4. globals.obj's islands of read-only data (CONST's leaves .rdata: its own image section, as the original's)
+        # 4. globals.obj's islands of read-only data (CONST's leaves .rdata: its own image section, as the original's),
+        # and since stage 3d its writable islands, .data$G and .bss$G, each in the part of .data it stands in
         gl = self.generator
         self.data_island_keys = {}
         for isl in gl.islands:
             if isl['kind'] == 'const':
                 self.data_island_keys[isl['start']] = ('CONST', 16)
                 stats['globals.obj: the CONST island named CONST (its own image section)'] += 1
+                continue
+            if isl['kind'] in ('data', 'bss'):
+                group = self.writable_group(isl['start'])
+                if group is None or self.writable_group(isl['end'] - 1) != group or \
+                        group != ('B' if isl['kind'] == 'bss' else 'D'):
+                    note('globals.obj', 'writable island', 'outside its part of .data (%s)' % group,
+                         isl['end'] - isl['start'], base=hx(isl['start']))
+                    continue
+                pieces.append([isl['start'], isl['end'], 16, 'globals.obj', isl['start'], 'writable island'])
                 continue
             if isl['kind'] != 'rdata':
                 continue
@@ -5606,8 +6225,11 @@ class Linker:
                 continue
             pieces.append([isl['start'], isl['end'], 16, 'globals.obj', isl['start'], 'island'])
         # 5. what keeps link.exe's own place: the end of the CRT tables, the debug directory, the TLS directory, the
-        # CodeView record, the .rtc pointers, the import directory (anchors: the keys around them are aligned to them)
+        # CodeView record, the .rtc pointers, the import directory (anchors: the keys around them are aligned to them);
+        # and (stage 3d) the start of .data, an image section of its own
         anchors = [g for g in groups if g[2] not in self.DATA_PREFIX]
+        dlo = self.writable_groups()[0][0]
+        anchors.append((dlo, dlo, 'the start of .data'))
         # 6. the alignment rule, in the original's order (which link.exe's group order follows: G, the TLS directory,
         # the record, r, .rtc, x); a piece that overlaps the one before it, or comes after a hole, keeps its own
         # alignment as far as its address allows (counted: an extent that is not the original's)
@@ -5631,7 +6253,8 @@ class Linker:
                                      bytes=end - start, after=prev[3], after_kind=prev[5], hole=[prev_end, start]))
                 if al is None:
                     al = max(1, min(own, min(start & -start, 16)))
-                prefix = self.DATA_PREFIX[self.data_group(start)]
+                prefix = self.DATA_PREFIX.get(self.data_group(start)) or \
+                    self.WRITABLE_PREFIX[self.writable_group(start)]
                 key = '%s%08x' % (prefix, start)
                 if provider == 'globals.obj':
                     self.data_island_keys[ref] = (key, al)
@@ -5653,10 +6276,138 @@ class Linker:
         stats['keys that two or more pieces carry'] = sum(
             1 for k, v in collections.Counter(r[3] for r in self.data_key_rows).items() if v > 1)
         holes = [r for r in rows if r['status'] == 'after a hole']
-        self.hole_census(holes, stats)
+        dhi = self.writable_groups()[-1][1]
+        whole = [r for r in holes if dlo <= r['hole'][1] <= dhi]
+        self.hole_census([r for r in holes if r not in whole], stats)
+        for r in whole:         # (stage 3d: a hole of .data is your image's bytes; of .bss, zeros)
+            lo, hi = r['hole']
+            data = self.prog.read(lo, hi - lo) or b''
+            part = self.writable_group(lo)
+            stats['writable holes (%s): %s' % (part, 'zeros' if not data.strip(b'\0') else 'bytes not zero')] += 1
+            stats['writable holes (%s), bytes' % part] += hi - lo
         for r in holes:
             r['hole'] = [hx(x) for x in r['hole']]
         return stats
+
+    def writable_section_kind(self, obj, sec):
+        """What a writable data section holds, for the census (stage 3d): a type descriptor (the objects' .data
+        COMDATs), another COMDAT, or a plain section, initialised or not."""
+        part = '.bss' if self.is_bss(sec) else '.data'
+        if sec.is_comdat and any(s.name.startswith('??_R0') for s in sec.symbols if s.storage == 2):
+            return 'writable: type descriptor (%s COMDAT)' % part
+        return 'writable: %s %s' % (part, 'COMDAT' if sec.is_comdat else 'plain section')
+
+    def writable_census(self):
+        """Stage 3d, gate G1 (the census per group): every kept writable contribution of the objects and the members
+        by the group link.exe lays it in (plain .data or .bss before every key, .data$G, .bss$G, the .tls groups) and
+        by its source, from the planned edits; globals.obj's islands by kind; the unkeyed ones listed. Counts and rows
+        (addresses and names only)."""
+        out = collections.Counter()
+        rows = collections.defaultdict(list)
+        for obj in self.objs + self.members:
+            src = 'members' if getattr(obj, 'label', None) is not None else 'objects'
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or sec.flags & SKIP_SECTION:
+                    continue
+                if not (self.writable_data(sec) or sec.name.startswith('.tls')):
+                    continue
+                n = len(sec.data)
+                if sec.index in obj.splits:
+                    for lo, hi, key, align in obj.splits[sec.index]:
+                        if key is not None:
+                            out['%s %s: sections' % (re.sub(r'[0-9a-f]{8}$', '', key), src)] += 1
+                            out['%s %s: bytes' % (re.sub(r'[0-9a-f]{8}$', '', key), src)] += hi - lo
+                    continue
+                if sec.index in obj.keys:
+                    group = re.sub(r'[0-9a-f]{8}$', '', obj.keys[sec.index][0])
+                else:
+                    group = obj.section_names.get(sec.index, sec.name)
+                    if self.writable_data(sec):
+                        group += ' (plain, before every key)'
+                        names = sorted(s.name for s in sec.symbols if s.storage in (2, 3))
+                        rows['%s %s' % (group, src)].append('%s #%d %s %d bytes %s' % (
+                            getattr(obj, 'label', obj.rel), sec.index, sec.name, n, names[:3]))
+                out['%s %s: sections' % (group, src)] += 1
+                out['%s %s: bytes' % (group, src)] += n
+            if src == 'members':
+                kept = [s for s in obj.coff.symbols.values() if s.storage == 2 and s.section == 0 and
+                        obj.values.get(s.index, s.value) and s.name in getattr(self, 'common_sizes', {})]
+                for s in kept:
+                    out['<common> (link.exe\'s own, plain .bss): names'] += 1
+                    out['<common> (link.exe\'s own, plain .bss): bytes'] += s.value
+                    rows['<common>'].append('%s %s %d bytes' % (obj.label, s.name, s.value))
+        for isl in self.generator.islands:
+            out['globals.obj islands (%s): islands' % isl['kind']] += 1
+            out['globals.obj islands (%s): bytes' % isl['kind']] += isl['end'] - isl['start']
+        ph = getattr(self.generator, 'placeholders', {})
+        out['globals.obj .bss$Gplaceholders: names'] = len(ph)
+        out['globals.obj .bss$Gplaceholders: bytes'] = sum(((size + 15) & ~15) for size in ph.values())
+        return dict(sorted(out.items())), {k: v[:200] for k, v in sorted(rows.items())}
+
+    def runtime_one_storage(self):
+        """Stage 3d, gate G1 (item 4): the runtime's writable variables that go from two storages to one. Before, the
+        members kept their live state in their own sections (plain .data and .bss, at addresses of the link's own) while
+        globals.obj held storage under the decomp's names at the original's addresses, which the objects' code read
+        (a dead copy, Hazards). Each member piece that owns its original address now takes those names (owned_moves:
+        defined in the piece), so the objects' code and the runtime's reach one storage. Rows: the member piece, its
+        address, the names globals.obj stored inside it, and the objects whose kept relocations name them."""
+        moved = collections.defaultdict(list)
+        for name, a in sorted(getattr(self, 'owned_moves', {}).items()):
+            o = self.owned_piece(a)
+            if o is not None and o[3] is not None and getattr(o[3], 'label', None) is not None:
+                moved[o[0]].append((a, name))
+        names = {n for rows in moved.values() for a, n in rows}
+        readers = collections.defaultdict(collections.Counter)
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or sec.index in obj.drop or sec.flags & SKIP_SECTION:
+                    continue
+                gone = obj.drop_rel.get(sec.index, ())
+                for k in range(len(sec.relocs)):
+                    if k not in gone:
+                        name = obj.name_of(obj.target(sec.index, k)[0])
+                        if name in names:
+                            readers[name][os.path.basename(obj.rel)] += 1
+        rows = []
+        for start in sorted(moved):
+            o = self.owned_piece(start)
+            obj, secn = o[3], o[4]
+            rows.append(dict(member='%s #%d %s' % (obj.label, secn, obj.coff.sections[secn].name), start=hx(start),
+                             bytes=o[1] - o[0], kind='.bss' if self.is_bss(obj.coff.sections[secn]) else '.data',
+                             names=[dict(address=hx(a), name=n, read_by=dict(readers[n].most_common(4)),
+                                         references=sum(readers[n].values())) for a, n in moved[start]]))
+        return dict(pieces=len(rows), names=len(names), referenced_names=sum(1 for n in names if readers[n]),
+                    references=sum(sum(c.values()) for c in readers.values())), rows
+
+    def placeholder_census(self):
+        """Stage 3d, gate G1 (item 6): the names of globals.obj's .bss$Gplaceholders (tools/gen_globals.py: names only
+        code the recipe does not place references, with no address; zero storage after all .bss). Each is referenced by
+        a live relocation of a kept section or not, and a referenced one has an original address (the recipe's or the
+        units' maps bind it to one) or not: the decomp's invention. Counts and the names."""
+        names = dict(getattr(self.generator, 'placeholders', {}))
+        used = collections.Counter()
+        for obj in self.objs + self.members:
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.remove or sec.index in obj.drop or sec.flags & SKIP_SECTION:
+                    continue
+                gone = obj.drop_rel.get(sec.index, ())
+                for n in range(len(sec.relocs)):
+                    if n not in gone:
+                        name = obj.name_of(obj.target(sec.index, n)[0])
+                        if name in names:
+                            used[name] += 1
+        known = {}
+        for name in used:
+            at = self.sv.raddr.get(name)
+            if at and len(at) == 1:
+                known[name] = next(iter(at))
+            elif name in self.global_addr:
+                known[name] = self.global_addr[name]
+        return dict(names=len(names), bytes=sum(names.values()), referenced=len(used),
+                    referenced_with_an_original_address=len(known), referenced_without=len(used) - len(known),
+                    unreferenced=len(names) - len(used),
+                    referenced_names={n: dict(references=k, address=hx(known[n]) if n in known else None,
+                                              size=names[n]) for n, k in sorted(used.items())})
 
     def undo_kept_set(self):
         """Give back what plan_kept_set removed and deleted (before deciding again with more roots)."""
@@ -5958,8 +6709,8 @@ SSE_ALIGNED = {0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5c, 0x5d, 0x5e,
                0x52, 0x53, 0x5b}
 SSE_ALIGNED_66 = SSE_ALIGNED | {0x6f, 0x7f, 0xdb, 0xdf, 0xeb, 0xef, 0xfe, 0xfa, 0xd4, 0xfb, 0x66, 0x76, 0x72, 0x73,
                                 0x71, 0x62, 0x6a, 0x6c, 0x6d, 0x61, 0x69, 0x60, 0x68, 0x70}
-KEYED_DATA = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+(\.rdata\$[Gr]|\.xdata\$x)([0-9a-f]{8})\s+'
-                        r'DATA\s*$', re.I)
+KEYED_DATA = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+(\.rdata\$[Gr]|\.xdata\$x|\.data\$G|\.bss\$G|'
+                        r'\.tls\$G)([0-9a-f]{8})\s+DATA\s*$', re.I)
 
 
 def base_relocations(img):
@@ -5987,7 +6738,9 @@ def alignment_references(new, old, mapfile):
     dword there (launch 113: hkRotation::set's movaps at 0x00cb2da9 and 0x00cb2dd6 and xorps at 0x00cb2dea read
     constants of an island keyed with alignment 8 while the layout around it stood off its original addresses, and the
     game faulted at 1.98 s). And every keyed piece of .rdata's groups (.rdata$G, .rdata$r, .xdata$x, by the map's
-    section lines) stands at its original address modulo 16, or at the original address itself."""
+    section lines) stands at its original address modulo 16, or at the original address itself; since stage 3d every
+    keyed piece of .data and .tls too (.data$G, .bss$G, .tls$G: a misaligned SSE store into writable data faults as
+    the load of launch 113 did), each by its own image section."""
     text = next(s for s in old.sections if s['name'] == '.text')
     lo, hi = old.base + text['rva'], old.base + text['rva'] + text['vsize']
 
@@ -6016,23 +6769,26 @@ def alignment_references(new, old, mapfile):
             if t1 % 16:
                 bad.append('0x%08x: the original 0x%08x, the relink 0x%08x' % (s, t0, t1))
             break
-    rdata = next((x for x in new.sections if x['name'] == '.rdata'), None)
-    keyed, off16, at = 0, [], 0
-    if rdata is not None:
-        with open(mapfile, encoding='latin-1') as f:
-            for line in f:
-                m = KEYED_DATA.match(line)
-                if not m or int(m.group(1), 16) != 2:
-                    continue
-                a = int(m.group(5), 16)
-                r = new.base + rdata['rva'] + int(m.group(2), 16)
-                keyed += 1
-                at += r == a
-                if (r - a) % 16:
-                    off16.append('%s%s at 0x%08x' % (m.group(4), m.group(5), r))
+    keyed, off16, at = collections.Counter(), [], collections.Counter()
+    with open(mapfile, encoding='latin-1') as f:
+        for line in f:
+            m = KEYED_DATA.match(line)
+            if not m:
+                continue
+            n = int(m.group(1), 16)
+            if not 0 < n <= len(new.sections):
+                continue
+            sec = new.sections[n - 1]['name']
+            a = int(m.group(5), 16)
+            r = new.base + new.sections[n - 1]['rva'] + int(m.group(2), 16)
+            keyed[sec] += 1
+            at[sec] += r == a
+            if (r - a) % 16:
+                off16.append('%s%s at 0x%08x' % (m.group(4), m.group(5), r))
     return dict(ok=not bad and not off16, sse_operands=sse, sse_misaligned=len(bad), sse_examples=bad[:8],
-                keyed_pieces=keyed, at_the_original_address=at, off_the_original_modulo_16=len(off16),
-                off16_examples=off16[:8])
+                keyed_pieces=sum(keyed.values()), at_the_original_address=sum(at.values()),
+                keyed_pieces_by_section=dict(keyed), at_the_original_address_by_section=dict(at),
+                off_the_original_modulo_16=len(off16), off16_examples=off16[:8])
 
 
 def placeholder_references(img, symbols, placeholders):
@@ -6497,6 +7253,16 @@ def main():
         # G, r and x stands off its original address (zero displacement)
         L.member_owner_bases = L.member_data_bases()
         L.hold_holes = True
+        # 7c. (stage 3d) the runtime members' writable data at the base the placed code's pointers give, owning its
+        # addresses (data_shapes), the COMMON variables at theirs (globals.obj's storage), and every hole of .data and
+        # .bss held, so that the writable data stands at its original addresses too
+        L.member_writable, commons, wstats = L.member_writable_bases()
+        result['writable runtime data (stage 3d)'] = dict(wstats)
+        result['COMMON variables (stage 3d)'] = dict(L.plan_common(commons))
+        result['writable runtime data (stage 3d)']['rows'] = {k: v[:300] for k, v in
+                                                             sorted(L.member_writable_rows.items())}
+        L.log('writable runtime data: %s; COMMON: %s' % (dict(wstats), result['COMMON variables (stage 3d)']))
+        L.hold_writable_holes = True
         code_added = False
         for again in range(1, 6):
             gl.code_targets = {}
@@ -6525,6 +7291,18 @@ def main():
         L.code_obj_path = os.path.join(out_dir, 'code.obj')
         result['data keys'] = dict(L.plan_data_keys())
         L.log('data keys: %s' % result['data keys'])
+        # (stage 3d, gate G1: the writable contributions by group and source, and the placeholders' two counts)
+        result['writable census (stage 3d)'], writable_rows = L.writable_census()
+        result['placeholders (stage 3d)'] = L.placeholder_census()
+        result['runtime variables at one storage (stage 3d)'], one_storage_rows = L.runtime_one_storage()
+        holes = collections.Counter()
+        for s, e, why, nonzero in getattr(gl, 'hole_spans', []):
+            holes['%s, %s: holes' % (why, 'bytes not zero' if nonzero else 'zeros')] += 1
+            holes['%s, %s: bytes' % (why, 'bytes not zero' if nonzero else 'zeros')] += e - s
+        result['writable holes held (stage 3d)'] = dict(sorted(holes.items()))
+        L.log('writable census: %s' % result['writable census (stage 3d)'])
+        L.log('placeholders: %s' % {k: v for k, v in result['placeholders (stage 3d)'].items()
+                                    if k != 'referenced_names'})
         # the trap (.rdata$Gfnvtrap since stage 3b2): once the extents rule took every slot past the end of an original
         # item, nothing points at it, and code.obj is written again without it (stage 3c1)
         result['data keys']['trap referents left'] = L.trap_referents()
@@ -6556,9 +7334,18 @@ def main():
                                 'key and alignment, and the census of what is not keyed (stage 3c1), for '
                                 'tools/layout_diff.py. Addresses and names only; gitignored.',
                            groups=[dict(start=hx(lo), end=hx(hi), group=g) for lo, hi, g in L.data_groups()],
+                           writable_groups=[dict(start=hx(lo), end=hx(hi), group=g) for lo, hi, g in
+                                            L.writable_groups()],
                            keys=[dict(start=hx(s), end=hx(e), align=al, key=k, provider=p, kind=kd, what=w)
                                  for s, e, al, k, p, kd, w in L.data_key_rows],
                            census=L.data_rows, absolute_storage=getattr(L, 'absolute_storage', []),
+                           writable_census=result['writable census (stage 3d)'], writable_unkeyed=writable_rows,
+                           writable_runtime=result['writable runtime data (stage 3d)'],
+                           runtime_one_storage=one_storage_rows,
+                           object_writable=getattr(L, 'object_writable_rows', []),
+                           writable_holes=[[hx(s), hx(e), why, nonzero] for s, e, why, nonzero in
+                                           getattr(gl, 'hole_spans', [])],
+                           placeholders=result['placeholders (stage 3d)'],
                            stats=result['data keys']), f, indent=0)
         with open(os.path.join(ROOT, 'tools', 'out', 'link_keys.json'), 'w', encoding='utf-8') as f:
             json.dump(dict(note='tools/link.py: every kept code section of the objects by its key (.text$<original '

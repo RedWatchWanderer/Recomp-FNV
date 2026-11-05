@@ -28,6 +28,10 @@ What it measures (one key of the JSON each):
   islands      code.obj's islands (their _fnv_code_<address> exports) at their original addresses
   runtime      the runtime library members, the original's against the relink's (from the libraries, or linked as
                objects), and each placed section's place
+  writable     (stage 3d) .data by its two parts, the initialised data to the end of its raw data and .bss after it:
+               the keys of each (.data$G, .bss$G) at their original address, runs, breaks, keys of the other part; the
+               unkeyed contributions (plain .data and .bss, the placeholders, link.exe's <common>); the raw and virtual
+               sizes; where .tls and CONST stand. .bss has no bytes: its symbols at their address are the measure
   data         every data symbol with a known original address (globals.obj's names, an object's names through its
                unit's map, _fnv_data_<address>): at the original address by original section, runs, the first break,
                the breaks by provider; and the kept set's data side, symbols by provider with and without an address
@@ -429,7 +433,11 @@ class Layout:
                         masked[f:f + 4] = b'\1\1\1\1'
                     differ = sum(1 for i in range(len(x)) if x[i] != y[i] and not masked[i]) \
                         if c['equal'] < len(x) else 0
-                    c.update(relocated_fields_in_both=len(fields), differing_outside_relocated_fields=differ)
+                    # (stage 3d: the relocated dwords themselves that differ, the data addresses code and data hold;
+                    # 0 in every section once everything stands at its original address)
+                    rdiff = sum(1 for f in fields if x[f:f + 4] != y[f:f + 4]) if c['equal'] < len(x) else 0
+                    c.update(relocated_fields_in_both=len(fields), differing_outside_relocated_fields=differ,
+                             relocated_fields_differing=rdiff)
                     c.update(first_difference=hx(base + c['first_difference']) if c['first_difference'] is not None
                              else None, longest_run_at=hx(base + c['longest_run_at']), from_va=hx(base),
                              of_original_raw=so['rawsize'])
@@ -1145,6 +1153,18 @@ class Layout:
             m.pop('at_original_bytes')
             m['breaks_by_provider'] = self.data_breaks(sized)
             out[sec] = m
+            if sec == '.data':
+                # (stage 3d: by the part of .data the original has the address in; .bss has no bytes, so its symbols at
+                # their original address, with the virtual size, are what says it is in place)
+                so = next(s for s in self.orig.sections if s['name'] == '.data')
+                raw_end = self.orig.base + so['rva'] + min(so['rawsize'], so['vsize'])
+                parts = {}
+                for part, rs in (('D (initialised)', [r for r in one if r[0] < raw_end]),
+                                 ('B (.bss)', [r for r in one if r[0] >= raw_end])):
+                    parts[part] = dict(listed=len(rs), at_original_address=sum(1 for a, va, _, lab in rs if a == va),
+                                       not_at_it=[('%s %s relink %s' % (hx(a), lab, hx(va))) for a, va, _, lab in rs
+                                                  if a != va][:12])
+                out['.data parts'] = parts
         out['symbols_without_a_known_original_address'] = dict(unknown)
         out['kept_data_symbols'] = dict(sorted(kept.items()))
         if self.gmap:
@@ -1330,6 +1350,64 @@ class Layout:
                     longest_runs=[dict(start=hx(r['start']), end=hx(r['end']), keys=r['last'] - r['first'] + 1,
                                        delta=r['delta']) for r in longest])
 
+    # -- the writable data keys (stage 3d on) --------------------------------------------------------------------
+    KEY_WRITABLE = re.compile(r'^(\.data\$G|\.bss\$G)([0-9a-f]{8})$')
+
+    def writable_parts(self):
+        """Stage 3d: the original's .data image section by its two parts, its initialised data 'D' (to the end of its
+        raw data) and its uninitialised data 'B' (.bss, to its virtual size), against the relink: each part's keyed
+        pieces (.data$G<address>, .bss$G<address>: the map's group table) at their original address, their runs and
+        every break by its cause; keys of one part at an address of the other (an initialised piece where the original
+        has .bss, or the reverse: it moves the raw size); the relink's unkeyed contributions to .data (plain .data and
+        .bss before every key, .bss$Gplaceholders after them, link.exe's <common> block) with what the map names in
+        them; the raw and virtual sizes against the original's; and the addresses .tls and CONST stand at. The .bss
+        part has no bytes to compare: data(), '.data parts', counts its symbols at their original address, so that an
+        'equal' of zero fill says nothing it cannot."""
+        o, n = self.orig, self.new
+        so = next((s for s in o.sections if s['name'] == '.data'), None)
+        sn = next((s for s in n.sections if s['name'] == '.data'), None)
+        if so is None or sn is None:
+            return None
+        lo = o.base + so['rva']
+        raw_end, end = lo + min(so['rawsize'], so['vsize']), lo + so['vsize']
+        nlo, nhi = n.base + sn['rva'], n.base + sn['rva'] + sn['vsize']
+        groups = sorted((va, ln, name) for va, ln, name in self.groups if nlo <= va < nhi or (va == nhi and not ln))
+        keys = sorted((int(m.group(2), 16), va, ln, m.group(1)) for va, ln, name in groups
+                      for m in [self.KEY_WRITABLE.match(name)] if m)
+        unkeyed = [(va, ln, name) for va, ln, name in groups if not self.KEY_WRITABLE.match(name)]
+        parts = []
+        for part, plo, phi, prefix in (('D', lo, raw_end, '.data$G'), ('B', raw_end, end, '.bss$G')):
+            ks = [(a, va, ln) for a, va, ln, p in keys if p == prefix]
+            row = dict(part=part, original=[hx(plo), hx(phi)], bytes=phi - plo)
+            row.update(self.data_key_runs(ks, unkeyed))
+            other = [a for a, va, ln in ks if not plo <= a < phi]
+            row.update(keys_of_the_other_part=len(other), keys_of_the_other_part_examples=[hx(a) for a in other[:8]])
+            parts.append(row)
+        contrib = []
+        for va, ln, name in unkeyed:
+            if not ln:
+                continue
+            syms = sorted((v, obj) for nm, v, obj, static, fn in self.syms if va <= v < va + ln and nm not in self.alias_names)
+            by = collections.Counter()
+            for i, (v, obj) in enumerate(syms):
+                by[self.provider('x (%s)' % obj)] += (syms[i + 1][0] if i + 1 < len(syms) else va + ln) - v
+            if syms and syms[0][0] > va:
+                by["(before the first name: link.exe's own or nameless)"] += syms[0][0] - va
+            common = sum(1 for nm, v, obj, static, fn in self.syms if va <= v < va + ln and obj == '<common>')
+            contrib.append(dict(group=name, start=hx(va), bytes=ln, by_provider=dict(by), common_names=common,
+                                first_names=['%s (%s)' % (nm, obj) for nm, v, obj, static, fn in self.syms
+                                             if va <= v < va + ln][:4]))
+
+        def at(name):
+            s = next((x for x in n.sections if x['name'] == name), None)
+            t = next((x for x in o.sections if x['name'] == name), None)
+            return dict(relink=hx(n.base + s['rva']) if s else None, original=hx(o.base + t['rva']) if t else None,
+                        in_place=bool(s and t and s['rva'] == t['rva']))
+        return dict(parts=parts, unkeyed_contributions=contrib,
+                    sizes=dict(raw=[so['rawsize'], sn['rawsize']], virtual=[so['vsize'], sn['vsize']],
+                               raw_equal=so['rawsize'] == sn['rawsize'], virtual_equal=so['vsize'] == sn['vsize']),
+                    tls=at('.tls'), const=at('CONST'))
+
     # -- fill -------------------------------------------------------------------------------------------------------
     def fill(self, pieces):
         merged = []
@@ -1444,7 +1522,8 @@ class Layout:
             functions=self.functions(bounds), eh=self.eh(), code=self.code_attribution(), islands=self.islands_measure(),
             keys=self.keys(pieces),
             runtime=self.runtime(),
-            data=self.data(), data_groups=self.data_groups(), fill=self.fill(pieces), relocations=self.relocations(),
+            data=self.data(), data_groups=self.data_groups(), writable=self.writable_parts(), fill=self.fill(pieces),
+            relocations=self.relocations(),
             imports=self.imports(),
             resources=self.resources(),
             debug=dict(original=debug_directory(self.orig), relink=debug_directory(self.new)),
@@ -1468,8 +1547,9 @@ def summary(r):
             n['va'] if n else '-', n['virtual_size'] if n else '-', n['raw_size'] if n else '-',
             ('%d of %d, prefix %d, longest run %d at %s%s' % (
                 b['equal'], b['compared'], b['prefix'], b['longest_run'], b['longest_run_at'],
-                '; %d differ outside the %d dwords both relocate' % (b['differing_outside_relocated_fields'],
-                                                                     b['relocated_fields_in_both'])
+                '; %d differ outside the %d dwords both relocate (%d of those dwords differ)' % (
+                    b['differing_outside_relocated_fields'], b['relocated_fields_in_both'],
+                    b.get('relocated_fields_differing', 0))
                 if 'differing_outside_relocated_fields' in b else '')) if b else '-'))
     own = ['%s %d of %d bytes equal, virtual size %s, characteristics %s' % (
         s['name'], s['from_its_own_start']['equal'], s['from_its_own_start']['compared'],
@@ -1581,6 +1661,25 @@ def summary(r):
                 if 'bytes_equal_raw' in g else ''))
         lines.append('  unkeyed contributions: %s' % ['%s %d bytes %s' % (c['group'], c['bytes'], c['by_provider'])
                                                     for c in dg['unkeyed_contributions']])
+    wr = r.get('writable')
+    if wr:
+        sz = wr['sizes']
+        lines.append('writable data (stage 3d): .data raw %d [%d], virtual %d [%d]; .tls at %s [%s]%s; CONST at %s [%s]%s'
+                     % (sz['raw'][1], sz['raw'][0], sz['virtual'][1], sz['virtual'][0], wr['tls']['relink'],
+                        wr['tls']['original'], ' (in place)' if wr['tls']['in_place'] else '', wr['const']['relink'],
+                        wr['const']['original'], ' (in place)' if wr['const']['in_place'] else ''))
+        for p in wr['parts']:
+            lines.append('  %s original %s..%s: %d keys, %d at the original address (%d bytes), %d runs, %d breaks %s; '
+                         '%d keys at an address of the other part' % (
+                             p['part'], p['original'][0], p['original'][1], p['keys'], p['at_original_address'],
+                             p['at_original_address_bytes'], p['runs'], p['breaks'], p['breaks_by_cause'],
+                             p['keys_of_the_other_part']))
+        parts = r['data'].get('.data parts') or {}
+        lines.append('  .data symbols by part: %s' % {k: '%d of %d at their original address' % (
+            v['at_original_address'], v['listed']) for k, v in parts.items()})
+        lines.append('  unkeyed contributions: %s' % ['%s %d bytes %s%s' % (
+            c['group'], c['bytes'], c['by_provider'], ', %d <common> names' % c['common_names'] if c['common_names']
+            else '') for c in wr['unkeyed_contributions']])
     fl = r['fill']
     lines.append('fill: %d bytes between pieces of the original .text (inventory INT3 fill %d): %s; %d holes, %d bytes'
                  % (fl['fill_bytes'], fl['inventory_int3_fill'], fl['by_class'], fl['holes'], fl['hole_bytes']))
