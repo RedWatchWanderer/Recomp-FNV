@@ -42,6 +42,14 @@ link.exe sees them (tools/coff_edit.py; the objects in C:/fnv-toolchain/obj are 
                out in the original's order with the original's gaps, shifted by K, the plain .text of the runtime
                before every key (docs/link.md, step 6). One owner per original address, folded EH included; a
                funclet section whose pieces stand apart in the original is split, one section per piece.
+  runtime      Milestone 3, stage 3b2: the original's runtime members (the inventory's 318, and the members the
+               original links for their data only) are extracted from your own SP1 libcmt.lib and libcpmt.lib at
+               link time, each placed section keyed at its original address, under the kept set's rule (what the
+               original's /OPT:REF pruned leaves; a placement given to one member where another holds the same bytes
+               goes to the copy the original's code reaches), every relocation of a placed section bound by the
+               original's pointer at its site (the original's linker read the objects first and folded identical
+               COMDATs), and linked whole from archives of our own named as yours are, before your libraries, which
+               then supply nothing (/VERBOSE counts it). NVAPI's stubs are generated, DirectInput's tables are code.
 
 After the link the executable is checked against the original (headers, imports per DLL, TLS, entry point) and the
 map against the prune; tools/check_inittab.py checks the initialiser tables, tools/launch_probe.py runs it once.
@@ -104,7 +112,12 @@ WINMAIN = '_WinMain@16'
 # (plan_kept_set): link.exe keeps every section it is given and only lays them out.
 LINK_OPTIONS = ['/NOLOGO', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS', '/BASE:0x400000', '/FIXED:NO', '/DYNAMICBASE:NO',
                 '/NXCOMPAT:NO', '/LARGEADDRESSAWARE:NO', '/ENTRY:WinMainCRTStartup', '/SAFESEH:NO', '/INCREMENTAL:NO',
-                '/OPT:NOREF', '/OPT:NOICF', '/RELEASE', '/MANIFEST:NO']
+                '/OPT:NOREF', '/OPT:NOICF', '/RELEASE', '/MANIFEST:NO', '/VERBOSE']
+ENTRY = '_WinMainCRTStartup'
+# Milestone 3, stage 3b2: the original's runtime members (the inventory's library_members) come from your own SP1
+# libraries, extracted at link time (extract_runtime_members), libcpmt's first as the original pulled them
+RUNTIME_MEMBER_LIBS = ('VC/lib/libcpmt.lib', 'VC/lib/libcmt.lib')
+UNNAMED_PLACE = re.compile(r'^\((\S+) #(\d+)\)$')     # the inventory's name of a section that defines no external name
 
 
 def kind_of_section(sec):
@@ -244,8 +257,11 @@ class Obj:
                 used.add(d)
                 if self.storage_of(d) == WEAK_EXTERNAL:
                     work.append(d)
+        # (a runtime member's COMMON variable, an undefined external with a size, is a definition: it stays)
+        common = getattr(self, 'label', None) is not None
         return [s.index for s in self.coff.symbols.values()
-                if s.storage in (2, WEAK_EXTERNAL) and self.section_of(s.index) == 0 and s.index not in used] + \
+                if s.storage in (2, WEAK_EXTERNAL) and self.section_of(s.index) == 0 and s.index not in used
+                and not (common and s.storage == 2 and s.value)] + \
             [i for i in self.new_ext.values() if i not in used]
 
     def add_relocation(self, sec, off, name, field):
@@ -531,6 +547,8 @@ class Globals(Generator):
         read some as plain numbers)."""
         if isl['kind'] == 'tls' and self.linker.tls_island:
             return isl['start'], 1
+        if isl['kind'] == 'text' and self.linker.level >= 4:   # DirectInput's tables: keyed and aligned as code is
+            return isl['start'], self.linker.code_alignment(isl['start']) or 16
         return super().island_frame(isl)
 
     def data_target(self, v):
@@ -799,10 +817,24 @@ class Linker:
             self.duplicate_report.append(dict(name=name, owner='the runtime, as %s' % own, killed=[]))
         stats['literals the runtime holds under another name'] = len(self.literal_to_runtime)
 
+        # Stage 3b2 links the original's members as objects (plan_runtime_members), so a name stays the library's
+        # only where the original's runtime holds its own definition: code the inventory places, or a definition that
+        # is no COMDAT in one of the original's members (link.exe takes a strict definition over any COMDAT). Every
+        # other COMDAT name the objects define keeps the game's copy, as the original's linker, which read the objects
+        # first, kept it: the vftables and throw infos of std::bad_alloc, runtime_error, out_of_range and their kin,
+        # whose members' copies reach library code the original does not hold (stage 3a's four items among them)
+        originals = set()
+        if self.level >= 4:
+            with open(os.path.join(ROOT, 'tools', 'out', 'out_of_scope.json'), encoding='utf-8') as f:
+                originals = {m['member'].lower() for m in json.load(f)['library_members']}
+
         def game_copy(name, ds):
             if not all(o.coff.sections[s.section].is_comdat and o.coff.sections[s.section].comdat_selection not in
                        (1, 5) for o, s in ds) or name in self.game_named:
                 return False
+            if originals and not LITERAL.match(name):
+                return name not in in_image and not any(sel == 0 and m.lower() in originals
+                                                        for m, sel in lib_defs.get(name, ()))
             return bool(LITERAL.match(name)) or (not name.startswith('??_R') and not any(
                 member_names[m] & in_image for m, sel in lib_defs.get(name, ())))
         for name, ds in sorted(groups.items()):
@@ -949,6 +981,11 @@ class Linker:
                 obj.extra_defs.append((name, s.section, s.value, s.type))
             elif mode == 'any' and obj.name_of(si) == name:
                 obj.selection[s.section] = 2
+            elif mode == 'any' and name not in self.defs and self.level >= 4:
+                # (stage 3b2: the members are objects under the kept set, so no copy of the library's competes and
+                # no library is searched for the name: the listed function's second public name, as for "strict",
+                # and every call reaches it directly, where code.obj's "any" thunk had stood in between)
+                obj.extra_defs.append((name, s.section, s.value, s.type))
             elif mode == 'any' and name not in self.defs:
                 self.thunks.append((name, (obj.name_of(si), 0)))
         self.defs = self.definitions()
@@ -1389,10 +1426,16 @@ class Linker:
         library alike, and a game site bound to globals.obj's copy while libcpmt's throw infos used its own made two
         storages of one class (catch then matched by name only). Returns how many."""
         n = 0
+        defined = self.sv.libdefs
+        if self.level >= 4:     # stage 3b2: only a descriptor one of the original's members defines is the runtime's
+            with open(os.path.join(ROOT, 'tools', 'out', 'out_of_scope.json'), encoding='utf-8') as f:
+                originals = {m['member'].lower() for m in json.load(f)['library_members']}
+            defined = {n_ for n_, ds in runtime_definitions(self.args.msvc_root)[0].items()
+                       if any(m.lower() in originals for m, sel in ds)}
         for a in sorted(self.original_descriptors()):
             text = (self.prog.read(a + 8, 160) or b'').split(bytes(1))[0].decode('latin-1')
             name = '??_R0' + text[1:] + '@8'
-            if name in self.sv.libdefs and a not in self.lib_data_at:
+            if name in defined and a not in self.lib_data_at:
                 self.lib_data_at[a] = name
                 self.addr_of_name.setdefault(name, a)
                 n += 1
@@ -1438,6 +1481,8 @@ class Linker:
             return {}
         from out_of_scope import Libraries
         libs = Libraries(self.args.msvc_root, ['VC/lib/libcmt.lib', 'VC/lib/libcpmt.lib'])
+        if self.level >= 4:
+            return self.library_twins_3b2(libs, cands)
         out = {}
         for a, size in cands:
             orig = self.prog.read(a, size)
@@ -1460,6 +1505,48 @@ class Linker:
                 if ok and names:
                     out[a] = names[0]
                     break
+        return out
+
+    def library_twins_3b2(self, libs, cands):
+        """Stage 3b2 keys the runtime's sections, so a twin's address needs a section of its own: one the inventory
+        does not place elsewhere (0x00ece2f0's bytes are also stdexcpt.obj's ??1bad_cast at 0x00ec79ff, and those of
+        thirty other destructors that store a vftable and call ~exception), in one of the original's members, whose
+        relocated code reaches runtime code placed in the original (any member: ~exception is stdexcpt.obj's), and,
+        among those, whose name a section of an original member references (frame.obj's throw info of
+        bad_exception names ??1bad_exception, the twin there)."""
+        sv = self.sv
+        with open(os.path.join(ROOT, 'tools', 'out', 'out_of_scope.json'), encoding='utf-8') as f:
+            originals = {m['member'].lower() for m in json.load(f)['library_members']}
+        placed_ids = {it['section_id'] for s, e, it in sv.scope_items if it['cls'] == 'library'}
+        referenced = set()
+        for rel in ('VC/lib/libcmt.lib', 'VC/lib/libcpmt.lib'):
+            lib = os.path.basename(rel)
+            for member, obj in coff_lib.Archive(os.path.join(self.args.msvc_root, rel)).objects():
+                if '%s(%s)' % (lib, coff_lib.basename(member).lower()) in originals:
+                    referenced |= {obj.symbols[si].name for sec in obj.sections[1:] for off, si, typ in sec.relocs
+                                   if si in obj.symbols and obj.symbols[si].storage == 2}
+        out = {}
+        for a, size in cands:
+            orig = self.prog.read(a, size)
+            found = []
+            for ls in libs.sections:
+                if len(ls.data) != size or not all(ls.data[s:e] == orig[s:e] for s, e in ls.runs):
+                    continue
+                ok = True
+                for off, typ, key, val, addend in ls.relocs:
+                    v = (a + off + 4 + self.prog.s32(a + off)) if typ == REL32 else self.prog.u32(a + off)
+                    v &= 0xffffffff
+                    if typ != REL32 and sv.region(v) in DATA_REGIONS:
+                        continue
+                    item = sv.scope_item(v)
+                    if not item or item[2]['cls'] != 'library':
+                        ok = False
+                        break
+                names = [n for n, v in ls.defs if v == 0]
+                if ok and names and ls.id not in placed_ids and libs.label(ls).lower() in originals:
+                    found.append((names[0] not in referenced, len(found), names[0]))
+            if found:
+                out[a] = min(found)[2]
         return out
 
     def owner_name(self, obj, si, a):
@@ -2803,7 +2890,22 @@ class Linker:
             return True
         if name.startswith('__imp_') and a in self.sv.iat:     # an import the unit binds to another IAT slot:
             return False                                       # the slot's own import (CoInitialize, not
-        return name in self.sv.libdefs or name in self.provided_by_globals   # GetModuleHandleA)
+        if self.level >= 4 and a in self.code_owner and name in self.import_thunk_names():     # GetModuleHandleA)
+            # (stage 3b2: a call by an import's thunk name where the original calls its own thunk function, a listed
+            # one: d3dx9's at 0x00ee6dc8..0x00ee6e4c, libvorbisfile's at 0x00ee81ec..0x00ee81fe; the call goes there,
+            # not to a thunk link.exe would make)
+            return False
+        return name in self.sv.libdefs or name in self.provided_by_globals
+
+    def import_thunk_names(self):
+        """The names of the thunks import libraries define (each code import's undecorated-or-not name), from your
+        SDK's import libraries and the ones link.py makes for the DLLs it has none for."""
+        if getattr(self, '_thunk_names', None) is None:
+            names = {rec.symbol for rec in self.sv.import_records.values() if rec.type == 0}
+            for dll, entries in self.sv.missing_imports().items():
+                names |= {sym for sym, imp in entries}
+            self._thunk_names = names
+        return self._thunk_names
 
     # -- step 3: code from the image, and the initialiser table -------------------------------------------------------
     def recipe_eh_tails(self):
@@ -2829,9 +2931,15 @@ class Linker:
             item = sv.scope_item(a)
             if item and item[0] < a and self.code_piece_owner(a):
                 cuts.append(a)
+        # (stage 3b2: NVAPI's lazily bound stubs generated from their slots, all 358, instead of islands)
+        stubs = {s: (e, int(it['slot'], 16)) for s, e, it in sv.scope_items if it['cls'] == 'third-party'
+                 and 'slot' in it and 'nvapi' in it['provider'].lower()} if self.level >= 4 else None
         self.islands = CodeIslands(sv, lambda v: self.canon(v, code_only=True), self.island_data, self.log,
-                                   extra_items=self.recipe_eh_tails(), align_of=self.code_alignment, cuts=cuts)
+                                   extra_items=self.recipe_eh_tails(), align_of=self.code_alignment, cuts=cuts,
+                                   stubs=stubs)
+        self.islands.trap_in_data = self.level >= 4       # (stage 3b2: the trap leaves .text)
         stats = collections.Counter()
+        stats['NVAPI stubs generated'] = len(stubs or ())
         stats['inventory items cut where a verified piece of an object begins inside'] = len(cuts)
         for obj in self.objs:                           # the objects' own initialiser registrations go
             for sec in obj.coff.sections[1:]:
@@ -3388,11 +3496,18 @@ class Linker:
         islands = set(self.islands.items) if self.islands is not None else set()
         starts, spans = self.original_code_pieces()
         what = {}
+        provided = ('library',) if getattr(self, 'members', None) else ()    # 3b2: the members, keyed in place
+        stubs = getattr(self.islands, 'stubs', {}) if self.islands is not None else {}
+        texts = [(i['start'], i['end']) for i in getattr(self.generator, 'islands', ()) if i['kind'] == 'text']
         for s, e, it in self.sv.scope_items:
-            if it['cls'] in self.STAGE_3B2 and s not in islands:
+            if s in stubs or any(a <= s and e <= b for a, b in texts):     # 3b2: generated stubs, globals.obj's code
+                continue
+            if it['cls'] in self.STAGE_3B2 and s not in islands and it['cls'] not in provided:
                 what[(s, e)] = it['cls'] + ('' if it['cls'] != 'third-party' else ': nvapi'
                                             if 'nvapi' in it['provider'].lower() else ': ' + it['provider'][:20])
         for a, name in self.lib_twin.items():       # listed functions the runtime library owns (library_twins)
+            if provided:
+                break
             size = next(fn['size'] for u in self.units for fn in u['functions'] if int(fn['address'], 16) == a)
             what[(a, a + size)] = 'library twin'
         out = []
@@ -3552,6 +3667,574 @@ class Linker:
         self.key_dups = {k: ['%s #%d' % (o.rel, s) for o, s in v] for k, v in by_key.items() if len(v) > 1}
         self.key_rows.sort()
         return stats
+
+    # -- the runtime's members (milestone 3, stage 3b2) ----------------------------------------------------------------
+    def load_runtime_members(self, rt_dir):
+        """The original's runtime members, extracted from your libraries (extract_runtime_members), as Obj records of
+        their own, numbered after the decomp's objects and kept apart from them: every plan before the kept set treats
+        the runtime as the library it was (its names, its placed code and data), and plan_runtime_members decides
+        the members' own sections afterwards. self.member_places: (oid, section) -> original address, the inventory's
+        702 placements and the 2 listed addresses link.py gives to the library (library_twins)."""
+        with open(os.path.join(ROOT, 'tools', 'out', 'out_of_scope.json'), encoding='utf-8') as f:
+            scope = json.load(f)
+        listing, places, aliases, self.library_members = extract_runtime_members(self.args.msvc_root, scope, rt_dir)
+        self.rt_dir = rt_dir
+        self.members, self.member_places, self.member_twins = [], {}, {}
+        self.member_alias_copies = {}   # (oid, section) placed -> [(oid, section)]: the same bytes in other members
+        first = 1 + max(o.oid for o in self.objs)
+        for i, (label, rel) in enumerate(listing):
+            obj = Obj(first + i, dict(object=rel, unit=None), rt_dir, dict(functions=[], symbols={}))
+            obj.label = label                                   # libcmt.lib(crt0dat.obj)
+            obj.map_name = '%s:%s' % (label.split('.lib(')[0], label.split('(', 1)[1][:-1])    # as the map names it
+            self.members.append(obj)
+        by_label = {o.label: o for o in self.members}
+        for (label, secn), a in places.items():
+            self.member_places[(by_label[label].oid, secn)] = a
+
+        def same_bytes(s1, s2):
+            if s1.name != s2.name or len(s1.data) != len(s2.data):
+                return False
+            m1, m2 = s1.mask(), s2.mask()
+            return m1 == m2 and all(m1[i] or s1.data[i] == s2.data[i] for i in range(len(s1.data)))
+        for (label, secn), others in aliases.items():
+            obj = by_label[label]
+            sec = obj.coff.sections[secn]
+            copies = [(o.oid, s.index) for o in (by_label.get(x) for x in others) if o is not None
+                      for s in o.coff.sections[1:] if s.index and same_bytes(sec, s)]
+            if copies:
+                self.member_alias_copies[(obj.oid, secn)] = copies
+        for a, name in sorted(self.lib_twin.items()):        # the 2 listed functions that are the library's
+            size = next(fn['size'] for u in self.units for fn in u['functions'] if int(fn['address'], 16) == a)
+            hits = [(o, s.section) for o in self.members for s in o.coff.by_name.get(name, ())
+                    if s.section > 0 and s.storage == 2 and s.value == 0 and len(o.coff.sections[s.section].data) == size
+                    and (o.oid, s.section) not in self.member_places]
+            if not hits:
+                raise SystemExit('link.py: the library twin %s at %s is in %d of the original\'s members'
+                                 % (name, hx(a), len(hits)))
+            self.member_places[(hits[0][0].oid, hits[0][1])] = a
+            self.member_twins[a] = '%s %s' % (hits[0][0].label, name)
+        self.objs_by_oid.update({o.oid: o for o in self.members})
+        return dict(members=len(self.members), placements=len(places), twins=len(self.member_twins))
+
+    def member_directives(self):
+        """The /include names of the members' own .drectve sections (link.exe makes each a root)."""
+        inc = set()
+        for obj in self.members:
+            for sec in obj.coff.sections[1:]:
+                if sec.name == '.drectve':
+                    for t in sec.data.decode('latin-1').split():
+                        key, _, value = t.partition(':')
+                        if key.lower() in ('/include', '-include') and value:
+                            inc.add(value)
+        return inc
+
+    def plan_runtime_members(self, aliases, generated):
+        """Stage 3b2: the members' kept set, by the rule of stage 3a: a section with an original address stays, one
+        owner per address, and what kept sections reach; every other section leaves the image (IMAGE_SCN_LNK_REMOVE,
+        its definitions renamed so that it defines nothing, as removed_define_nothing does for the objects). The
+        original's linker pulled these 318 members whole and pruned their unreferenced COMDATs (/OPT:REF: 155 are
+        partial in its image), so the roots are what that link kept regardless: the inventory's placements (the
+        original address of every code section the original holds), every section that is no COMDAT (a linker
+        keeps those whatever references them), the entry point, the members' /include names, and every name the
+        kept sections of the objects, the generated objects and aliases.obj reference that a member defines and
+        nothing on the objects' side does (the objects come first on the line: their definition is the one link.exe
+        takes). A name several members define resolves to the placed section, else to a section that is no COMDAT,
+        else to the first copy on the line. Kept code the inventory does not place is a finding (keyed after every
+        original piece, .text$~); placed code is keyed .text$<address> and aligned by code_alignment. Returns counts;
+        self.member_rows lists the findings."""
+        stats = collections.Counter()
+        self.member_rows = collections.defaultdict(list)
+        members, places = self.members, self.member_places
+        # what the objects' side defines, as link.exe sees it before any member: the kept objects' definitions, the
+        # generated objects' (globals.obj, code.obj) and aliases.obj's weak externals
+        game = {n for n, node in self.definer.items() if node not in self.removed_nodes}
+        gen_defs, gen_refs = set(), set()
+        for p in generated:
+            with open(p, 'rb') as f:
+                g = coff_lib.CoffObject(f.read(), p)
+            for s in g.symbols.values():
+                if s.storage == 2 and s.section != 0:
+                    gen_defs.add(s.name)
+                elif s.storage == 2:
+                    gen_refs.add(s.name)
+        galias = dict(self.object_directives()[0], **self.generator.aliases)
+        member_defs = {s.name for o in members for s in o.coff.symbols.values() if s.storage == 2 and s.section > 0}
+        member_refs = {s.name for o in members for s in o.coff.symbols.values()
+                       if s.storage == 2 and s.section == 0 and not s.value}
+        objects_refs = referenced_names(self) | gen_refs | set(aliases.values()) | set(galias.values()) | \
+            self.object_directives()[1] | {ENTRY}
+        added = self.add_data_only_members(game | gen_defs | member_defs | set(aliases) | set(galias),
+                                           member_refs | objects_refs)
+        stats['data-only members extracted as candidates'] = len(added)
+        mdefs = collections.defaultdict(list)       # name -> [(obj, section)] in line order
+        children = collections.defaultdict(list)
+        for obj in members:
+            for secn, parent in obj.assoc.items():
+                children[(obj.oid, parent)].append(secn)
+            for s in obj.coff.symbols.values():
+                if s.section > 0 and s.storage == 2:
+                    mdefs[s.name].append((obj, s.section))
+
+        def member_definer(name):
+            ds = mdefs.get(name)
+            if not ds:
+                return None
+            placed = [d for d in ds if (d[0].oid, d[1]) in places]
+            if len(placed) > 1:
+                self.member_rows['a name several placed member sections define'].append(
+                    '%s: %s' % (name, ', '.join('%s #%d' % (o.label, s) for o, s in placed)))
+            plain = [d for d in ds if not d[0].coff.sections[d[1]].is_comdat]
+            o, s = (placed or plain or ds)[0]
+            return (o.oid, s)
+
+        conflicts = set()
+
+        def resolve(name, depth=0):
+            """('game', None) when the objects' side defines the name, a member's (oid, section), or None."""
+            node = member_definer(name)
+            if name in game or name in gen_defs:
+                if node is not None and node in places:
+                    conflicts.add(name)
+                return ('game', None)
+            if node is not None:
+                return node
+            for table in (aliases, galias):     # a weak external's default, only where nothing defines the name
+                if name in table and table[name] != name and depth < 4:
+                    return resolve(table[name], depth + 1)
+            return None
+
+        reach, work, parent = set(), [], {}
+        self.member_reach_parent = parent
+
+        def add(node, frm):
+            if node not in reach:
+                reach.add(node)
+                work.append(node)
+                parent[node] = frm
+                obj = self.objs_by_oid[node[0]]
+                # (a placed section's associative sections come only where placed themselves or reached: the original
+                # folded identical EH, so a placed parent's handler is bound to another copy's, and its own leaves)
+                if node not in places:
+                    for ch in children.get(node, ()):
+                        add((node[0], ch), node)
+                if node[1] in obj.assoc:
+                    add((node[0], obj.assoc[node[1]]), node)
+
+        outside = collections.Counter()
+        registrations = collections.Counter()
+        table_drops = set()             # (oid, section, relocation) of initialiser entries deleted
+
+        def follow():
+            while work:
+                oid, secn = work.pop()
+                obj = self.objs_by_oid[oid]
+                table = obj.coff.sections[secn].name.startswith('.CRT$X')
+                for n, (off, si, typ) in enumerate(obj.coff.sections[secn].relocs):
+                    si = obj.target(secn, n)[0]         # (after the binding below)
+                    s = obj.sym(si)
+                    if s is None and si not in getattr(obj, 'ext_name', {}):
+                        continue
+                    if obj.storage_of(si) in (2, WEAK_EXTERNAL):
+                        names = obj.names_reached(si)
+                        targets = [resolve(name) for name in names]
+                    else:
+                        names, targets = [None], [(oid, s.section)] if s.section > 0 else []
+                    if table:
+                        # an initialiser-table entry stays where its initialiser is the original's runtime code (a
+                        # placement); the others' slots hold the recipe's generated initialisers (code.obj's table)
+                        # or are not the original's: the entry is deleted (zero, which _initterm skips)
+                        if not any(t is not None and t[0] != 'game' and t in places for t in targets):
+                            if (oid, secn, n) not in table_drops:
+                                table_drops.add((oid, secn, n))
+                                registrations['entries deleted (the initialiser is no placement)'] += 1
+                            continue
+                        registrations['entries kept'] += 1
+                    for name, t in zip(names, targets):
+                        if t is None:
+                            outside[name] += 1
+                        elif t[0] != 'game':
+                            add(t, (oid, secn))
+        # 1. (a placement the inventory gives one member where others hold the same bytes, qsort.obj's static swap
+        # given to qsort_s.obj: the copy the original's placed code reaches owns it)
+        deferred = {node for node in places if node in self.member_alias_copies}
+        for (oid, secn), a in sorted(places.items()):
+            if (oid, secn) not in deferred:
+                add((oid, secn), 'root: placed at %s' % hx(a))
+        follow()
+        for node in sorted(deferred):
+            reached = [c for c in self.member_alias_copies[node] if c in reach]
+            if node not in reach and len(reached) == 1:
+                places[reached[0]] = a = places.pop(node)
+                self.member_rows['a placement moved to the copy of the same bytes the kept code reaches'].append(
+                    '%s: %s #%d -> %s #%d' % (hx(a), self.objs_by_oid[node[0]].label, node[1],
+                                              self.objs_by_oid[reached[0][0]].label, reached[0][1]))
+                stats['placements moved to the same bytes in another member'] += 1
+        # 2. every relocation of a placed section leads where the original's pointer at its site does: a name that
+        # leads nowhere on the line, to code the original does not hold, or to other code than the original's target
+        # is bound to the owner of that target (canon), as step 2 binds the objects' references
+        self.objects_define = game | gen_defs
+        # (runtime data whose original address the placed code gives, A1.3's lib_data, verified by its bytes there:
+        # its relocations are bound the same way; setlocal.obj's locale table points at ___init_collate, a 3-byte
+        # function the original folded into an identical one placed elsewhere)
+        # (the places come from the relocations themselves: a placed section's pointer into data, read in the image,
+        # gives where that data section stands, and so on from each data section verified there)
+        data_places = {}
+
+        def verified(sec, base):
+            image = self.prog.read(base, len(sec.data))
+            mask = sec.mask()
+            return image is not None and all(mask[i] or sec.data[i] == image[i] for i in range(len(sec.data)))
+        work_places = sorted(places.items())
+        while work_places:
+            (oid, secn), base = work_places.pop()
+            obj = self.objs_by_oid[oid]
+            sec = obj.coff.sections[secn]
+            for off, si, typ in sec.relocs:
+                s = obj.sym(si)
+                if typ != DIR32 or s is None:
+                    continue
+                if s.storage in (2, WEAK_EXTERNAL):
+                    name = obj.names_reached(si)[0]
+                    r = resolve(name)
+                    if r is None or r[0] == 'game':
+                        continue
+                    value = next((x.value for x in self.objs_by_oid[r[0]].coff.by_name.get(name, ())
+                                  if x.section == r[1] and x.storage == 2), None)
+                else:
+                    r, value = ((oid, s.section) if s.section > 0 else None), s.value
+                if r is None or value is None or r in places or r in data_places:
+                    continue
+                rsec = self.objs_by_oid[r[0]].coff.sections[r[1]]
+                if rsec.flags & (coff_lib.IMAGE_SCN_CNT_CODE | coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA) or \
+                        rsec.flags & SKIP_SECTION or not rsec.relocs:
+                    continue
+                t = self.prog.u32(base + off)
+                if t is None:
+                    continue
+                b = (t - struct.unpack_from('<i', bytes(sec.data), off)[0] - value) & 0xffffffff
+                if verified(rsec, b):
+                    data_places[r] = b
+                    work_places.append((r, b))
+        stats['runtime data sections at an address the placed code gives, verified'] = len(data_places)
+        stats.update(self.bind_member_relocations(places, resolve, data_places))
+        for obj in members:             # (the public names given to folded statics resolve like the others)
+            for name, secn, value, typ in obj.extra_defs:
+                mdefs[name].append((obj, secn))
+        # 3. the kept set, from scratch with the final placements and bindings
+        reach.clear()
+        parent.clear()
+        outside.clear()
+        registrations.clear()
+        table_drops.clear()
+        for (oid, secn), a in sorted(places.items()):
+            add((oid, secn), 'root: placed at %s' % hx(a))
+        follow()
+        # a member holding no placement is not one the original linked: none of its sections is kept, the ones that
+        # are no COMDAT included (stati64.obj, wstati64.obj, qsort_s.obj: their only placement was another member's)
+        self.original_members = {self.objs_by_oid[oid].label for oid, secn in places}
+        for obj in members:
+            if obj.label not in self.original_members:
+                if not getattr(obj, 'data_only', False):
+                    self.member_rows['members the original does not have (no placement)'].append(obj.label)
+                continue
+            for sec in obj.coff.sections[1:]:
+                if not sec.is_comdat and not sec.flags & SKIP_SECTION and not sec.name.startswith('.debug$'):
+                    add((obj.oid, sec.index), 'root: no COMDAT')
+        for name in sorted(objects_refs | self.member_directives()):
+            r = resolve(name)
+            if r is None:
+                outside[name] += 1
+            elif r[0] != 'game':
+                add(r, 'root: referenced by the objects\' side, ' + name[:60])
+        follow()
+        # a data-only member (no code: the inventory, which places code, cannot name it) is the original's when
+        # something kept reaches it; then all its sections that are no COMDAT are, as for the others
+        while True:
+            more = [obj for obj in members if getattr(obj, 'data_only', False) and obj.label not in
+                    self.original_members and (any((obj.oid, s.index) in reach for s in obj.coff.sections[1:]) or any(
+                        s.storage == 2 and s.section == -1 and s.name in outside for s in obj.coff.symbols.values()))]
+            if not more:
+                break
+            for obj in more:
+                self.original_members.add(obj.label)
+                first = next(((obj.oid, s.index) for s in obj.coff.sections[1:] if (obj.oid, s.index) in reach), None)
+                self.member_rows['data-only members the original links (no code: not among the inventory\'s)'].append(
+                    '%s, reached from %s' % (obj.label, self.member_path(first) if first else 'an absolute name'))
+                for sec in obj.coff.sections[1:]:
+                    if not sec.is_comdat and not sec.flags & SKIP_SECTION and not sec.name.startswith('.debug$'):
+                        add((obj.oid, sec.index), 'root: no COMDAT (a data-only member)')
+            follow()
+        for oid, secn, n in table_drops:
+            self.objs_by_oid[oid].drop_rel[secn].add(n)
+        stats.update(registrations)
+        self.member_reach_parent = parent
+        # what leaves: every other section; and every debug record (no /DEBUG link reads them, and a record of a
+        # removed function keeps its name in use: libcpmt's .debug$S of ??_Gbad_alloc pulled libcmt's nomemoryh.obj)
+        self.member_removed = set()
+        for obj in members:
+            for sec in obj.coff.sections[1:]:
+                if sec.flags & SKIP_SECTION:
+                    continue
+                node = (obj.oid, sec.index)
+                kind = kind_of_section(sec)
+                if node in reach and not sec.name.startswith('.debug$'):
+                    stats['kept sections (%s%s)' % (kind, ', placed' if node in places else '')] += 1
+                    stats['kept bytes (%s)' % kind] += len(sec.data)
+                    continue
+                obj.remove.add(sec.index)
+                if sec.relocs:
+                    obj.drop.add(sec.index)
+                self.member_removed.add(node)
+                what = 'debug records' if sec.name.startswith('.debug$') else kind
+                stats['removed sections (%s)' % what] += 1
+                stats['removed bytes (%s)' % what] += len(sec.data)
+        # a removed section defines nothing: its definitions are renamed, the member's own references to them follow
+        # the name to the one kept definition (another member's placed copy, the objects' own), weak defaults too
+        for obj in members:
+            dead = {}
+            for secn in obj.remove:
+                for s in obj.coff.sections[secn].symbols:
+                    if s.storage == 2:
+                        dead[s.index] = s.name
+            for si, name in dead.items():
+                obj.rename[si] = '%s$fnvrm%d_%d' % (name, obj.oid, si)
+            stats['definitions in removed sections renamed'] += len(dead)
+            for sec in obj.coff.sections[1:]:
+                if sec.index in obj.drop or sec.index in obj.remove or sec.name.startswith('.debug$'):
+                    continue
+                for n, (off, si, typ) in enumerate(sec.relocs):
+                    if si in dead and (sec.index, n) not in obj.redirect:     # (a binding by address stands)
+                        obj.redirect[(sec.index, n)] = (obj.ext(dead[si]), 0)
+                        stats['references of kept sections moved to the kept definition'] += 1
+            for s in obj.coff.symbols.values():
+                if s.storage == WEAK_EXTERNAL and obj.weak_target(s.index) in dead:
+                    obj.weak_default[s.index] = obj.ext(dead[obj.weak_target(s.index)])
+                    stats['weak externals defaulting to a removed definition, moved'] += 1
+        # the keys: placed code at its original address; kept code the inventory does not place after everything
+        later = 0
+        self.member_key_rows = []
+        for obj in members:
+            for sec in obj.coff.sections[1:]:
+                node = (obj.oid, sec.index)
+                if node not in reach or not sec.flags & coff_lib.IMAGE_SCN_CNT_CODE or not len(sec.data):
+                    continue
+                a = places.get(node)
+                if a is None:
+                    later += 1
+                    obj.keys[sec.index] = ('.text$~r%04d' % later, 16)
+                    self.member_rows['kept code the inventory does not place'].append(
+                        '%s #%d %s %d bytes, reached from %s' % (obj.label, sec.index, sec.name, len(sec.data),
+                                                                 self.member_path(node)))
+                    continue
+                align = self.code_alignment(a) or 16
+                obj.keys[sec.index] = ('.text$%08x' % a, align)
+                stats['keyed: %s' % ('a library twin' if a in self.member_twins else sec.name.split('$')[0] + (
+                    '$' + sec.name.split('$')[1] if '$' in sec.name else ''))] += 1
+                stats['alignment %d' % align] += 1
+                self.member_key_rows.append((a, align, obj.label, sec.index, sec.name, len(sec.data)))
+        missing = sorted(set(places) - reach)
+        for node in missing:        # (a root: never; counted all the same)
+            self.member_rows['placed but not kept'].append('%s #%d' % (self.objs_by_oid[node[0]].label, node[1]))
+        for name in sorted(conflicts):
+            ds = mdefs[name]
+            self.member_rows['names the objects\' side and a placed member section both define'].append(
+                '%s: %s' % (name, ', '.join('%s #%d' % (o.label, s) for o, s in ds if (o.oid, s) in places)))
+        stats['names the objects\' side and a placed member section both define'] = len(conflicts)
+        stats['kept code the inventory does not place'] = later
+        stats['names kept member sections reference that nothing on the line defines'] = len(outside)
+        self.member_outside = outside
+        stats['members with a kept section'] = len({oid for oid, secn in reach})
+        return stats
+
+    def add_data_only_members(self, defined, needed):
+        """The members the original links for their data only: the security cookie, the TLS directory and the CRT
+        tables' bounds, locale and math tables, and members whose code the original's /OPT:REF pruned entirely
+        while a variable of theirs is used (lconv.obj's ___lconv_c, strftime.obj's ___lc_time_c). The inventory,
+        which places code, does not name them, and pulled from your libraries they would come in whole and unkept-
+        set. Every member of both libraries that defines a needed data name nothing else defines (in a data section,
+        or absolute: atlssup.obj's __tls_array), and whose code sections are all COMDATs (so its code can leave),
+        is extracted like the others, marked data_only, followed through what it needs in turn; plan_runtime_members
+        keeps what something kept reaches. Returns the labels added."""
+        index, datas = collections.defaultdict(list), {}
+        have = {o.label for o in self.members}
+        for label, copies in sorted(self.library_members.items()):
+            if label in have or len(copies) != 1:
+                continue
+            try:
+                o = coff_lib.CoffObject(copies[0], label)
+            except ValueError:
+                continue
+            if any(sec.flags & coff_lib.IMAGE_SCN_CNT_CODE and len(sec.data) and not sec.flags & SKIP_SECTION
+                   and not sec.is_comdat for sec in o.sections[1:]):
+                continue
+            defs = [s.name for s in o.symbols.values() if s.storage == 2 and (s.section == -1 or (
+                s.section > 0 and not o.sections[s.section].flags & coff_lib.IMAGE_SCN_CNT_CODE))]
+            for n in defs:
+                index[n].append(label)
+            datas[label] = (o, defs, {s.name for s in o.symbols.values() if s.storage == 2 and s.section == 0})
+        chosen, defined, want = [], set(defined), sorted(set(needed) - set(defined))
+        while want:
+            n = want.pop()
+            labels = index.get(n)
+            if not labels or n in defined:
+                continue
+            label = labels[0]               # (the first in the library's order, as its search would take)
+            o, defs, refs = datas[label]
+            chosen.append(label)
+            defined |= set(defs)
+            want += sorted(refs - defined)
+        first = 1 + max(o.oid for o in self.objs_by_oid.values())
+        for i, label in enumerate(chosen):
+            lib, base = label[:-1].split('(', 1)
+            rel = '%s/%s' % (lib.replace('.lib', ''), base)
+            with open(os.path.join(self.rt_dir, rel), 'wb') as f:
+                f.write(self.library_members[label][0])
+            obj = Obj(first + i, dict(object=rel, unit=None), self.rt_dir, dict(functions=[], symbols={}))
+            obj.label, obj.data_only = label, True
+            obj.map_name = '%s:%s' % (lib.replace('.lib', ''), base)
+            self.members.append(obj)
+            self.objs_by_oid[obj.oid] = obj
+        return chosen
+
+    def bind_member_relocations(self, places, resolve, data_places=None):
+        """Every relocation of a placed member section leads where the original's pointer at its site does (the
+        section's bytes are the original's there, relocated fields aside: the inventory placed it by them). Where the
+        name leads to that target, nothing changes; where it leads nowhere on the line (a name the original resolved
+        to the game's definition under another name: libcpmt's ??_Gbad_alloc is the game's 0x0044d710), to code the
+        original does not hold, or to other code than the original's target, the relocation names the owner of the
+        target instead (canon: a listed function, a placed member, an island), the field holding the owner's offset.
+        Data the members and the objects define by name stays bound by name (its places are stage 3c1's)."""
+        stats = collections.Counter()
+        prog, sv = self.prog, self.sv
+        spans = sorted((a, a + len(self.objs_by_oid[o].coff.sections[s].data), (o, s)) for (o, s), a in places.items())
+        span_starts = [x[0] for x in spans]
+
+        def placed_at(t):
+            i = bisect.bisect_right(span_starts, t) - 1
+            return spans[i][2] if i >= 0 and spans[i][0] <= t < spans[i][1] else None
+
+        def owner_name(node):
+            """A public name at offset 0 of a placed member section; one is added where it has none (a static: the
+            original folded identical COMDATs, so another member's code calls it there)."""
+            o = self.objs_by_oid[node[0]]
+            for x in o.coff.sections[node[1]].symbols:
+                if x.value == 0 and x.storage == 2 and x.index not in o.rename:
+                    return x.name
+            name = '__fnvrt_%08x' % places[node]
+            if not any(d[0] == name for d in o.extra_defs):
+                o.extra_defs.append((name, node[1], 0, 0x20))
+                stats['member sections given a public name (folded statics)'] += 1
+            return name
+
+        def defined(n):
+            """The name will be defined on the line: by the objects' side, code.obj, a member, an import library."""
+            return n in self.objects_define or n in getattr(self.islands, 'defined', ()) or n.startswith('__imp_') \
+                or resolve(n) is not None or n.startswith('__fnvrt_')
+        for (oid, secn), base in sorted(places.items()) + sorted((data_places or {}).items()):
+            obj = self.objs_by_oid[oid]
+            sec = obj.coff.sections[secn]
+            for n, (off, si, typ) in enumerate(sec.relocs):
+                if typ not in (DIR32, REL32) or (secn, n) in obj.redirect:
+                    continue
+                site = base + off
+                field = struct.unpack_from('<i', bytes(sec.data), off)[0]
+                t = ((site + 4 + prog.s32(site)) if typ == REL32 else prog.u32(site))
+                if t is None:
+                    continue
+                t &= 0xffffffff
+                code = sv.region(t) == 'text'
+                s = obj.sym(si)
+                if s.storage in (2, WEAK_EXTERNAL):
+                    names = obj.names_reached(si)
+                    name, r = names[0], resolve(names[0])
+                    if r is None and len(names) > 1:
+                        name, r = names[1], resolve(names[1])
+                else:
+                    name, r = None, ((oid, s.section) if s.section > 0 else None)
+                p2 = placed_at(t) if code else None
+                if r is not None and r[0] != 'game' and r in places:
+                    ro = self.objs_by_oid[r[0]]
+                    value = s.value if name is None else next(
+                        (x.value for x in ro.coff.by_name.get(name, ()) if x.section == r[1] and x.storage == 2), None)
+                    if value is not None and (places[r] + value + field) & 0xffffffff == t:
+                        stats['member relocations: lead to the original\'s target'] += 1
+                        continue
+                    why = 'a placed section, another address'
+                elif p2 is not None:
+                    why = 'the original\'s target is placed runtime code (identical COMDATs folded)'
+                elif r is not None and r[0] == 'game':
+                    if not code:
+                        stats['member relocations: data the objects define, by name'] += 1
+                        continue
+                    c = self.canon(t, code_only=True, dry=True)
+                    if c is not None and c[0] == name and c[1] == field:
+                        stats['member relocations: lead to the original\'s target'] += 1
+                        continue
+                    why = 'the objects\' code under another name'
+                elif r is not None and not code:
+                    # the runtime's own data stays bound by name (its places are stage 3c1's), except read-only data
+                    # the objects' side owns at the original's target: libcpmt's wide filebuf constructor stores the
+                    # game's vftable (0x010a3138, its slots the game's functions), which the members' copies are not
+                    c = self.canon(t, dry=True) if sv.region(t) in ('rdata', 'const') else None
+                    if c is None or c[0] == name or (c[0] not in self.objects_define and c[0] not in
+                                                     getattr(self.islands, 'defined', ())):
+                        stats['member relocations: the runtime\'s own data, by name'] += 1
+                        continue
+                    why = 'read-only data the objects\' side owns at the original\'s target'
+                elif r is not None:
+                    why = 'code the original does not hold'
+                else:
+                    why = 'a name nothing on the line defines'
+                if p2 is not None:
+                    c = (owner_name(p2), t - places[p2])
+                else:
+                    c = self.canon(t, code_only=code, dry=True)
+                if c is not None and c[0] == name and c[1] == field:
+                    # (an import, a COMMON variable or a name the linker defines: the name is the original's target)
+                    stats['member relocations: lead to the original\'s target (a name the link itself provides)'] += 1
+                    continue
+                if c is None or not defined(c[0]):
+                    stats['member relocations left (%s): no owner of the original\'s target' % why] += 1
+                    self.member_rows['relocations of placed sections whose original target has no owner'].append(
+                        '%s #%d +%d %s -> %s (%s)' % (obj.label, secn, off, name or '(static)', hx(t), why))
+                    continue
+                obj.redirect[(secn, n)] = (obj.ext(c[0]), (c[1] - field) & 0xffffffff)
+                stats['member relocations bound by the original\'s pointer (%s)' % why] += 1
+                self.member_rows['member relocations bound by the original\'s pointer'].append(
+                    '%s #%d +%d %s -> %s %s+%d (%s)' % (obj.label, secn, off, name or '(static)', hx(t), c[0], c[1], why))
+        return stats
+
+    def member_path(self, node, limit=40):
+        """How a member section was reached: the chain of sections back to its root, for the findings."""
+        out = []
+        while node is not None and len(out) < limit:
+            frm = self.member_reach_parent.get(node)
+            if isinstance(frm, str) or frm is None:
+                out.append(frm or '?')
+                break
+            obj = self.objs_by_oid[frm[0]]
+            out.append('%s #%d' % (getattr(obj, 'label', obj.rel), frm[1]))
+            node = frm
+        return ' <- '.join(out)
+
+    def member_include(self, obj):
+        """One external name a kept section of the member defines, for /INCLUDE (the member is pulled from our
+        archive whole, as an object would be linked): the placed section's first, else any kept one's."""
+        best = None
+        for s in sorted(obj.coff.symbols.values(), key=lambda s: s.index):
+            if s.storage == 2 and s.section > 0 and s.section not in obj.remove and s.index not in obj.rename:
+                if (obj.oid, s.section) in self.member_places:
+                    return s.name
+                best = best or s.name
+        if best is None:        # (a member that defines only absolute names: atlssup.obj's __tls_array)
+            best = next((s.name for s in obj.coff.symbols.values() if s.storage == 2 and s.section == -1), None)
+        if best is None:        # (only statics kept, xmbtowc.obj's: its placed section takes a public name)
+            placed = sorted((a, secn) for (oid, secn), a in self.member_places.items() if oid == obj.oid)
+            if placed:
+                best = next((d[0] for d in obj.extra_defs if d[1] == placed[0][1]), '__fnvrt_%08x' % placed[0][0])
+                if not any(d[0] == best for d in obj.extra_defs):
+                    obj.extra_defs.append((best, placed[0][1], 0, 0x20))
+        return best
 
     def undo_kept_set(self):
         """Give back what plan_kept_set removed and deleted (before deciding again with more roots)."""
@@ -3938,6 +4621,80 @@ def rva0_references(img, symbols):
                 rel32_to_the_image_base=len(rel), examples=(other + rel)[:8], ok=not other and not rel)
 
 
+def extract_runtime_members(msvc_root, scope, rt_dir):
+    """Milestone 3, stage 3b2: the original's runtime members, the inventory's library_members (303 of libcmt, 15 of
+    libcpmt), copied byte for byte out of your own SP1 libraries into rt_dir/<library>/<member> (your toolchain's
+    code: nothing of it is shipped or committed). Returns ([(label, path relative to rt_dir)] in the inventory's
+    order, {(label, section number): original address}): every library placement of the inventory, found in its
+    member by an external name the section defines, or, for a section that defines none (the inventory names it
+    '(<section name> #<number>)': 98 funclets and initialiser pieces), by its own section number. Each placement's
+    section name and size are the inventory's, or the libraries are not the ones the inventory was made from. A third
+    result, {(label, section number): [labels]}, is the inventory's aliases of a placement: other members that hold a
+    section of the same bytes (plan_runtime_members decides which copy the original's code reaches); a fourth, every
+    member of both libraries by label ({label: [bytes]}), for the data-only members (add_data_only_members)."""
+    found = {}
+    for rel in RUNTIME_MEMBER_LIBS:
+        lib = os.path.basename(rel)
+        ar = coff_lib.Archive(os.path.join(msvc_root, rel))
+        for name, start, size in ar.members:
+            label = '%s(%s)' % (lib, coff_lib.basename(name).lower())
+            found.setdefault(label, []).append(ar.data[start:start + size])
+    members, objs = [], {}
+    if os.path.isdir(rt_dir):
+        shutil.rmtree(rt_dir)
+    for m in scope['library_members']:
+        label = m['member'].lower()
+        copies = found.get(label, [])
+        if len(copies) != 1:
+            raise SystemExit('link.py: %s is %s in your libraries (the inventory needs exactly one)'
+                             % (m['member'], 'missing' if not copies else 'there %d times' % len(copies)))
+        lib, base = label[:-1].split('(', 1)
+        rel = '%s/%s' % (lib.replace('.lib', ''), base)
+        os.makedirs(os.path.join(rt_dir, os.path.dirname(rel)), exist_ok=True)
+        with open(os.path.join(rt_dir, rel), 'wb') as f:
+            f.write(copies[0])
+        members.append((label, rel))
+        objs[label] = coff_lib.CoffObject(copies[0], label)
+    places, aliases = {}, {}
+    for it in scope['items']:
+        if it['cls'] != 'library':
+            continue
+        label = it['provider'].lower()
+        obj = objs.get(label)
+        if obj is None:
+            raise SystemExit('link.py: the inventory places %s, which is not among its library_members' % label)
+        m = UNNAMED_PLACE.match(it['names'][0])
+        if m:
+            secs = {int(m.group(2))}
+        else:
+            secs = {s.section for n in it['names'] for s in obj.by_name.get(n, ()) if s.section > 0 and s.storage == 2}
+        sec = obj.sections[secs.pop()] if len(secs) == 1 else None
+        if sec is None or sec.name != it['section'] or len(sec.data) != int(it['end'], 16) - int(it['start'], 16):
+            raise SystemExit('link.py: the inventory\'s %s %s at %s is not a section of your %s: re-run '
+                             'tools/out_of_scope.py' % (it['section'], it['names'][0], it['start'], label))
+        places[(label, sec.index)] = int(it['start'], 16)
+        if it.get('aliases'):
+            aliases[(label, sec.index)] = [a.lower() for a in it['aliases']]
+    return members, places, aliases, found
+
+
+def library_loads(text):
+    """/VERBOSE:LIB's record of the library search: [(library path, member, the name that pulled it, the object that
+    referenced it)] for every member link.exe loaded from a library, import libraries included."""
+    out, lib, found, ref = [], None, None, None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith('Searching ') and s.endswith(':'):
+            lib = s[len('Searching '):-1]
+        elif s.startswith('Found '):
+            found, ref = s[len('Found '):], None
+        elif s.startswith('Referenced in '):
+            ref = s[len('Referenced in '):]
+        elif s.startswith('Loaded ') and lib:
+            out.append((lib, s[len('Loaded '):], found, ref))
+    return out
+
+
 def write_aliases(pairs, path):
     """aliases.obj: one COFF weak external (search alias) per (name, definition) -- the linker uses the definition only
     where nothing defines the name -- and the absolute symbol ORPHAN unused references are renamed to."""
@@ -4043,6 +4800,10 @@ def main():
         result['duplicates'] = dict(L.plan_duplicates())
         L.log('duplicates: %s' % result['duplicates'])
     L.index_owners()
+    L.members = []
+    if level >= 4:      # 3b2: the original's runtime members from your libraries, as objects of their own
+        result['runtime members'] = L.load_runtime_members(os.path.join(out_dir, 'rt'))
+        L.log('runtime members: %s' % result['runtime members'])
     # 2-3. every relocation bound by address; code from the image and the initialiser table
     if level >= 2:
         result['placement'] = dict(L.place_sections())
@@ -4201,12 +4962,21 @@ def main():
         # 6. the keys: every kept code section named by its original address (milestone 3, stage 3b1)
         result['keys'] = dict(L.plan_keys())
         L.log('keys: %s' % result['keys'])
+        # 7. the runtime's members: their kept set and keys (milestone 3, stage 3b2)
+        result['runtime members kept set'] = dict(L.plan_runtime_members(aliases, generated))
+        L.log('runtime members kept set: %s' % result['runtime members kept set'])
+        for k, rows in sorted(L.member_rows.items()):
+            L.log('  %s: %d, e.g. %s' % (k, len(rows), rows[:3]))
         with open(os.path.join(ROOT, 'tools', 'out', 'link_keys.json'), 'w', encoding='utf-8') as f:
             json.dump(dict(note='tools/link.py: every kept code section of the objects by its key (.text$<original '
                                 'address>) and alignment, and the kept code sections left without one, for '
-                                'tools/layout_diff.py. Addresses and names only; gitignored.',
+                                'tools/layout_diff.py; the runtime members\' keys apart. Addresses and names only; '
+                                'gitignored.',
                            keys=[dict(address=hx(a), align=al, object=rel, section=n, name=nm, bytes=size, kind=k)
                                  for a, al, rel, n, nm, size, k in L.key_rows],
+                           member_keys=[dict(address=hx(a), align=al, member=lab, section=n, name=nm, bytes=size)
+                                        for a, al, lab, n, nm, size in sorted(L.member_key_rows)],
+                           member_findings={k: v[:500] for k, v in sorted(L.member_rows.items())},
                            unkeyed=L.unkeyed_rows, splits=L.split_rows, duplicate_keys=L.key_dups,
                            owner_rebinds=L.owner_rebind_rows()), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
@@ -4223,9 +4993,41 @@ def main():
         else:
             paths.append(obj.path)
     result['edited_objects'] = edited
+    # the runtime's members, edited, in archives of our own named as yours are (the map then names each one
+    # libcmt:<member>, as it named the members link.exe pulled, which every check of the image reads that way), each
+    # member pulled whole by /INCLUDE of a name its kept sections define: every section of the 318 is on the line,
+    # before your libraries, as objects would be (milestone 3, stage 3b2)
+    member_libs, includes = [], []
+    if L.members:
+        by_lib = collections.defaultdict(list)
+        left_out = []
+        for obj in L.members:
+            if obj.label not in L.original_members and not any(
+                    s.index not in obj.remove and not s.flags & SKIP_SECTION for s in obj.coff.sections[1:]):
+                left_out.append(obj.label)      # (every section of it left: none is the original's)
+                continue
+            inc = L.member_include(obj)         # (first: it may give a placed static a public name)
+            if inc is None:
+                raise SystemExit('link.py: %s keeps no section that defines a name (/INCLUDE needs one)' % obj.label)
+            includes.append(inc)
+            p = os.path.join(edit_dir, 'rt', obj.rel)
+            obj.write(p)
+            by_lib[obj.label.split('(')[0]].append(p)
+        for rel in RUNTIME_MEMBER_LIBS:
+            lib = os.path.basename(rel)
+            path = os.path.join(out_dir, 'rt', lib)
+            listing = os.path.join(out_dir, 'rt', lib + '.txt')
+            with open(listing, 'w', encoding='latin-1') as f:
+                f.write('\n'.join('"%s"' % p for p in by_lib[lib]) + '\n')
+            code, text = run_tool('link', ['/LIB', '/NOLOGO', '/OUT:' + path, '@' + listing], listing[:-4] + '.log')
+            if code:
+                raise SystemExit('link.py: lib.exe failed on the runtime members (%s):\n%s' % (lib, text[-800:]))
+            member_libs.append(path)
+        result['runtime member archives'] = {os.path.basename(p): len(by_lib[os.path.basename(p)]) for p in member_libs}
+        result['runtime members with no kept section, left out'] = left_out
     alias_path = write_aliases(sorted(aliases.items()), os.path.join(out_dir, "aliases.obj"))
     result['aliases'] = len(aliases)
-    libs = [os.path.join(args.msvc_root, rel) for rel in RUNTIME_LIBS]
+    libs = member_libs + [os.path.join(args.msvc_root, rel) for rel in RUNTIME_LIBS]
     libs += [os.path.join(args.msvc_root, 'SDK', 'Lib', lib) for lib in sorted({l for l in L.sv.import_libs.values() if l})]
     libs += make_import_libs(L.sv.missing_imports(), os.path.join(out_dir, 'implib'))
     res = os.path.join(out_dir, 'original.res')
@@ -4235,6 +5037,7 @@ def main():
     options = list(LINK_OPTIONS) + ['/OUT:' + os.path.join(out_dir, name), '/MAP:' + os.path.join(out_dir, stem + '.map')]
     if args.pdb:
         options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
+    options += ['/INCLUDE:' + n for n in includes]
     all_inputs = paths + generated + [alias_path, res] + libs
     rsp = os.path.join(out_dir, stem + '.rsp')
     with open(rsp, 'w', encoding='latin-1') as f:
@@ -4274,10 +5077,27 @@ def main():
         unresolved, duplicates, count, codes = parse(text)
         result.update(exit_code=code, link_seconds=round(time.time() - t1), lnk1120=count,
                       unresolved=len(unresolved), lnk2005=len(duplicates), messages=dict(codes))
+        # what link.exe pulled from each library (/VERBOSE:LIB): from your runtime libraries, nothing (stage 3b2)
+        loads = library_loads(text)
+        ours = {os.path.normcase(os.path.abspath(p)) for p in member_libs}
+        runtime_libs = {os.path.normcase(os.path.abspath(os.path.join(args.msvc_root, rel))) for rel in RUNTIME_LIBS}
+        pulled = [(lib, m, f, r) for lib, m, f, r in loads if os.path.normcase(os.path.abspath(lib)) in runtime_libs]
+        result['library members loaded'] = dict(
+            runtime_members_from_our_archives=sum(1 for lib, m, f, r in loads
+                                                  if os.path.normcase(os.path.abspath(lib)) in ours),
+            from_your_runtime_libraries=len(pulled),
+            from_import_libraries=sum(1 for lib, m, f, r in loads
+                                      if os.path.normcase(os.path.abspath(lib)) not in ours | runtime_libs),
+            pulled_from_your_runtime_libraries=['%s by %s (referenced in %s)' % (m, f, r) for lib, m, f, r in pulled])
         exe = os.path.join(out_dir, name)
         if code == 0 and os.path.exists(exe):
-            result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image,
-                                         [L.removed_info[n] for n in sorted(getattr(L, 'removed_nodes', ()))],
+            removed = [L.removed_info[n] for n in sorted(getattr(L, 'removed_nodes', ()))]
+            for oid, secn in sorted(getattr(L, 'member_removed', ())):
+                obj = L.objs_by_oid[oid]
+                sec = obj.coff.sections[secn]
+                removed.append((obj.map_name, sec.name, sorted(obj.name_of(s.index) for s in sec.symbols
+                                                               if s.storage in (2, 3)), kind_of_section(sec)))
+            result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image, removed,
                                          L.tls_names, getattr(L.islands, 'placeholders', ()))
             if not result['checks']['rva0']['ok']:      # a gate: the image must not be run
                 gate_failed = True

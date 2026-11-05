@@ -32,6 +32,10 @@ How a range of the original's code becomes movable:
                them a second time), while the original calls 17,725 game initialisers in one order. Slots before the
                first runtime-library initialiser go to .CRT$XCT, the rest to .CRT$XCV; the runtime's own .CRT$XCU
                contributions (3 libcpmt initialisers) sort between them, and their slots here are left zero.
+  stubs        Generated, not copied (milestone 3, stage 3b2): NVAPI's lazily bound stubs, each `jmp dword ptr [slot]`
+               through its .data slot, written from the slot's address (a fact the inventory reads from the image) like
+               a linker's import thunk, keyed at its original address and aligned 2 as nvapi.lib's are; every stub is
+               written, referenced or not (358), and the stubs' addresses resolve to them, not to islands.
 
 The objects' own .CRT$XC* entries are dropped by link.py (relocations deleted, fields zeroed: the CRT skips nulls).
 """
@@ -66,8 +70,9 @@ class CodeIslands:
     """resolve_code(v) -> (name, addend) when the link provides code at v another way, else None.
     resolve_data(v) -> (name, addend) for a data address (link.py makes one exist), or None (left as a raw dword)."""
 
-    def __init__(self, sv, resolve_code, resolve_data, log=print, extra_items=(), align_of=None, cuts=()):
+    def __init__(self, sv, resolve_code, resolve_data, log=print, extra_items=(), align_of=None, cuts=(), stubs=None):
         self.sv, self.prog, self.log = sv, sv.prog, log
+        self.stubs = dict(stubs or {})  # generated `jmp dword ptr [slot]` stubs: start -> (end, slot address)
         self.resolve_code, self.resolve_data = resolve_code, resolve_data
         self.align_of = align_of    # original address -> alignment (link.py's code_alignment), or None
         # addresses inside an inventory item where an object's verified piece begins that owns the address (the
@@ -103,7 +108,9 @@ class CodeIslands:
         return None
 
     def need(self, a, why):
-        """The name of code at a, from an island; None when no out-of-scope item holds a."""
+        """The name of code at a, from an island or a generated stub; None when no out-of-scope item holds a."""
+        if a in self.stubs:
+            return self.exports.setdefault(a, code_name(a))
         found = self.item_at(a)
         if not found:
             return None
@@ -124,6 +131,7 @@ class CodeIslands:
 
     def close(self):
         """Decode pending items until every branch and pointer out of an island lands on something provided."""
+        self.data_needs.update(slot for end, slot in self.stubs.values())     # (each stub's slot needs a name)
         while self.pending:
             s = self.pending.pop()
             e, it = self.items[s]
@@ -236,12 +244,34 @@ class CodeIslands:
                 continue
             own[name] = w.symbol(name, a - lay[2], lay[3], 0x20, 2)
         if self.trap:
-            number, _ = w.section('.text$fnvtrap', CODE_FLAGS | align_flag(16), bytearray(b'\xcc' * 16), 16)
+            # (milestone 3, stage 3b2: the trap is no code of the original's, so it leaves .text for read-only data,
+            # .rdata$Gfnvtrap, after globals.obj's islands; the fields that point at it are data, slots past the end
+            # of an item the decomp declares longer, and byte-identical code never reads them)
+            if getattr(self, 'trap_in_data', False):
+                number, _ = w.section('.rdata$Gfnvtrap', CRT_FLAGS | align_flag(16), bytearray(b'\xcc' * 16), 16)
+            else:
+                number, _ = w.section('.text$fnvtrap', CODE_FLAGS | align_flag(16), bytearray(b'\xcc' * 16), 16)
             own[self.trap] = w.symbol(self.trap, 0, number, 0x20, 2)
+
+        stub_sections = []
+        for s, (e, slot) in sorted(self.stubs.items()):     # generated: jmp dword ptr [slot], 2-aligned as nvapi.lib's
+            align = max((self.align_of(s) if self.align_of else None) or 2, 2 if s % 2 == 0 else 1)
+            data = bytearray(b'\xff\x25' + bytes(4) + b'\xcc' * (e - s - 6))
+            number, _ = w.section('.text$%08x' % s, CODE_FLAGS | align_flag(align), data, len(data))
+            own[code_name(s)] = w.symbol(code_name(s), 0, number, 0x20, 2)
+            stub_sections.append((s, slot, number, data))
 
         def ref(name):
             return own[name] if name in own else w.external(name)
         self.unresolved = []
+        for s, slot, number, data in stub_sections:
+            target = self.resolve_data(slot)
+            if target is None:
+                self.unresolved.append((hx(s + 2), hx(slot)))
+                continue
+            struct.pack_into('<I', data, 2, target[1] & 0xffffffff)
+            w.reloc(number, 2, ref(target[0]), coff_lib.DIR32)
+            stats['stubs'] += 1
         for s, e, base, number, symindex, data, members in layout:
             for m in members:
                 d = self.decoded[m]
@@ -287,7 +317,7 @@ class CodeIslands:
                     stats['init_entries'] += 1
         # what code.obj defines must not also be one of its own externals (a refused island defines nothing)
         defined = {n for a, n in self.exports.items() if island_of(a) is not None}
-        defined |= ({self.trap} if self.trap else set()) | {n for n, _ in thunks}
+        defined |= ({self.trap} if self.trap else set()) | {n for n, _ in thunks} | {code_name(s) for s in self.stubs}
         for name in list(w.externals):
             if name in defined:
                 raise SystemExit('gen_code: %s is both defined and referenced by code.obj' % name)

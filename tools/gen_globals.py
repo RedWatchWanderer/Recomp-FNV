@@ -51,9 +51,13 @@ from out_of_scope import hx                                                     
 from undefined_symbols import Survey, TOOLCHAIN, IMAGE, DATA_REGIONS, effective_spans    # noqa: E402
 
 ISLAND_ALIGN = 16
-SECTION_PREFIX = {'rdata': '.rdata$G', 'data': '.data$G', 'const': '.rdata$G', 'bss': '.bss$G', 'tls': '.tls$G'}
+# ('text': DirectInput's data formats, dinput8.lib's tables the original holds in its .text, a code contribution keyed
+# at their address like code.obj's islands: milestone 3, stage 3b2)
+SECTION_PREFIX = {'rdata': '.rdata$G', 'data': '.data$G', 'const': '.rdata$G', 'bss': '.bss$G', 'tls': '.tls$G',
+                  'text': '.text$'}
 # IMAGE_SCN_* characteristics per island kind (alignment is added per section)
-SECTION_FLAGS = {'rdata': 0x40000040, 'const': 0x40000040, 'data': 0xC0000040, 'bss': 0xC0000080, 'tls': 0xC0000040}
+SECTION_FLAGS = {'rdata': 0x40000040, 'const': 0x40000040, 'data': 0xC0000040, 'bss': 0xC0000080, 'tls': 0xC0000040,
+                 'text': 0x60000020}
 DRECTVE_FLAGS = 0x00100A00   # LNK_INFO | LNK_REMOVE | ALIGN_1BYTES
 SYM_ABSOLUTE = 0xFFFF        # section number -1
 
@@ -267,7 +271,7 @@ class Generator:
             if k == 'text':
                 for s, e, it in dinput:
                     if s <= a < e:
-                        return 'rdata', e
+                        return 'text', e
                 return None, None
             return (k, None) if k in DATA_REGIONS else (None, None)
 
