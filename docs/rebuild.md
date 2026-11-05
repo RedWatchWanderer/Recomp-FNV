@@ -18,7 +18,7 @@ machine. `[unverified: <where>]` marks a statement taken from that document, or 
 |---|---|
 | Works | The rebuild links with no unresolved symbol. It boots to the main menu, starts a new game in Goodsprings, walks among the town's actors, saves, quits with exit code 0, and loads that save after a relaunch, all without a debugger (launches 42-73 of `docs/link.md`, and the kit trial below); after link rules 1-7 the same
 sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. The kit trial, following this document from a fresh clone, rebuilt the project's current relink byte for byte apart from the link's time stamp, and booted it, played the Goodsprings test, saved, and loaded that save, each run ending with exit code 0 and your files as they were; without Ghidra it rebuilt another relink, which booted, played and saved the same way (section 3, step 6). |
-| Does not work yet | Not byte-identical to your executable yet (milestone 3 in progress): since its stages 3b1 and 3b2 the code stands at its original addresses and `.text` equals the original's outside the relocated pointers, but the data does not yet. One crash while walking in five runs without a debugger (launch 62), not seen in 12 walks since link rules 1 and 2 (section 7). The snapshot's relink wrote extra change records into every save and had seven casts testing the wrong class; link rules 1 and 3 fixed both (section 7). Part of the program still comes from your own executable at link time (the debt, section 1). |
+| Does not work yet | The rebuild is byte-identical to your executable but for the listed differences (milestone 3, done 2026-11-05: section 3, step 7, whose checkpoint comes out equal for both files). Each has its cause: Steam's wrapper (its `.bind` section and signature, its header fields, the bytes 0x40..0x120 it rewrote), Windows' resource updater (its rewrite of SizeOfInitializedData), the link's own stamps (time stamps, checksum, the PDB's GUID and age), and `.reloc`'s size, link.exe's estimate (section 7). So anything that relies on addresses meets the original's layout, but no plugin (NVSE or another) has been run on the relink yet. One crash while walking in five runs without a debugger (launch 62), not seen in 12 walks since link rules 1 and 2 (section 7). The snapshot's relink wrote extra change records into every save and had seven casts testing the wrong class; link rules 1 and 3 fixed both (section 7). Part of the program still comes from your own executable at link time (the debt, section 1). |
 | For whom | Someone with Fallout: New Vegas 1.4.0.525 on Windows who wants the plain game rebuilt from source, to study the engine or to build changes on. Not for playing. Nothing here changes the game yet: spellcasting (Track B) comes later, as patches on top of this. |
 
 ## 1. What you get, and what you do not get
@@ -328,14 +328,41 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    [unverified for the expected values: `docs/link.md`, "Checks of the executable"].
 
    **Checkpoints.** `tools/out/code_islands.json`
-   `75e3d9772bd88a15f7e2d0dae6c0a7bc9cbdbb86aedae0f3dad83a38a3409358`, and the relink itself. link.exe stamps the
-   link's time into the PE header (the COFF header's `TimeDateStamp`, 4 bytes at `e_lfanew + 8`) and `/RELEASE` writes
-   a checksum over the file (the optional header's `CheckSum`, 4 bytes at `e_lfanew + 88`); the command reads
-   `e_lfanew` from the file (`0x120`, the original's, since stage 3e's stub; `0xf0` since stage 3c1b, `0xe0` for the
-   stage 3b2 relink, `0x100` for stage 3a's, `0x108` before it), so today they sit at file offsets `0x128` and `0x178`,
-   as in your image. Since stage 3c1 the link runs `/DEBUG`, and link.exe also writes a new GUID
-   (16 bytes) and age (4) into the CodeView record and a new time stamp (4) into the debug directory each time; the
-   command finds both through the debug directory. Set those 32 bytes to zero and hash the rest:
+   `75e3d9772bd88a15f7e2d0dae6c0a7bc9cbdbb86aedae0f3dad83a38a3409358`, and the relink itself, by its whole-image
+   checkpoint (milestone 3's stage 3f), the same command on the relink and on your plain image:
+
+   ```
+   python tools/layout_diff.py --checkpoint C:/fnv-toolchain/link/FalloutNV_relink.exe C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe
+   ```
+
+   It prints one value per file. **The two must be equal, and equal the project's,
+   `8dcc62789d44e1014036fbd1f08278e1e8977df0a395fd89c87c606512c29490`.** The command hashes each file up to the end of
+   its base relocation directory, with the known differences set to zero, each found through the file's own headers
+   (`docs/link.md`, "Checks of the executable", "Known differences, by file offset"): the bytes 0x40..0x120 and the
+   header fields, section and signature of Steam's wrapper; SizeOfInitializedData, which Windows' resource updater
+   rewrote after the original's link; the link's own time stamps, checksum and PDB GUID and age; `.reloc`'s size,
+   link.exe's estimate. So your plain image gives the same value as a relink that differs from it by those alone, and a
+   hash holds no byte of your game. The end of the base relocation directory is the one offset inside `.reloc` that both files'
+   headers give (`.reloc`'s sizes are themselves known differences). Past it the command requires the rest of
+   `.reloc` to be zeros and the file to reach `.reloc`'s raw end, and refuses otherwise, so every byte of the relink is
+   hashed, zeroed as a listed difference, or checked to be zero. One flipped bit in the code, the PDB path or the
+   relocation directory changes the value (tested on copies in memory).
+
+   When the two values differ, the command prints every run that still differs, by file offset, size and what it is in
+   the first file (a header field, a section). `link.py` prints the same as its last lines after every link and
+   records it in `tools/out/link.json` (`checks`, `checkpoint`): a check, not a gate. The one cause the kit knows for a
+   legitimate mismatch is the import hints (`docs/link.md`, step 9): `link.py` reads them from the export name tables
+   of `steam_api.dll`, `libvorbisfile.dll` and `binkw32.dll` in your game folder and of `d3dx9_38.dll` and
+   `dinput8.dll` in Windows' 32-bit system folder, so other copies of those DLLs (another build of the game, a replaced
+   `steam_api.dll`) give other hints in `.rdata`'s import table, and another value against the same image, as
+   `--hints-without-source` does.
+
+   The stages before 3f were checked with a five-field checkpoint, which hashes the whole relink with the link's own
+   fields zeroed: the header's time stamp and checksum (4 bytes each at `e_lfanew + 8` and `+ 88`, so 0x128 and 0x178
+   since stage 3e's stub put e_lfanew at the original's 0x120: `0xf0` since stage 3c1b, `0xe0` for the stage 3b2 relink,
+   `0x100` for stage 3a's, `0x108` before it), the debug directory's time stamp (4), and the CodeView record's GUID (16)
+   and age (4), both found through the debug directory. `python tools/layout_diff.py --checkpoint-five <relink>` prints
+   it; so does the one-line command step 7 gave until stage 3f:
 
    ```
    python -c "import hashlib,struct,sys; b=bytearray(open(sys.argv[1],'rb').read()); p=struct.unpack_from('<I',b,0x3c)[0]; b[p+8:p+12]=b[p+88:p+92]=bytes(4); S=[struct.unpack_from('<8sIIII',b,p+24+struct.unpack_from('<H',b,p+20)[0]+40*i) for i in range(struct.unpack_from('<H',b,p+6)[0])]; o=lambda r:[x[4]+r-x[2] for x in S if x[2]<=r<x[2]+max(x[1],x[3])][0]; r,n=struct.unpack_from('<II',b,p+24+96+48); e=o(r); q=struct.unpack_from('<I',b,e+24)[0]; b[e+4:e+8]=bytes(4); b[q+4:q+24]=bytes(20); print(hashlib.sha256(b).hexdigest())" C:/fnv-toolchain/link/FalloutNV_relink.exe
@@ -345,12 +372,13 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    | the value | your relink |
    |---|---|
-   | `23c1fa3bdeb144ba92c97eea09dbdaa92fea61f9a22f774a2e22ab86c411311b` | **the project's**: the checkpoint (milestone 3, stage 3e). The stage's relink, a second link of the same code and the link into the link folder gave it, with `code_islands.json` and the generated objects byte-identical (`globals.obj`, `code.obj`, `aliases.obj` and `imports.obj` also stage 3d's). Stage 3d's was `268391f62df8be3a3887fa576cf86a79ebd7e8274704d23279ae31e9e45c4d45`, stage 3c2's `b7b55a837f5e409eece990bfd6fb16b7412326636895bfca7481e2fe08a5a19c`, stage 3c1's `8dc71410fb993e16c1b95470c6d2d82ff8805785e2cba51bd1655049bf357653` and stage 3c1a's end `b4935dfbd18b965124e3615411323ba2cfe46bb947c1dd3ea551e570e53c08cf`. With the two-stamp command of the stages before: stage 3b2's was `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def`, stage 3b1's `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
-   | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra, as the code stood before stage 3a (the kit trial's, with or without `eh_check.py`); not re-measured since: the stage's link gives that relink another value |
-   | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
+   | whole image `8dcc62789d44e1014036fbd1f08278e1e8977df0a395fd89c87c606512c29490`, equal to your image's | **the project's**: the checkpoint (milestone 3, stage 3f). The stage's relink, a second link of the same code and the link into the link folder gave it, with `code_islands.json` and the generated objects byte-identical (`globals.obj`, `code.obj`, `aliases.obj`, `imports.obj`, `rsrc.obj` and `stub.bin` also stage 3e's), and the link folder's relink booted, played, saved and loaded that save (launches 124 to 126 of `docs/link.md`). Stage 3e's relink gives it too: stage 3f changes no byte |
+   | five fields `23c1fa3bdeb144ba92c97eea09dbdaa92fea61f9a22f774a2e22ab86c411311b` | the project's relink by the five-field command, the stage 3e relink and stage 3f's (which changes no byte of it). Stage 3d's was `268391f62df8be3a3887fa576cf86a79ebd7e8274704d23279ae31e9e45c4d45`, stage 3c2's `b7b55a837f5e409eece990bfd6fb16b7412326636895bfca7481e2fe08a5a19c`, stage 3c1's `8dc71410fb993e16c1b95470c6d2d82ff8805785e2cba51bd1655049bf357653` and stage 3c1a's end `b4935dfbd18b965124e3615411323ba2cfe46bb947c1dd3ea551e570e53c08cf`. With the two-stamp command of the stages before: stage 3b2's was `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def`, stage 3b1's `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621` |
+   | five fields `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra, as the code stood before stage 3a (the kit trial's, with or without `eh_check.py`); not re-measured since: the stage's link gives that relink another value |
+   | anything else | another inventory, other objects, another image, or other copies of the DLLs the hints are read from: compare the checkpoints of steps 3 and 6 first, then read the runs the command prints |
 
    Nothing else in the file depends on when or where you link: links of the same inputs on two drives, four hours apart,
-   differed in those 8 bytes only. The map differs in its time stamp line and, when your objects sit in another
+   differed in the link's own fields only. The map differs in its time stamp line and, when your objects sit in another
    folder, in the order of names that share an address.
 
 8. **First run, through the probe** (129 s):
@@ -586,11 +614,19 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 
 ## 7. Known limits
 
-- **Not byte-identical yet (milestone 3 in progress).** Since stages 3b1 and 3b2 the code stands at its original
-  addresses (`.text` equal to the original's outside the relocated pointers; before them the function the original has
-  at `0x0069be00` sat at `0x00ca1ea0`), but the data does not yet (stages 3c1 to 3d). Anything that relies on fixed data
-  addresses therefore will not work with the relink until then (`docs/link.md`, "Hazards", Layout). That includes
-  NVSE and its plugins, and scripts with hard-coded addresses.
+- **Byte-identical but for the listed differences (milestone 3, done 2026-11-05).** Every byte of the relink equals
+  your plain image's at the same offset but for the known differences (`docs/link.md`, "Checks of the executable",
+  "Known differences, by file offset"), each with its cause:
+  - Steam's wrapper: the bytes 0x40..0x120, NumberOfSections, AddressOfEntryPoint, SizeOfImage (`.reloc`'s size
+    too), the security entry, the `.bind` section with its header, and the signature;
+  - Windows' resource updater, which rewrote SizeOfInitializedData after the original's link;
+  - the link's own: the time stamps, the checksum, and the PDB's GUID and age;
+  - `.reloc`'s size, link.exe's estimate (the base relocation directory itself is equal).
+
+  Step 7's checkpoint states it as one value, equal for both files. So anything that relies on addresses meets the
+  original's layout: the code and all the data at their original addresses, and the original's base relocations,
+  imports and resources (`docs/link.md`, "Hazards", Layout). That includes NVSE and its plugins, and scripts with
+  hard-coded addresses, but no plugin has been run on the relink yet.
 - **Launch 62's crash, not seen since link rules 1 and 2.** One access violation while walking without a debugger,
   in five such runs (launch 62). Not seen in 12 debugger-free walks plus 2 loads since (launches 77-93 of
   `docs/link.md`). Both candidates on record were fixed before the first of those walks: rule 1 gives every
