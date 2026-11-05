@@ -967,6 +967,8 @@ class Layout:
                 cls = 'listed function'
             elif o == 'code.obj':
                 cls = 'code.obj'
+            elif o == 'globals.obj':        # (stage 3b2: DirectInput's tables, the original's data in .text)
+                cls = 'globals.obj (DirectInput\'s tables)'
             elif ':' in o and o.split(':')[0] in ('libcmt', 'libcpmt', 'oldnames'):
                 cls = 'runtime'
             elif ':' in o:
@@ -1014,6 +1016,37 @@ class Layout:
                          '%s %s' % (it['provider'], (it['names'] or ['?'])[0])))
         rows.sort()
         out = order_measures(rows, None, self.between)
+        # (stage 3b2 on: each of the inventory's placements compared at its own address, raw and outside the dwords
+        # either image relocates; 98 placements define no name the map could show, and link.py moves a few to the
+        # member that holds the same bytes, so the bytes are the measure)
+        o_img, n_img = self.orig, self.new
+        ro, rn = sorted(self.relocs_orig), sorted(self.relocs_new)
+        same = collections.Counter()
+        unequal = []
+        for it in self.scope['items']:
+            if it['cls'] != 'library':
+                continue
+            s, e = int(it['start'], 16), int(it['end'], 16)
+            x = o_img.data[o_img.off(s - o_img.base):o_img.off(s - o_img.base) + e - s]
+            try:
+                y = n_img.data[n_img.off(s - n_img.base):n_img.off(s - n_img.base) + e - s]
+            except Exception:
+                y = b''
+            if x == y:
+                same['equal raw'] += 1
+                continue
+            mask = bytearray(e - s)
+            for v in ro[bisect.bisect_left(ro, s - 3):bisect.bisect_left(ro, e)] + \
+                    rn[bisect.bisect_left(rn, s - 3):bisect.bisect_left(rn, e)]:
+                for i in range(max(v, s), min(v + 4, e)):
+                    mask[i - s] = 1
+            if len(y) == e - s and all(mask[i] or x[i] == y[i] for i in range(e - s)):
+                same['equal outside relocated dwords'] += 1
+            else:
+                same['differ'] += 1
+                if len(unequal) < 12:
+                    unequal.append('%s %s %s' % (it['start'], it['provider'], it['names'][0][:60]))
+        out['sections_at_their_address_by_bytes'] = dict(same, of=sum(same.values()), examples=unequal)
         extracted = {m for m in original if m.split('(', 1)[1].rstrip(')') in
                      {obj.lower() for name, va, obj, static, fn in self.syms if ':' not in obj}}
         out['original_members_linked_as_objects'] = len(extracted)
@@ -1333,6 +1366,8 @@ def summary(r):
                  'original address; .text span original %s, relink %s' % (
                      rt['members_original'], rt['members_relink'], len(rt['only_original']), len(rt['only_relink']),
                      rt['listed'], rt['at_original_address'], rt['original_text_span'], rt['relink_text_span']))
+    if 'sections_at_their_address_by_bytes' in rt:
+        lines.append('  runtime sections at their original address by bytes: %s' % rt['sections_at_their_address_by_bytes'])
     for sec, d in r['data'].items():
         if isinstance(d, dict) and 'listed' in d:
             lines.append('data %-7s %6d addresses with a known name, %6d at the original address, %5d runs, LIS %d, '
