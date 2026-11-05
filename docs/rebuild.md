@@ -3,13 +3,14 @@
 > **Draft for milestone 4 ("shareable"), not yet reviewed by the owner.** It describes how someone with their own
 > legal copy of the game repeats this project's rebuild: from the decompilation's sources, through the project's link
 > recipe, to an executable that boots and plays. It is written for a reader who has never seen this repository. It
-> was followed once from scratch, by the kit trial of 2026-11-04 (`docs/kit_trial_2026-11-04.md`), and corrected from
-> what that trial found.
+> was followed twice from scratch, by the kit trial of 2026-11-04 (`docs/kit_trial_2026-11-04.md`) and, after
+> milestone 3, by the re-trial of 2026-11-05 (`docs/kit_trial_2026-11-05.md`), and corrected from what each found.
 
 **How to read the marks.** A statement with no mark was checked for this revision: read in the code, the `--help` or
-the files named, measured in the project's snapshot, seen in a tool's version banner, or measured by the kit trial,
-which ran every step of section 3 from a fresh clone, in another folder and on another drive of the project's
-machine. `[unverified: <where>]` marks a statement taken from that document, or from earlier runs, and not re-checked.
+the files named, measured in the project's snapshot, seen in a tool's version banner, or measured by the kit trials,
+which ran every step of section 3 from a fresh clone in another folder of the project's machine (the first trial on
+another drive, the re-trial on the drive of the Documents folder). "The kit trial" is the first; "the re-trial" the
+second. `[unverified: <where>]` marks a statement taken from that document, or from earlier runs, and not re-checked.
 `[not measured]` marks something its source says nobody measured.
 
 ## 0. Where this stands
@@ -17,7 +18,7 @@ machine. `[unverified: <where>]` marks a statement taken from that document, or 
 | | |
 |---|---|
 | Works | The rebuild links with no unresolved symbol. It boots to the main menu, starts a new game in Goodsprings, walks among the town's actors, saves, quits with exit code 0, and loads that save after a relaunch, all without a debugger (launches 42-73 of `docs/link.md`, and the kit trial below); milestone 3's relink did the same at every stage, byte-identical to your executable but for the listed differences by its end (launches 107 to 126, the last three on the final relink: the boot, the play with its save, and that save loaded); after link rules 1-7 the same
-sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. The kit trial, following this document from a fresh clone, rebuilt the project's current relink byte for byte apart from the link's time stamp, and booted it, played the Goodsprings test, saved, and loaded that save, each run ending with exit code 0 and your files as they were; without Ghidra it rebuilt another relink, which booted, played and saved the same way (section 3, step 6). |
+sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. The kit trial, following this document from a fresh clone, rebuilt the project's current relink byte for byte apart from the link's time stamp, and booted it, played the Goodsprings test, saved, and loaded that save, each run ending with exit code 0 and your files as they were; without Ghidra it rebuilt another relink, which booted, played and saved the same way (section 3, step 6). The re-trial, after milestone 3, followed it from a fresh clone again, with Ghidra installed by `tools/get_ghidra.ps1`: every checkpoint of steps 6 and 7 came out the project's, the whole-image checkpoint equal for its relink and your image in each of three links, and that relink booted, played the Goodsprings test, saved and loaded that save (launches 127 to 129 of `docs/link.md`), each run ending with exit code 0 and your files as they were; section 5's four checks on it gave milestone 3's numbers, item for item. |
 | Does not work yet | The rebuild is byte-identical to your executable but for the listed differences (milestone 3, done 2026-11-05: section 3, step 7, whose checkpoint comes out equal for both files). Each has its cause: Steam's wrapper (its `.bind` section and signature, its header fields, the bytes 0x40..0x120 it rewrote), Windows' resource updater (its rewrite of SizeOfInitializedData), the link's own stamps (time stamps, checksum, the PDB's GUID and age), and `.reloc`'s size, link.exe's estimate (section 7). So anything that relies on addresses meets the original's layout, but no plugin (NVSE or another) has been run on the relink yet. One crash while walking in five runs without a debugger (launch 62), not seen in 12 walks since link rules 1 and 2 (section 7). The snapshot's relink wrote extra change records into every save and had seven casts testing the wrong class; link rules 1 and 3 fixed both (section 7). Part of the program still comes from your own executable at link time (the debt, section 1). |
 | For whom | Someone with Fallout: New Vegas 1.4.0.525 on Windows who wants the plain game rebuilt from source, to study the engine or to build changes on. Not for playing. Nothing here changes the game yet: spellcasting (Track B) comes later, as patches on top of this. |
 
