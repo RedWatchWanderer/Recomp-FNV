@@ -7079,6 +7079,25 @@ def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=()):
     out['removed_sections_in_image'] = {k: dict(count=len(v), examples=sorted(v)[:8]) for k, v in sorted(leaked.items())}
     out['removed_code_in_image'] = len(leaked.get('code', []))
     out['removed_sections_checked'] = dict(sections=len(removed), with_symbols=sum(1 for r in removed if r[2]))
+    # Stage 3f: the whole-image checkpoint of the relink and of your image (tools/layout_diff.py, docs/rebuild.md step
+    # 7), equal when the two differ by the known differences only, and else the runs that differ (main prints them
+    # last). Not a gate (the manager's G1): a modified build differs by design, and a kit user whose game or system
+    # folder holds other copies of the DLLs the import hints are read from gets another value against the same image.
+    # And the five-field checkpoint of the stages before, which step 7's stage rows cite.
+    from layout_diff import checkpoint, checkpoint_five, checkpoint_runs
+    cp = out['checkpoint'] = collections.OrderedDict()
+    for key, img in (('relink', new), ('original', old)):
+        try:
+            cp[key] = checkpoint(img.data)
+        except ValueError as x:
+            cp[key], cp[key + '_refused'] = None, str(x)
+    cp['equal'] = cp['relink'] is not None and cp['relink'] == cp['original']
+    if not cp['equal']:
+        try:
+            cp['differing'] = checkpoint_runs(old.data, new.data, old)
+        except ValueError as x:
+            cp['error'] = str(x)
+    cp['five_fields'] = checkpoint_five(new.data)
     return out
 
 
@@ -7969,6 +7988,9 @@ def main():
     with open(args.report, 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=1)
     L.log(json.dumps(result, indent=1))
+    if result.get('checks', {}).get('checkpoint'):     # stage 3f: last, where a reader sees it (not a gate)
+        from layout_diff import checkpoint_lines
+        L.log(checkpoint_lines(result['checks']['checkpoint']))
     return 3 if gate_failed else 0
 
 

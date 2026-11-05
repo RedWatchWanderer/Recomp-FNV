@@ -18,6 +18,11 @@ What it measures (one key of the JSON each):
                header, link.exe's stub and Rich header; rsrc_items: .rsrc item by item (tables, data entries, strings,
                data, the gaps) and its file-alignment slack; reloc: the base relocation directory and the section
                after it; file_runs: every run of differing bytes at the same offset, nothing zeroed, by what it is
+  checkpoint   (stage 3f) the whole-image checkpoint of each image: the SHA-256 of the file to the end of its base
+               relocation directory with the known differences zeroed, each read from the file's own headers
+               (known_differences; docs/link.md, "Checks of the executable"), equal for the relink and your image;
+               the masked bytes compared; the raw comparison's runs by the item that covers them (none outside the
+               list); the five-field checkpoint of stages 3c1b to 3e. --checkpoint FILE prints the value alone
   groups       the relink's section groups from its map, and the original's .text groups (.text, .text$x, .text$yc,
                .text$yd) inferred from the inventory: the original has no map
   functions    every listed address of the recipe against the relink's address of the listed function's own symbol:
@@ -57,10 +62,13 @@ usage: python tools/layout_diff.py [--relink C:/fnv-toolchain/link/FalloutNV_rel
            [--image <plain exe>] [--islands tools/out/code_islands.json] [--globals-map tools/out/link_globals_map.json]
            [--places tools/out/link_places.json | none] [--objs C:/fnv-toolchain/obj] [--out tools/out/layout_diff.json]
            [--label <name>]
+       python tools/layout_diff.py --checkpoint FILE [FILE ...]          (stage 3f: docs/rebuild.md step 7)
+       python tools/layout_diff.py --checkpoint-five FILE [FILE ...]     (stages 3c1b to 3e)
 """
 import argparse
 import bisect
 import collections
+import hashlib
 import json
 import os
 import re
@@ -230,6 +238,216 @@ def compare_bytes(a, b):
                 run = 0
     return dict(compared=n, equal=equal, prefix=first if first is not None else n, first_difference=first,
                 longest_run=longest, longest_run_at=best_start)
+
+
+def differing_runs(a, b):
+    """[(start, end)] of every run of differing bytes of two buffers at the same offset, over the shorter's length."""
+    n = min(len(a), len(b))
+    runs, start = [], None
+    block = 4096
+    for s in range(0, n, block):
+        x, y = a[s:min(s + block, n)], b[s:min(s + block, n)]
+        if x == y and start is None:
+            continue
+        for i in range(len(x)):
+            if x[i] != y[i]:
+                if start is None:
+                    start = s + i
+            elif start is not None:
+                runs.append((start, s + i))
+                start = None
+    if start is not None:
+        runs.append((start, n))
+    return runs
+
+
+# -- stage 3f: the whole-image checkpoint -----------------------------------------------------------------------------
+
+def file_offset(sections, rva):
+    """The file offset of an RVA by a section table [(name, VirtualSize, VirtualAddress, SizeOfRawData,
+    PointerToRawData)], as docs/rebuild.md step 7's command maps it."""
+    for name, vsize, va, rawsize, rawptr in sections:
+        if va <= rva < va + max(vsize, rawsize):
+            return rawptr + rva - va
+    raise ValueError('rva 0x%x is in no section' % rva)
+
+
+def known_differences(data):
+    """Stage 3f: the known differences of a PE file (docs/link.md, "Checks of the executable", "Known differences, by
+    file offset"), every offset read from the file's own headers, and where its checkpoint ends. Returns (items, cut,
+    after): items [(what, file offset, bytes, read from, cause)]; cut, the file offset of the base relocation
+    directory's end, the last bytes link.exe writes from our inputs (the original's headers cannot give the relink's
+    end of .reloc, since .reloc's size is a known difference, so both files are cut where the directory ends); after,
+    what the file has past the cut: the rest of .reloc's raw data (zeros in both files, the checkpoint refuses
+    otherwise) and what follows .reloc (the original's .bind and signature)."""
+    e, = struct.unpack_from('<I', data, 0x3c)
+    nsec, = struct.unpack_from('<H', data, e + 6)
+    optsize, = struct.unpack_from('<H', data, e + 20)
+    table = e + 24 + optsize
+    headers_end, = struct.unpack_from('<I', data, e + 84)          # SizeOfHeaders
+    ndirs, = struct.unpack_from('<I', data, e + 116)               # NumberOfRvaAndSizes
+    sections = [struct.unpack_from('<8sIIII', data, table + 40 * i) for i in range(nsec)]
+
+    def directory(name):
+        i = DIRECTORY_NAMES.index(name)
+        return struct.unpack_from('<II', data, e + 120 + 8 * i) if i < ndirs else (0, 0)
+    at = {name: (off, size) for name, off, size in PE_FIELDS}
+    wrapper, link, updater, reloc = ("the wrapper's", "the link's own", "the resource updater's rewrite",
+                                     ".reloc's size (link.exe's estimate)")
+    items = [('the DOS stub and Rich header', 0x40, e - 0x40, 'e_lfanew (0x3c)', wrapper + ' (Part 3)')]
+    for name, cause in (('NumberOfSections', wrapper + ' .bind'), ('TimeDateStamp', link),
+                        ('SizeOfInitializedData', updater + ", .reloc's raw size in it"),
+                        ('AddressOfEntryPoint', wrapper + ' stub in .bind'),
+                        ('SizeOfImage', wrapper + " .bind, and .reloc's size"), ('CheckSum', link)):
+        items.append((name, e + at[name][0], at[name][1], 'the PE header', cause))
+    items.append(('the security directory entry', e + at['SECURITY directory RVA'][0], 8,
+                  'data directory 4 (SECURITY)', wrapper + ' stripped signature'))
+    rva, size = directory('BASERELOC')
+    r = next((i for i, s in enumerate(sections) if s[2] <= rva < s[2] + max(s[1], s[3])), None)
+    if not size or r is None:
+        raise ValueError('no base relocation directory in a section')
+    name = sections[r][0].rstrip(b'\0').decode('latin-1')
+    held = 'the section header of the base relocation directory (data directory 5, BASERELOC): %s' % name
+    items += [(name + ' VirtualSize', table + 40 * r + 8, 4, held, reloc),
+              (name + ' SizeOfRawData', table + 40 * r + 16, 4, held, reloc),
+              ('the section header after ' + name + "'s", table + 40 * (r + 1), 40, held + ', the next slot',
+               wrapper + ' .bind')]
+    if table + 40 * (r + 2) > headers_end:
+        raise ValueError('the section header slot after %s\'s is past SizeOfHeaders' % name)
+    rva_d, size_d = directory('DEBUG')
+    if size_d:
+        d = file_offset(sections, rva_d)
+        for k in range(size_d // 28):
+            kind, = struct.unpack_from('<I', data, d + 28 * k + 12)
+            ptr, = struct.unpack_from('<I', data, d + 28 * k + 24)
+            items.append(('debug directory entry %d TimeDateStamp' % k, d + 28 * k + 4, 4, 'data directory 6 (DEBUG)',
+                          link))
+            if kind == 2 and data[ptr:ptr + 4] == b'RSDS':
+                src = 'the CodeView record at debug entry %d\'s PointerToRawData' % k
+                items += [('the CodeView record\'s GUID', ptr + 4, 16, src, link),
+                          ('the CodeView record\'s age', ptr + 20, 4, src, link + ' (equal while the PDB is new)')]
+    cut = file_offset(sections, rva) + size
+    end = sections[r][4] + sections[r][3]
+    if len(data) < end:
+        raise ValueError('the file ends at 0x%x, before %s\'s raw data does (0x%x)' % (len(data), name, end))
+    rest = data[cut:end]
+    after = dict(reloc_raw_end=end, rest_of_reloc=len(rest), rest_of_reloc_nonzero=len(rest) - rest.count(0),
+                 past_reloc=len(data) - end,
+                 sections_past_reloc=[s[0].rstrip(b'\0').decode('latin-1') for s in sections[r + 1:]])
+    return items, cut, after
+
+
+def masked(data):
+    """(the bytes the whole-image checkpoint hashes: the file to the cut with every known difference zeroed, items,
+    cut, after) by known_differences. Zeroed, not removed: two files' masked bytes keep their offsets."""
+    items, cut, after = known_differences(data)
+    b = bytearray(data[:cut])
+    for what, off, n, src, cause in items:
+        b[off:off + n] = bytes(n)
+    return b, items, cut, after
+
+
+def checkpoint(data):
+    """Stage 3f: the whole-image checkpoint of a PE file, the SHA-256 of its masked bytes. The same for the relink and
+    for your plain image when they differ by the known differences only. Raises ValueError when the rest of .reloc
+    past the base relocation directory is not zeros: the cut would leave out bytes link.exe wrote."""
+    b, items, cut, after = masked(data)
+    if after['rest_of_reloc_nonzero']:
+        raise ValueError('%d bytes of .reloc past the base relocation directory (0x%x) are not zero'
+                         % (after['rest_of_reloc_nonzero'], cut))
+    return hashlib.sha256(bytes(b)).hexdigest()
+
+
+def checkpoint_five(data):
+    """The checkpoint of milestone 3's stages 3c1b to 3e, which docs/rebuild.md step 7's stage rows cite: the SHA-256 of
+    the whole file with five fields zeroed, the COFF header's TimeDateStamp, the CheckSum, the first debug directory
+    entry's TimeDateStamp and the GUID and age of the record it points at (step 7's one-line command until stage 3f)."""
+    b = bytearray(data)
+    p, = struct.unpack_from('<I', b, 0x3c)
+    b[p + 8:p + 12] = b[p + 88:p + 92] = bytes(4)
+    nsec, = struct.unpack_from('<H', b, p + 6)
+    optsize, = struct.unpack_from('<H', b, p + 20)
+    sections = [struct.unpack_from('<8sIIII', b, p + 24 + optsize + 40 * i) for i in range(nsec)]
+    rva, size = struct.unpack_from('<II', b, p + 24 + 96 + 48)
+    d = file_offset(sections, rva)
+    q, = struct.unpack_from('<I', b, d + 24)
+    b[d + 4:d + 8] = bytes(4)
+    b[q + 4:q + 24] = bytes(20)
+    return hashlib.sha256(bytes(b)).hexdigest()
+
+
+def checkpoint_runs(a, b, img, limit=40):
+    """Every run that differs between two files' masked bytes (a's and b's), the first `limit` as [offset, size, what
+    it is in a] (img: a's Image, for Layout.where), and the two masked lengths."""
+    x, y = masked(a)[0], masked(b)[0]
+    runs = differing_runs(x, y)
+    return dict(runs=len(runs), bytes=sum(hi - lo for lo, hi in runs), masked_bytes=[len(x), len(y)],
+                rows=[[hx(lo), hi - lo, Layout.where(img, lo)] for lo, hi in runs[:limit]])
+
+
+def checkpoint_lines(cp):
+    """check_exe's checkpoint record as link.py prints it last: the two values, then "equal", or every run that
+    differs in the masked bytes by offset, size and what it is in your image."""
+    lines = ['the whole-image checkpoint (docs/rebuild.md step 7):']
+    for label, key in (('the relink', 'relink'), ('your image', 'original')):
+        lines.append('  %s  %s' % (label, cp.get(key) or 'none: %s' % cp.get(key + '_refused')))
+    d = cp.get('differing')
+    if cp.get('equal'):
+        lines.append('  equal')
+    elif d:
+        lines.append('  NOT EQUAL: %d runs, %d bytes differ in the masked bytes (%d and %d bytes long); by offset, '
+                     'size and what it is in your image:' % (d['runs'], d['bytes'], d['masked_bytes'][0],
+                                                             d['masked_bytes'][1]))
+        lines += ['    %s %6d  %s' % tuple(row) for row in d['rows']]
+        if d['runs'] > len(d['rows']):
+            lines.append('    ... %d runs more' % (d['runs'] - len(d['rows'])))
+        lines.append('  (docs/rebuild.md step 7 names the one legitimate cause the kit knows: import hints read from '
+                     'other copies of the DLLs)')
+    else:
+        lines.append('  NOT EQUAL: %s' % cp.get('error'))
+    lines.append('  the five-field checkpoint of stages 3c1b to 3e: %s' % cp.get('five_fields'))
+    return '\n'.join(lines)
+
+
+def checkpoint_main(args):
+    """--checkpoint FILE [FILE ...] and --checkpoint-five FILE [FILE ...]: one line per file, the value and the path;
+    with two files or more, whether the values are equal and, for the whole-image checkpoint, every run that still
+    differs between the first file's masked bytes and another's, by offset, size and what it is in the first file.
+    Reads the files only."""
+    rc = 0
+    for paths, five in ((args.checkpoint or [], False), (args.checkpoint_five or [], True)):
+        values = []
+        for path in paths:
+            with open(path, 'rb') as f:
+                data = f.read()
+            try:
+                value = checkpoint_five(data) if five else checkpoint(data)
+            except ValueError as x:
+                print('%s: no checkpoint: %s' % (path, x))
+                rc = 2
+                continue
+            values.append((value, path, data))
+            print('%s  %s' % (value, path))
+        if len(values) > 1:
+            if len({v for v, p, d in values}) == 1:
+                print('the %d values are equal' % len(values))
+                continue
+            print('the values DIFFER')
+            rc = max(rc, 1)
+            if five:
+                continue
+            first = Image(values[0][1])
+            for v, path, data in values[1:]:
+                d = checkpoint_runs(values[0][2], data, first)
+                print('%s against %s: %d runs, %d bytes differ in the masked bytes%s; by offset, size and what it is '
+                      'in the first:' % (path, values[0][1], d['runs'], d['bytes'],
+                                         '' if len(set(d['masked_bytes'])) == 1 else
+                                         ' (the masked lengths differ: %d and %d)' % tuple(d['masked_bytes'])))
+                for row in d['rows']:
+                    print('  %s %6d  %s' % tuple(row))
+                if d['runs'] > len(d['rows']):
+                    print('  ... %d runs more' % (d['runs'] - len(d['rows'])))
+    return rc
 
 
 # -- the order measures -----------------------------------------------------------------------------------------------
@@ -490,7 +708,8 @@ class Layout:
         return c
 
     # -- stage 3e: the headers field by field, .rsrc by item, .reloc, and every differing run of the file -------------
-    def where(self, img, off):
+    @staticmethod
+    def where(img, off):
         """What a file offset of an image holds: a header field, a section's bytes (and how far into it), a section's
         file-alignment slack past its virtual size, or what follows the last section."""
         e, = struct.unpack_from('<I', img.data, 0x3c)
@@ -675,6 +894,52 @@ class Layout:
             by['the original past the relink\'s end (%s)' % self.where(self.orig, n)] = dict(runs=1, bytes=tail)
         return dict(runs=len(runs), bytes=sum(hi - lo for lo, hi in runs), original_past_the_relink=tail,
                     relink_past_the_original=len(b) - n, by_what=by, rows=rows[:limit])
+
+    # -- stage 3f: the whole-image checkpoint ---------------------------------------------------------------------
+    def checkpoint(self):
+        """Stage 3f: each image's known differences (known_differences: each item's offset, size, the header field it
+        is read from and its cause), its whole-image checkpoint and its five-field one; the masked bytes compared at
+        the same offset (every run that still differs, by what it is in the original); and the raw comparison's runs
+        (file_runs, nothing zeroed) byte by byte by the item that covers them: none may lie outside the list."""
+        out = collections.OrderedDict()
+        bufs = {}
+        for label, img in (('original', self.orig), ('relink', self.new)):
+            b, items, cut, after = masked(img.data)
+            bufs[label] = (b, items, cut)
+            try:
+                value = checkpoint(img.data)
+            except ValueError as x:
+                value = 'none: %s' % x
+            out[label] = dict(checkpoint=value, five_fields=checkpoint_five(img.data), cut=hx(cut), bytes=len(b),
+                              after=after, items=[dict(what=w, offset=hx(o), bytes=n, read_from=s, cause=c)
+                                                  for w, o, n, s, c in items])
+        (a, ia, cut), (b, ib, _) = bufs['original'], bufs['relink']
+        out['equal'] = out['original']['checkpoint'] == out['relink']['checkpoint']
+        out['items_at_the_same_offsets'] = [x[:3] for x in ia] == [x[:3] for x in ib]
+        out['runs_that_still_differ'] = [[hx(lo), hi - lo, self.where(self.orig, lo)]
+                                         for lo, hi in differing_runs(a, b)][:400]
+        by_item = collections.OrderedDict((w, dict(runs=0, bytes=0)) for w, o, n, s, c in ia)
+        by_item['past the cut'] = dict(runs=0, bytes=0)
+        outside = []
+        for lo, hi in differing_runs(self.orig.data, self.new.data):
+            covered = 0
+            for w, o, n, s, c in ia:
+                k = min(hi, o + n) - max(lo, o)
+                if k > 0:
+                    by_item[w]['runs'] += 1
+                    by_item[w]['bytes'] += k
+                    covered += k
+            k = hi - max(lo, cut)
+            if k > 0:
+                by_item['past the cut']['runs'] += 1
+                by_item['past the cut']['bytes'] += k
+                covered += k
+            if covered < hi - lo:
+                outside.append([hx(lo), hi - lo, self.where(self.orig, lo)])
+        out['raw_runs_by_item'] = by_item
+        out['raw_runs_outside_the_list'] = outside
+        out['original_past_the_relink'] = len(self.orig.data) - len(self.new.data)
+        return out
 
     # -- the original's .text groups ----------------------------------------------------------------------------
     def text_pieces(self):
@@ -1735,7 +2000,7 @@ class Layout:
             label=self.args.label, relink=self.args.relink, headers=self.headers(), sections=self.sections(),
             file=self.file(),
             header_fields=self.header_fields(), rich=self.rich(), rsrc_items=self.rsrc_items(),
-            reloc=self.reloc_section(), file_runs=self.file_runs(),
+            reloc=self.reloc_section(), file_runs=self.file_runs(), checkpoint=self.checkpoint(),
             groups=dict(relink=[dict(name=k, start=hx(v['start']), end=hx(v['end']), sections=v['sections'],
                                      bytes=v['bytes']) for k, v in groups.items()],
                         original_text=[dict(name=n, start=hx(lo), end=hx(hi), bytes=hi - lo) for n, lo, hi in bounds],
@@ -1963,6 +2228,30 @@ def summary(r):
                      '%d bytes past the relink\'s end; by what: %s' % (
                          fr['runs'], fr['bytes'], fr['original_past_the_relink'],
                          '; '.join('%s %d/%d' % (k, v['runs'], v['bytes']) for k, v in fr['by_what'].items())))
+    # stage 3f: the whole-image checkpoint
+    cp = r.get('checkpoint')
+    if cp:
+        o, n = cp['original'], cp['relink']
+        lines.append('checkpoint (stage 3f): %s [%s]: %s; the five-field checkpoint %s [%s]' % (
+            n['checkpoint'], o['checkpoint'], 'EQUAL' if cp['equal'] else 'DIFFER', n['five_fields'], o['five_fields']))
+        lines.append('  each file to %s, the end of its base relocation directory: %d bytes [%d]; left out past it: the '
+                     'relink\'s %d bytes of .reloc (%d not zero) and %d after .reloc, the original\'s %d (%d not zero) '
+                     'and %d after .reloc (%s)' % (
+                         n['cut'], n['bytes'], o['bytes'], n['after']['rest_of_reloc'],
+                         n['after']['rest_of_reloc_nonzero'], n['after']['past_reloc'], o['after']['rest_of_reloc'],
+                         o['after']['rest_of_reloc_nonzero'], o['after']['past_reloc'],
+                         ', '.join(o['after']['sections_past_reloc']) + ' and the signature'))
+        lines.append('  zeroed, %d items %s: %s' % (
+            len(o['items']), 'at the same offsets in both' if cp['items_at_the_same_offsets'] else 'at OTHER offsets',
+            '; '.join('%s at %s, %d bytes (%s)' % (i['what'], i['offset'], i['bytes'], i['read_from'])
+                      for i in o['items'])))
+        lines.append('  the raw comparison\'s runs by item, runs/bytes: %s; outside the list: %d; runs that still differ '
+                     'in the masked bytes: %d; the original\'s %d bytes past the relink\'s end' % (
+                         '; '.join('%s %d/%d' % (k, v['runs'], v['bytes']) for k, v in cp['raw_runs_by_item'].items()),
+                         len(cp['raw_runs_outside_the_list']), len(cp['runs_that_still_differ']),
+                         cp['original_past_the_relink']))
+        for row in (cp['raw_runs_outside_the_list'] + cp['runs_that_still_differ'])[:20]:
+            lines.append('    %s %d %s' % tuple(row))
     return '\n'.join(lines)
 
 
@@ -1986,7 +2275,16 @@ def main():
     ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
     ap.add_argument('--out', default=os.path.join(ROOT, 'tools', 'out', 'layout_diff.json'))
     ap.add_argument('--label', default=None)
+    ap.add_argument('--checkpoint', nargs='+', metavar='FILE',
+                    help='stage 3f: print the whole-image checkpoint of each file, the SHA-256 of the file to the end of '
+                         'its base relocation directory with the known differences zeroed (docs/rebuild.md step 7); '
+                         'with two files or more, whether the values are equal and where the masked bytes differ. '
+                         'Reads those files only')
+    ap.add_argument('--checkpoint-five', nargs='+', metavar='FILE',
+                    help="the five-field checkpoint of stages 3c1b to 3e, which step 7's stage rows cite")
     args = ap.parse_args()
+    if args.checkpoint or args.checkpoint_five:
+        return checkpoint_main(args)
     args.map = args.map or os.path.splitext(args.relink)[0] + '.map'
     r = Layout(args).run()
     os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)

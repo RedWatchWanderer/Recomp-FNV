@@ -989,6 +989,49 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
     - The file: 16,002,821 of 16,549,704 bytes equal at the same offset [15,198,974]. 24 runs differ, 258 bytes in
       all, each on the list of known differences ("Checks of the executable"), and the original has 546,632 bytes past
       the relink's end.
+12. **The checkpoint: the whole image as one value** (milestone 3, stage 3f: `docs/milestone3_plan.md`, section 3f;
+    `tools/layout_diff.py`'s `known_differences`, `checkpoint`, `checkpoint_runs`, `checkpoint_five`, and `check_exe`).
+    The stage changes no byte of the relink. It turns the list of known differences ("Checks of the executable") into
+    `docs/rebuild.md` step 7's checkpoint: the SHA-256 of a file up to the end of its base relocation directory, with
+    the known differences zeroed (zeroed, not removed, so both files keep their offsets).
+    - **Every offset from the file's own headers**: e_lfanew from 0x3c, the area 0x40..e_lfanew; NumberOfSections and
+      TimeDateStamp in the COFF header; SizeOfInitializedData, AddressOfEntryPoint, SizeOfImage and CheckSum in the
+      optional header; data directory 4, the security entry; the section that holds data directory 5 (`.reloc`), its
+      VirtualSize and SizeOfRawData, and the section header slot after it (the original's `.bind`, zeros in the
+      relink); through data directory 6, each debug entry's time stamp and the CodeView record's GUID and age. 14
+      items, 326 bytes, at the same offsets in both files. The record's path is the original's (`/PDBALTPATH`), a
+      record, not on the list.
+    - **The cut** is the end of the base relocation directory, 0x00f406a8 in both: the one offset inside `.reloc` that
+      both files' headers give, since `.reloc`'s sizes are themselves known differences. The command refuses unless
+      the rest of `.reloc` is zeros (the relink's 10,584 bytes, the original's 86,872) and the file reaches `.reloc`'s
+      raw end, so every byte of the relink is hashed, zeroed as a listed item, or checked to be zero. Past `.reloc` the
+      original has `.bind` and the signature (470,344 bytes).
+    - **The value**: `8dcc62789d44e1014036fbd1f08278e1e8977df0a395fd89c87c606512c29490` for the relink and for your
+      plain image (and for stage 3e's relink). Of the raw comparison's runs, none lies outside the 14 items; after the
+      zeroing, none differs. One flipped bit in `.text`, the PDB path or the relocation directory changes it; in the
+      GUID or the stub area it does not; in the rest of `.reloc` the command refuses.
+    - **A check, not a gate** (the manager's G1): `check_exe` records both values (`checks`, `checkpoint`), and
+      `link.py` prints them last, with "equal" or every run that differs by offset, size and what it is. A modified
+      build (Track B) differs by design, and a kit user whose game or system folder holds other copies of the DLLs
+      the import hints are read from (step 9) gets another value against the same image; neither must stop a link.
+    - The five-field checkpoint of stages 3c1b to 3e stays for their rows (`--checkpoint-five`): `23c1fa3b...` for
+      this stage's relink, as for stage 3e's.
+
+    **Milestone 3's result** (the stage relink `link_m3f/s1`, linked twice and into the link folder with both values;
+    booted, played, saved and loaded by launches 124 to 126). The relink is your plain image but for the listed
+    differences:
+    - Of its 16,003,072 bytes, all but 258 equal the original's at the same offset (24 runs, all in the 14 items).
+      That is 16,002,821 of the original's 16,549,704; the original's other 546,632 bytes are `.reloc`'s tail of
+      zeros, `.bind` and the signature.
+    - At their original addresses: every one of the 68,657 listed functions, the 1,986 code islands, the 75,881 code
+      keys and the 56,778 data symbols with a known address (`.data` 28,220, `.rdata` 28,530, `.tls` 28).
+    - Equal raw: `.text`, `.data`, `.tls`, `CONST` and `.rsrc`; `.rdata` but the record's GUID and the debug time
+      stamp (20 bytes).
+    - The original's: the 351,931 base relocations, the 280 imports at their slots with every hint, the 17 resources.
+
+    Before milestone 3 nothing stood at its original address (`docs/milestone3_plan.md`). What the milestone leaves
+    is the debt of your image's bytes in `code.obj` and `globals.obj` ("The debt"), each row a place where source
+    should replace them.
 
 ## Measured, step by step
 
@@ -1150,9 +1193,11 @@ every data island. Each is a place where source should replace the original's by
 - **Directories**: TLS present without callbacks, resources, base relocations; since stage 3c1 a debug directory with
   the CodeView record (`/DEBUG`), both at their original addresses; no load-config. Since stage 3e every directory
   entry equals the original's but the security directory's (the wrapper's signature).
-- **Known differences, by file offset** (since stage 3e; the original's file, the relink's where they differ; stage 3f's
-  checkpoint is this list). The cause of each is the wrapper's, the resource updater's, the link's own, or `.reloc`'s
-  size:
+- **Known differences, by file offset** (since stage 3e; the original's file, the relink's where they differ). Since
+  stage 3f this is the checkpoint's list (step 12; `docs/rebuild.md` step 7): the first 14 rows are zeroed, each read
+  from the file's own headers, and the last three lie past the cut, the end of the base relocation directory
+  (0x00f406a8), as does the relink's own rest of `.reloc` (10,584 bytes of zeros, checked). The cause of each is the
+  wrapper's, the resource updater's, the link's own, or `.reloc`'s size:
 
   | offset | bytes | what | cause |
   |---|---:|---|---|
@@ -1175,7 +1220,11 @@ every data island. Each is a place where source should replace the original's by
   | 0xfc7200..0xfc8748 | 5,448 | the signature, past the original's last section | the wrapper's |
 
   Nothing else differs: the relink's 16,003,072 bytes equal the original's at the same offset but in the first 14
-  rows (`tools/layout_diff.py`, `file_runs`).
+  rows (`tools/layout_diff.py`, `file_runs`). Stage 3f's measure (`checkpoint`) puts every differing run of the raw
+  comparison in its row: 24 runs, 258 bytes, none outside the list, none left after the zeroing.
+- **The checkpoint** (since stage 3f; `checks`, `checkpoint`): the whole-image checkpoint of the relink and of your
+  image (step 12), equal, with the five-field value of the stages before; when the two differ, the runs that differ
+  by offset, size and what they are. `link.py` prints it as its last lines. A check, not a gate.
 - **Alignment** (since stage 3c1, a gate like RVA 0's, exit 3; `checks`, `alignment`): every packed SSE instruction
   with an absolute operand reaches a target aligned as the original's (1,502 of 1,502), every keyed piece of `.rdata`
   at its original address (15,585 of 15,585 after 3c1a, 15,674 of 15,674 after 3c1b). Since stage 3d the gate covers
@@ -1240,6 +1289,12 @@ every data island. Each is a place where source should replace the original's by
     can be another of its address's names, which varies even between two runs on one snapshot.
   - A first run met a flipped bit in the snapshot's map (Hazards); the numbers are the rerun's after the map was copied
     again, and the first run gave the same items.
+- **Static checks on stage 3f's relink** (`C:\fnv-toolchain\image_diff\snapshot_3f`, of `link_m3f/s1`, its files
+  verified against its `SNAPSHOT.txt` after it was taken and after the checks; the record is
+  `C:\fnv-toolchain\link_m3f\checks_3f.txt`): W1 1 / 270 / 4,136 / 144,739, W5 1 / 0 / 1,110 / 171,744, W7 0 / 0 / 74 /
+  49,276, W8 0 / 146 / 82 / 85,460 and coarse 0 / 146 / 85 / 85,291, all stage 3e's. W1, W5 and W7 equal stage 3e's item
+  by item; W8 equals them by original address, kind, class and severity in both variants (98 and 88 items carry another
+  of their address's names, which varies between runs). The stage changes no byte of the relink, and no count moved.
 - **Initialiser tables** (`tools/check_inittab.py`): since stage 3b2, `__xc_a..__xc_z` has 51,142 slots (61,685 until stage 3c1 removed the emptied registration sections) holding
   17,728 entries, the original's count: the 17,725 game initialisers and the runtime's 3, in the original's slots.
   Stage 3b1 had 61,684 slots and 17,741 entries, with 16 of the runtime libraries' own. `__xi_a..__xi_z` has 8. Every
@@ -1274,7 +1329,8 @@ save), where the probe also runs the game with no debugger and drives it (below 
 rules of the static checks. 106 boots the relink of the inventory on the redone Ghidra analysis
 (`docs/ghidra_reanalysis.md`, "The switch, measured"). 107 and 108 boot milestone 3's stage 3a (step 5), 109 and 110
 its stage 3b1 (step 6), 111 and 112 its stage 3b2 (step 7), 113 to 117 its stage 3c1 (step 8), 118 and 119 its stage
-3c2 (step 9), 120 and 121 its stage 3d (step 10).
+3c2 (step 9), 120 and 121 its stage 3d (step 10), 122 and 123 its stage 3e (step 11), and 124 to 126 its stage 3f (step
+12), the milestone's closing tests: the boot, the play with its save, and that save loaded.
 
 | launch | link | outcome | cause | fix |
 |---|---|---|---|---|
@@ -1357,6 +1413,9 @@ its stage 3b1 (step 6), 111 and 112 its stage 3b2 (step 7), 113 to 117 its stage
 | 121 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 94 s, the DLC boxes, the walk, the save at 186 s (1,553,514 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3d's play |
 | 122 | + stage 3e (`link_m3e/s1`: the PE header at 0x120 by a stub of computed length, `.rsrc` in the resource updater's layout and equal raw, the updater's slack and the CheckSum after the link; `C:\fnv-toolchain\image_diff\snapshot_3e`), linked into the link folder after its checkpoint was reproduced (23c1fa3b...), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3e's boot |
 | 123 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 93 s, the DLC boxes, the walk, the save at 187 s (1,553,362 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3e's play |
+| 124 | + stage 3f (`link_m3f/s1`: stage 3e's code and layout, no byte changed; `link.py` records and prints the whole-image checkpoint; `C:\fnv-toolchain\image_diff\snapshot_3f`), linked into the link folder after both checkpoints were reproduced (8dcc6278..., equal to your image's; 23c1fa3b... by five fields), no debugger, `--windowed --seconds 120 --shot 90` | **the main menu**: the picture at 90 s shows Continue, New, Load, Settings, Credits, Downloadable Content and Quit; alive at the time limit, its window in front, 0 exceptions, no game program started; your files as they were | | stage 3f's boot |
+| 125 | same, no debugger, `--windowed --seconds 330 --play tools/play/goodsprings_save.txt` | the menu at 64 s, Goodsprings at 94 s, the DLC boxes, the walk, the save at 186 s (1,555,958 bytes), the game's own exit, code 0, at 192 s; 0 exceptions, no game program started; your files as they were | | stage 3f's play |
+| 126 | same, no debugger, `--windowed --seconds 330 --play tools/play/load_save.txt`, with 125's save placed in the run's folder (`--place-save`) | **the save loads after a relaunch, through the Load menu**: the Load menu at 68 s; "#0001 fnvrelink01" (level 1, Drifter, 3 min 2 s) and "Load this game?" at 72 s; loaded at 102 s into 125's saved view; five play pictures to 142 s; the game's own exit, code 0, at 145 s; 0 exceptions, no game program started; the placed save unchanged; your files as they were | | milestone 3's closing load |
 | original 69-71 | your plain image (`_oep`), no debugger, the same scripts | new game, walk, save (1,552,441 bytes), exit 0; its save through the Load menu, exit 0; **the relink's save, loaded by the original, shows the view the relink shows** (71) | | compared below |
 | original | your plain image under the same probe (erratum to milestone 1's row, which read "still running after 12 s, no launcher, settings unchanged" as a pass) | the Steam stub never hands over: 64 DLLs, no Direct3D or steam_api, nothing of the game in 45 s. The earlier "still running after 12 s" was this, not a pass | the stub is the image's entry point | the probe runs `<image>_oep.exe`, a copy with the real entry point 0x00ecc4db in the header |
 | original | `_oep` copy (runs 6-10 of the original) | adapter check at 0.5 s (returns false), atlas parser at 2.9 s, Havok registration; still running at the time limit | | |

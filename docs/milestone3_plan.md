@@ -484,6 +484,8 @@ be rebuilt from source.
 | the time stamp (4 bytes at 0x128), the checksum (4 at 0x178) | the link's own | zeroed, as the kit's checkpoint does (at e_lfanew + 8 and + 88: 0x128 and 0x178 once e_lfanew is 0x120) |
 | the debug directory's time stamp (4 bytes at file offset 0xc0fe14), the CodeView record's GUID (16 at 0xcffe98) and age (4 at 0xcffea8) | the link's own; the GUID is random per link; the age is 1 for a new PDB, the original's 1 too | zeroed by the checkpoint like the header's stamps (decision b). `/DEBUG` puts the directory and the record at the original's places (Part 2) |
 | the PDB path in the record | | **not a difference**: `/PDBALTPATH:<the original's 55-character path>` writes it as a record, like a name (decision b), while the PDB itself goes to the link folder (`/PDB:`) |
+| SizeOfInitializedData (4 bytes at 0x140) | Windows' resource updater rewrote it after the original's link, as the sum of the initialized sections' raw sizes; link.exe writes the sum of their virtual sizes rounded to the file alignment, `.data`'s `.bss` tail included, under every input form (stage 3e) | a known difference of 4 bytes (stage 3e's D3b), zeroed by the checkpoint. `.reloc`'s raw size is in the updater's sum, so its rule would still differ |
+| `.reloc`'s size: its VirtualSize and SizeOfRawData (8 bytes at 0x310 and 0x318), and the original's 76,288 bytes of zeros past the relink's end | link.exe's estimate, 2c + 10 × min(c, P), which reproduces every stage's size from its inputs; the original's 821,732 needs about 38,000 fixups no input of its kind supplies, and the updater keeps `.reloc`'s size when it moves the section (stage 3e) | a known difference (D4): no padding, no fitted object. The base relocation directory is equal, and the checkpoint ends where it ends (stage 3f) |
 | the IAT's order inside a DLL (not yet pinned) | link.exe's own resolution order | three candidates (Part 2, imports); failing those, a post-link step that reorders the IAT's slots and the references to them: it only moves bytes our objects produced |
 | `.rsrc` as cvtres writes it | three fields and the alignment (Part 2) | a resource writer of ours that lays out the user's resources the original's way |
 
@@ -1077,6 +1079,41 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
   bytes of the header's directories), the wrapper's header fields (entry point, number of sections, size of image), and
   `.bind` with its section header. The record's path is the original's (a record, `/PDBALTPATH`): not on the list.
 - **Depends on**: 3e. **Boot**: the manager's full play test, and the static checks rerun on the new relink.
+- **What the stage found** (gate G1; `docs/link.md`, "What `link.py` does", step 12):
+  - **The cut.** "`.bind` left out" means a length, and the relink's end (0xf43000, `.reloc`'s raw end) cannot be
+    read from the original's own headers: `.reloc`'s sizes are themselves known differences, and the original's
+    `.reloc` ends at 0xf55a00. The one offset inside `.reloc` both files' headers give is the end of the base
+    relocation directory, 0x00f406a8, so the checkpoint ends there. Past it the rest of `.reloc` must be zeros (the
+    relink's 10,584 bytes, the original's 86,872) and the file must reach `.reloc`'s raw end, or the checkpoint
+    refuses: every byte of the relink is hashed, zeroed as a listed item, or checked to be zero.
+  - **The list, read from the headers.** 14 items, 326 bytes, at the same offsets in both files: the first 14 rows of
+    `docs/link.md`'s list, the record's age among them (equal while the PDB is new); the last three lie past the
+    cut. Every offset comes from the file's own headers (e_lfanew, the COFF and optional headers, data directories
+    4, 5 and 6, the section table).
+- **Decided at G1** (the manager's answers): the cut at the directory's end with its two refusals; a recorded check,
+  not a gate, which `link.py` prints last with "equal" or the runs that differ (a modified build differs by design,
+  and other copies of the DLLs the import hints are read from give another value against the same image); step 7's
+  command on both files in one line.
+- **Measured** (commits 5998baa and 8fe49c7; `docs/link.md` step 12, "Checks of the executable", launches 124 to 126):
+  - The checkpoint, `python tools/layout_diff.py --checkpoint <relink> <image>`:
+    `8dcc62789d44e1014036fbd1f08278e1e8977df0a395fd89c87c606512c29490` for the stage relink (`link_m3f/s1`), its
+    second link (`s1b`), the link into the link folder, stage 3e's relink and your plain image. The 24 runs (258
+    bytes) of the raw comparison all lie in the 14 items; after the zeroing none differs. One flipped bit in `.text`,
+    the PDB path or the relocation directory changes the value; in the GUID or the stub area it does not.
+  - The relink is stage 3e's: by `tools/layout_diff.py --label 3f` the file has 16,002,821 of 16,549,704 bytes equal
+    at the same offset, 24 runs and 258 bytes differ [3e: the same], every symbol at its original address; the
+    generated objects (`globals.obj`, `code.obj`, `aliases.obj`, `imports.obj`, `rsrc.obj`, `stub.bin`) and
+    `code_islands.json` (75e3d977) byte-identical to 3e's; the five-field checkpoint `23c1fa3b...` on all three
+    links. link.exe 0 unresolved, 0 LNK2005, 4 LNK4078; the gates pass.
+  - Static checks on `snapshot_3f` (stop / debt / note / OK): W1 1 / 270 / 4,136 / 144,739, W5 1 / 0 / 1,110 /
+    171,744, W7 0 / 0 / 74 / 49,276, W8 0 / 146 / 82 / 85,460, coarse 0 / 146 / 85 / 85,291: all 3e's, item by item
+    (W8 by address, kind, class and severity).
+  - The milestone's closing tests, without a debugger, on the link into the link folder: launch 124 the main menu;
+    125 Goodsprings, the walk, the save (1,555,958 bytes) and the game's own exit with code 0; 126 that save
+    loaded through the Load menu after a relaunch, 30 s of play and the game's own exit with code 0. Your files as
+    they were after each.
+- **Done 2026-11-05.** Milestone 3 is done: the relink is byte-identical to your plain image but for the list of
+  known differences, each with its cause, and step 7's checkpoint states it as one value.
 
 ## The trial links and their records
 
