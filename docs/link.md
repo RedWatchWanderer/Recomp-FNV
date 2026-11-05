@@ -1701,7 +1701,8 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   `code.obj` alone (the v2 inventory's six thunk islands for three) made link.exe keep other copies of identical code
   for 3,260 static names, by our reading its `/OPT:ICF` folding, and moved `WinMain` by 320 bytes
   (`docs/ghidra_reanalysis.md`, "The switch, measured"). Milestone 3 pins those choices: `/OPT:NOICF` since stage
-  3a, and every piece keyed by its original address.
+  3a, and every piece keyed by its original address. `docs/rebuild.md` step 7 states the result as one value, the
+  whole-image checkpoint (step 12).
 
 ## RTTI hierarchies: option A (decided by the manager, 2026-11-03)
 

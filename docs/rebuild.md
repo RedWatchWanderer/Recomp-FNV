@@ -16,7 +16,7 @@ machine. `[unverified: <where>]` marks a statement taken from that document, or 
 
 | | |
 |---|---|
-| Works | The rebuild links with no unresolved symbol. It boots to the main menu, starts a new game in Goodsprings, walks among the town's actors, saves, quits with exit code 0, and loads that save after a relaunch, all without a debugger (launches 42-73 of `docs/link.md`, and the kit trial below); after link rules 1-7 the same
+| Works | The rebuild links with no unresolved symbol. It boots to the main menu, starts a new game in Goodsprings, walks among the town's actors, saves, quits with exit code 0, and loads that save after a relaunch, all without a debugger (launches 42-73 of `docs/link.md`, and the kit trial below); milestone 3's relink did the same at every stage, byte-identical to your executable but for the listed differences by its end (launches 107 to 126, the last three on the final relink: the boot, the play with its save, and that save loaded); after link rules 1-7 the same
 sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. The kit trial, following this document from a fresh clone, rebuilt the project's current relink byte for byte apart from the link's time stamp, and booted it, played the Goodsprings test, saved, and loaded that save, each run ending with exit code 0 and your files as they were; without Ghidra it rebuilt another relink, which booted, played and saved the same way (section 3, step 6). |
 | Does not work yet | The rebuild is byte-identical to your executable but for the listed differences (milestone 3, done 2026-11-05: section 3, step 7, whose checkpoint comes out equal for both files). Each has its cause: Steam's wrapper (its `.bind` section and signature, its header fields, the bytes 0x40..0x120 it rewrote), Windows' resource updater (its rewrite of SizeOfInitializedData), the link's own stamps (time stamps, checksum, the PDB's GUID and age), and `.reloc`'s size, link.exe's estimate (section 7). So anything that relies on addresses meets the original's layout, but no plugin (NVSE or another) has been run on the relink yet. One crash while walking in five runs without a debugger (launch 62), not seen in 12 walks since link rules 1 and 2 (section 7). The snapshot's relink wrote extra change records into every save and had seven casts testing the wrong class; link rules 1 and 3 fixed both (section 7). Part of the program still comes from your own executable at link time (the debt, section 1). |
 | For whom | Someone with Fallout: New Vegas 1.4.0.525 on Windows who wants the plain game rebuilt from source, to study the engine or to build changes on. Not for playing. Nothing here changes the game yet: spellcasting (Track B) comes later, as patches on top of this. |
@@ -541,6 +541,11 @@ the first's): stop, debt, note and OK in the columns' order, counted over the JS
 | W6 runtime | writable-data items at five moments, and save elements | 13 | 9 (import slots, class D) | 108 (87 data items, 21 save elements) | 31,064 | 0, 9, 19, 31,593 (p1 only) |
 | W7 pe | 48,698 items | 55 | 10 | 747 | 47,886 | 3, 10, 711, 47,945 |
 | W8 reach | 85,684 rows | 32 | 146 | 362 | 85,144 | 0, 146, 250, 85,288 |
+
+Milestone 3 (2026-11-05) reran four of these checks at every stage, each on that stage's snapshot; on the final relink
+(`C:\fnv-toolchain\image_diff\snapshot_3f`): W1 1, 270, 4,136, 144,739; W5 1, 0, 1,110, 171,744; W7 0, 0, 74, 49,276;
+W8 0, 146, 82, 85,460 (coarse 0, 146, 85, 85,291): stop, debt, note, OK (`docs/link.md`, "Checks of the executable").
+W2, W3, W4 and W6 were not rerun after the link rules.
 
 [unverified: each row from that check's report. Where a report gives stop and debt and not the notes, the notes here
 are its findings minus the two: W1 8,774 (its "the rest"), W3 4,698, W7 747, W8 362. W2's row is over its 18,152

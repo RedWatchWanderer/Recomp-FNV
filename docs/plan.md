@@ -178,7 +178,7 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       compiled, see docs/image_diff/compiled.md
 - [ ] Triage mismatches in order: section alignment/padding, thunk ordering, string pooling
       (`/GF`), COMDAT folding (`/OPT:ICF`), then individual units.
-- [ ] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
+- [x] Milestone: byte-identical relink. Only now does a *modified* build mean anything.
       Planned 2026-11-04: `docs/milestone3_plan.md` (the gap measured, the linker's mechanisms tested on trial links,
       what cannot match, and eight stages 3a-3f, each one worker session with raw-byte acceptance; the measurement
       tool is `tools/layout_diff.py`). Stage 3a done 2026-11-04 (the original's link options, the kept set by original
@@ -196,7 +196,13 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       the two debug values, the relocation sets equal; launches 120 and 121; `docs/link.md` step 10). Stage 3e done
       2026-11-05 (the PE header at the original's offset, `.rsrc` equal raw, every header field and directory equal but the
       known differences by cause; the file 16,002,821 of 16,549,704 bytes equal at the same offset; launches 122 and 123;
-      `docs/link.md` step 11). Next: 3f.
+      `docs/link.md` step 11). Stage 3f done 2026-11-05 (one whole-image checkpoint, equal for the relink and the plain
+      image, `8dcc62789d44e1014036fbd1f08278e1e8977df0a395fd89c87c606512c29490`; launches 124 to 126, the last the save
+      loaded after a relaunch; `docs/link.md` step 12). **Milestone 3 done 2026-11-05**: the relink is the owner's plain
+      image but for the known differences (`docs/link.md`, "Checks of the executable": the wrapper's, the resource
+      updater's, the link's own stamps, `.reloc`'s size), each with its cause. What remains of it is the debt
+      (`docs/link.md`, "The debt": the image's bytes that source should replace), the inventory follow-ups named in
+      `docs/milestone3_plan.md` (3b2, 3d), and a kit re-trial from a clean folder with step 7's new command.
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).
