@@ -193,7 +193,10 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       original's, the import directory equal byte for byte; `CONST` the original's 31 writable bytes, its address with
       3d; launches 118 and 119; `docs/link.md` step 9). Stage 3d done 2026-11-05 (the writable data at its original
       addresses with the runtime's state at one storage: `.text`, `.data`, `.tls` and `CONST` equal raw, `.rdata` but for
-      the two debug values, the relocation sets equal; launches 120 and 121; `docs/link.md` step 10). Next: 3e.
+      the two debug values, the relocation sets equal; launches 120 and 121; `docs/link.md` step 10). Stage 3e done
+      2026-11-05 (the PE header at the original's offset, `.rsrc` equal raw, every header field and directory equal but the
+      known differences by cause; the file 16,002,821 of 16,549,704 bytes equal at the same offset; launches 122 and 123;
+      `docs/link.md` step 11). Next: 3f.
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).

@@ -60,7 +60,7 @@ table's slots or the thunks' bytes; the rest is [unverified: `docs/link.md`, "Th
 | aliases at a short vftable, given the original's bytes | `globals.obj` | 1,081 names | |
 | external COMDAT variables in the original's layout (36 zeros, 1 with your bytes), and 5 vftables the decomp declares as plain data | `globals.obj` | 37 + 5 names | 16 + 124 |
 | the original's RTTI records of every placed class (2,182 locators, 2,015 hierarchies and base-class arrays, 2,389 base descriptors) and 1,850 type descriptors | `globals.obj` | 8,601 records | about 180 KB |
-| your executable's 17 resources, rebuilt (the manifest with them) | `original.res` | 17 | |
+| your executable's 17 resources, rebuilt (the manifest with them); since milestone 3's stage 3e laid out by `rsrc.obj` as Windows' resource updater laid out the original's | `rsrc.obj` (`original.res` before stage 3e) | 17 | |
 
 Several counts in this table are older than the snapshot the static checks compared, whose own link record says 8,615
 RTTI records (2,187 locators, 2,018 hierarchies, 2,018 base class arrays, 2,392 base descriptors), 1,853 copied
@@ -643,7 +643,7 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 | `C:\fnv-toolchain\image\` | your plain executable and its `_oep.exe` copy | no, never |
 | `C:\fnv-toolchain\obj\` | the 2,988 objects | no, never |
 | `C:\fnv-toolchain\ghidra_v2\` | the Ghidra project of your image (step 6, 0.4 GB) | no, never |
-| `C:\fnv-toolchain\link\` | the relink, its map, `globals.obj`, `code.obj`, `aliases.obj`, `original.res`; the probe's `prefs_backup\`, `owner_saves\` (a verified copy of your Saves folder), `saves\` and `shots\` | no, never |
+| `C:\fnv-toolchain\link\` | the relink, its map and PDB, `globals.obj`, `code.obj`, `aliases.obj`, `imports.obj`, `rsrc.obj`, `stub.bin` and `rt\`; the probe's `prefs_backup\`, `owner_saves\` (a verified copy of your Saves folder), `saves\` and `shots\` | no, never |
 | the run's save folder | `C:\fnv-toolchain\link\saves\<time>\`, or `--saves`: on the drive of your Documents folder (step 8) | no, never |
 | `C:\fnv-toolchain\link_nortti\` | the second link, for the RTTI work list (section 5) | no, never |
 | `C:\fnv-toolchain\results\` | build-and-match results | no |
