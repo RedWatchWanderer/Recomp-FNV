@@ -13,7 +13,7 @@ python tools/launch_probe.py               # one run under a minimal debugger ->
 
 Apply `patches/*.patch` to the `fnv_decomp` clone first (`git am`, on a branch): they fix the source the objects are
 built from (below). Everything `link.py` writes that holds bytes of the game (the executable, edited objects,
-`globals.obj`, `code.obj`, `original.res`) goes to `C:\fnv-toolchain\link`, outside the repository; `tools/out/`
+`globals.obj`, `code.obj`, `rsrc.obj`) goes to `C:\fnv-toolchain\link`, outside the repository; `tools/out/`
 gets JSON with addresses and names only (gitignored). Nothing is ever shared.
 
 Link options are the original's (findings section 10): `link.exe` 9.00.30729.01, `/SUBSYSTEM:WINDOWS /BASE:0x400000
@@ -868,6 +868,119 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
       bytes). What differs is stage 3e's and 3f's: the headers, `.rsrc`, `.reloc`'s size, the record's GUID and the
       debug time stamp, and the wrapper's `.bind` and signature.
 
+11. **The headers, `.rsrc` and `.reloc`** (milestone 3, stage 3e: `docs/milestone3_plan.md`, section 3e; `plan_stub`,
+    `default_stub`, `rich_records`, `rich_checksum`, `pe_header_offset`, `stub_check`, `post_link`, `pe_checksum`, and
+    `tools/gen_rsrc.py`). The PE header stands at the original's offset, the resource section is the original's byte
+    for byte, and what still differs in the headers has a stated cause.
+    - **The PE header at the original's e_lfanew, 0x120** (the plan's decision c). link.exe writes, in order:
+      - its DOS stub;
+      - the Rich header: DanS and three zero dwords (16 bytes), 8 bytes per record, then `Rich` and the key (8);
+      - 8, 16 or 24 bytes of zeros: 8 × (1 + ((key >> 5) mod 3));
+      - the PE header.
+
+      The key is the Rich header's checksum. It adds the stub's length, each stub byte rotated left by its offset
+      (e_lfanew's four bytes skipped), and each record's `@comp.id` value rotated left by its count. So the zeros follow
+      the stub's length, its content, and every record's count. Measured at the stage's gate G1 on 69 links, with 0
+      mismatches: probe links over stub lengths, record counts and stub contents, and the relinks of every stage. The
+      plan's "24 bytes of zeros" was one of the three values. With stage 3d's 8 records, a 176-byte stub would have put
+      the PE header at 0x118.
+      - **The length, computed at every link.** A probe link of one object of link.py's own, a `ret`, into
+        `stub_probe\` gives two things: link.exe's own default stub (the 128 bytes before the probe's Rich header) and
+        link.exe's own record (145.30729, count 1). The probe also checks the rule on your link.exe.
+      - **The records.** link.exe counts every object on the line and every member it pulls by its `@comp.id`; an
+        object without one counts under 0.0. `rich_records` tallies the same for the link's inputs: each object, and
+        each member of link.py's own archives (/INCLUDE pulls them whole). The tally reproduces stage 3d's 8 records
+        count for count.
+      - **The stub.** It is the default stub padded with zeros to the shortest length, a multiple of 8, whose checksum
+        puts the PE header at your image's e_lfanew: `stub.bin`, `/STUB`. Today that is 184 bytes, with 7 records
+        (key 747d6917, 24 zeros):
+        - 0.0 ×5 (the 5 generated objects);
+        - 110.50727 ×1 (the vc8 unit);
+        - 131.30729 ×198 and 132.30729 ×2,783 (SP1, C and C++);
+        - 132.21022 ×274 (RTM);
+        - 149.30729 ×64 (MASM);
+        - 145.30729 ×1 (link.exe itself).
+
+        cvtres's record (148.30729) left with `original.res`.
+      - **The DOS header.** The stub keeps link.exe's DOS header fields (bytes in the last page 144, pages 3), which
+        are your image's, so the DOS header before e_lfanew is equal. The bytes 0x40..0x120 are link.exe's stub and
+        Rich header: a known difference of 224 bytes (Part 3).
+      - **After the link**, `stub_check` (`checks`, `stub`) confirms e_lfanew 0x120 [0x120], the records and the key
+        as planned, and the DOS header equal. It is not a gate: the image runs with its PE header anywhere.
+      - **A modified build.** The key sums every record's count, so an added object can need another length.
+        link.py computes it at every link; the probe and the tally take 0.6 s.
+    - **`.rsrc`, laid out as Windows' resource updater laid out the original's.** Every padding run in the original's
+      section is the pattern `PADDINGXXPADDING` from the run's start: the 6 bytes between resources, the 2 after the
+      last, and the 376 bytes of file-alignment slack past the virtual size. That is the signature of
+      BeginUpdateResource, UpdateResource and EndUpdateResource. A probe of our own, linked by link.exe and cvtres and
+      then given new resources by the updater, came out with exactly the original's traits:
+      - version 4.0 in every directory table (cvtres writes 0.0);
+      - GetACP()'s code page in every data entry (1252; cvtres writes 0);
+      - the data from the directory's end, every item aligned to 4 (cvtres: from a 16-byte boundary, aligned to 8);
+      - every gap and the section's slack filled with the pattern;
+      - SizeOfInitializedData rewritten as the sum of the initialized sections' raw sizes;
+      - `.reloc` and the CheckSum left as link.exe wrote them.
+
+      So the original's `.rsrc` was written after its link, by a post-build step through that updater.
+      `tools/gen_rsrc.py` writes `rsrc.obj` in place of `original.res` through cvtres. It holds one `.rsrc$01`,
+      read-only (0x40000040: link.exe keeps an object's flags, where it makes cvtres's `.rsrc` read-only itself), with
+      the directory and the data in the updater's layout and a DIR32NB relocation at each of the 17 data entries. From
+      your image, as `original.res` was made: the resources and each entry's code page. The updater's rules: the
+      version, the alignment and the fill. The tables, entries and strings are in cvtres's order, which is also the
+      original's: the tables breadth first, then the data entries, then the name strings. Every table, entry, string
+      and data item is checked against your image's offsets.
+    - **After the link, the updater's slack and the CheckSum** (`post_link`; the manager's D3a at G1). link.exe writes
+      the slack past `.rsrc`'s virtual size as zeros. `post_link` fills it with the updater's pattern, by its rule, and
+      recomputes the CheckSum as `/RELEASE` computes it (`pe_checksum`, which first reproduces link.exe's own CheckSum
+      on the file link.exe wrote). It writes no byte of your image. The updater left the original's CheckSum as
+      link.exe wrote it; the checkpoint zeroes the field either way.
+    - **SizeOfInitializedData: a known difference of 4 bytes** (D3b). link.exe writes the sum of the initialized
+      sections' virtual sizes, each rounded up to the file alignment, which counts `.data`'s merged `.bss` tail: 4,276,224.
+      That holds under every input form and all three linkers, measured with probe links. The original holds the
+      updater's rewrite, the sum of the raw sizes, 3,637,248. `.reloc`'s raw size is in that sum, so the updater's rule
+      would still differ here by 76,288.
+    - **`.reloc`'s size: link.exe's own, a known difference** (D4). link.exe sizes `.reloc` before it writes the base
+      relocations: VirtualSize = 2c + 10 × min(c, P). P is the image's pages before `.reloc` ((RVA − 0x1000) / 0x1000,
+      every section counted). c is the DIR32 fixups of every contribution that ends up in the image, whatever the
+      target: fixups to absolute symbols count, though they get no base relocation. A LARGEST COMDAT counts every copy
+      that becomes the current one in link order. Not counted: discarded ANY, SAME_SIZE and EXACT_MATCH copies,
+      LNK_REMOVE and LNK_INFO sections, `.debug$S`, DIR32NB and REL32.
+      - Measured with probe links, and predicted from the inputs of the stage relinks by a script: 745,156 for this
+        stage and stage 3d (c 353,063, P 3,903), and 744,932 for stage 3c2, all exactly.
+      - The 10,268 zero bytes after our directory: 2 × 1,132 fixups with no base relocation (1,084 to `__tls_array`, 48
+        to globals.obj's absolute constants), and 8,004 from the page term.
+      - The original's 821,732, at the same P, would need 39,420 such fixups. The unedited objects and the original's
+        runtime members give 360,266 under the rule, so nothing of the original's kind of inputs supplies the 38,000
+        more.
+      - The updater moves `.reloc` when `.rsrc` changes pages but keeps its sizes (a probe). So the original's size
+        is link.exe's estimate at a link we cannot see (with a larger pre-update `.rsrc`, say) or another tool's.
+      - Not padded: a record that lands on 821,732 would be a fitted object. Known: `.reloc`'s VirtualSize and
+        SizeOfRawData, and the original's 76,288 bytes of zeros past the relink's end. The base relocation directory
+        is equal.
+
+    The stage's relink is `link_m3e/s1`. Measured by `tools/layout_diff.py --label 3e`, which now also prints every
+    header field and section header field at its file offset, the stub and Rich header, `.rsrc` item by item, `.reloc`,
+    and every differing run of the file by what it is:
+    - e_lfanew 0x120 [0x120]; the DOS header before it is equal.
+    - `.rsrc` is at 0x01274000, 834,184 bytes virtual [834,184], with **834,560 of 834,560 raw bytes equal** [30,928]:
+      tables 24 of 24, strings 2 of 2, data entries 17 of 17, data 17 of 17 (833,164 bytes), gaps 4 of 4 (8 bytes), and
+      the slack 376 of 376.
+    - Every directory but the security directory is equal, the resource directory's entry among them.
+    - 20 of 151 header fields differ, each a known difference:
+      - the wrapper's: NumberOfSections, AddressOfEntryPoint (ours `_WinMainCRTStartup`, 0x00ecc4db), the security
+        entry's 2, and `.bind`'s section header (10 fields, none in the relink);
+      - the link's own: TimeDateStamp and CheckSum;
+      - SizeOfInitializedData;
+      - `.reloc`'s: its VirtualSize and SizeOfRawData, and SizeOfImage (the wrapper's too).
+    - Everything stage 3d measured is unchanged:
+      - `.text`, `.data`, `.tls` and `CONST` are equal raw;
+      - `.rdata` but the record's GUID and the debug time stamp (20 bytes);
+      - the base relocations: 351,931 in both, none on one side only;
+      - every symbol at its original address.
+    - The file: 16,002,821 of 16,549,704 bytes equal at the same offset [15,198,974]. 24 runs differ, 258 bytes in
+      all, each on the list of known differences ("Checks of the executable"), and the original has 546,632 bytes past
+      the relink's end.
+
 ## Measured, step by step
 
 Each row is `python tools/link.py --step <step>` on the objects built from the patched clone (the steps are
@@ -981,7 +1094,10 @@ every data island. Each is a place where source should replace the original's by
 
 - **Headers**: subsystem (Windows GUI), image base 0x00400000, DLL characteristics (terminal-server aware only: no
   ASLR, no DEP opt-in), OS and subsystem version 5.0, section alignment 0x1000, file alignment 0x200, 1 MB stack and
-  heap reserve, linker version 9.0, file characteristics (executable, 32-bit): all equal to the original's.
+  heap reserve, linker version 9.0, file characteristics (executable, 32-bit): all equal to the original's. Since
+  stage 3e the PE header stands at the original's e_lfanew, 0x120 (`checks`, `stub`: the records and the key as
+  planned, the DOS header before it equal). Every header field, directory and section header equals the original's
+  except the known differences below (`tools/layout_diff.py`, `header_fields`).
 - **Entry point**: `_WinMainCRTStartup`, the runtime's; `_WinMain@16` is the recipe's WinMain
   (`?FUN_0086a850@@YGHIIII@Z`).
 - **Imports**: since stage 3b2, exactly the original's 280 functions from its 17 DLLs, each at the original's IAT
@@ -992,12 +1108,12 @@ every data island. Each is a place where source should replace the original's by
   Before stage 3a, 271: kernel32 lacked `CreateFileW` and `GlobalMemoryStatus`, user32 the six window-hook and
   window-text functions, wsock32 #12, all called from listed functions the prune left out and dead in the original
   too (`docs/image_diff/reach.md`, `pe.md`).
-- **Sections** since stage 3d (the original's in brackets):
-  - `.text` 12,440,971, `.rdata` 1,716,300, `.data` 977,564 (262,656 of it in the file), `.tls` 709 and `CONST` 31:
-    each the original's size, at the original's address;
-  - `.rsrc` 834,208 [834,184];
+- **Sections** since stage 3e (the original's in brackets):
+  - `.text` 12,440,971, `.rdata` 1,716,300, `.data` 977,564 (262,656 of it in the file), `.tls` 709, `CONST` 31 and
+    `.rsrc` 834,184: each the original's size, at the original's address. `.rsrc` is equal raw since stage 3e
+    (834,560 of 834,560 bytes; 834,208 bytes [834,184] before it);
   - `.reloc` 745,156 [821,732]. Its base relocation directory is the original's, 734,888 bytes. The rest of both
-    sections is zeros; why their sizes differ is stage 3e's question;
+    sections is zeros. The size is link.exe's estimate, 2c + 10 × min(c, P) (step 11), and a known difference;
   - no `.bind` (the Steam wrapper's).
 
   The file is 16,003,072 bytes [16,549,704]. Stage 3b2's relink, in bytes (the original's in brackets, stage 3b1's in
@@ -1023,7 +1139,34 @@ every data island. Each is a place where source should replace the original's by
   3c2 `CONST` is the original's 31 bytes, writable (0xc0000040), at 0x01276000 [0x01273000] until stage 3d brings
   `.data` (987,872 bytes [977,564]) to the original's size; since stage 3d it stands there.
 - **Directories**: TLS present without callbacks, resources, base relocations; since stage 3c1 a debug directory with
-  the CodeView record (`/DEBUG`), both at their original addresses; no load-config.
+  the CodeView record (`/DEBUG`), both at their original addresses; no load-config. Since stage 3e every directory
+  entry equals the original's but the security directory's (the wrapper's signature).
+- **Known differences, by file offset** (since stage 3e; the original's file, the relink's where they differ; stage 3f's
+  checkpoint is this list). The cause of each is the wrapper's, the resource updater's, the link's own, or `.reloc`'s
+  size:
+
+  | offset | bytes | what | cause |
+  |---|---:|---|---|
+  | 0x40..0x120 | 224 | link.exe's DOS stub and Rich header; the original's area holds neither | the wrapper rewrote it (Part 3) |
+  | 0x126 | 2 | NumberOfSections: 7 [8] | the wrapper's `.bind` |
+  | 0x128 | 4 | TimeDateStamp | the link's own |
+  | 0x140 | 4 | SizeOfInitializedData: 4,276,224 [3,637,248] | the updater's rewrite (the sum of the raw sizes), `.reloc`'s raw size in it |
+  | 0x148 | 4 | AddressOfEntryPoint: 0x00acc4db, `_WinMainCRTStartup` [0x010092ee] | the wrapper's stub in `.bind` |
+  | 0x170 | 4 | SizeOfImage: 0xff6000 [0x107b000] | the wrapper's `.bind`, and `.reloc`'s size |
+  | 0x178 | 4 | CheckSum | the link's own (recomputed by `post_link`) |
+  | 0x1b8 | 8 | the security directory entry: 0, 0 [0xfc7200, 5,448] | the wrapper's stripped signature |
+  | 0x310 | 4 | `.reloc`'s VirtualSize: 745,156 [821,732] | `.reloc`'s size (step 11) |
+  | 0x318 | 4 | `.reloc`'s SizeOfRawData: 745,472 [821,760] | `.reloc`'s size |
+  | 0x330..0x358 | 40 | `.bind`'s section header (none in the relink) | the wrapper's |
+  | 0xc0fe14 | 4 | the debug directory's time stamp | the link's own |
+  | 0xcffe98 | 16 | the CodeView record's GUID | the link's own |
+  | 0xcffea8 | 4 | the record's age (equal while the PDB is new) | the link's own |
+  | 0xf43000..0xf55a00 | 76,288 | the original's `.reloc` past the relink's end (zeros) | `.reloc`'s size |
+  | 0xf55a00..0xfc7200 | 464,896 | `.bind` | the wrapper's |
+  | 0xfc7200..0xfc8748 | 5,448 | the signature, past the original's last section | the wrapper's |
+
+  Nothing else differs: the relink's 16,003,072 bytes equal the original's at the same offset but in the first 14
+  rows (`tools/layout_diff.py`, `file_runs`).
 - **Alignment** (since stage 3c1, a gate like RVA 0's, exit 3; `checks`, `alignment`): every packed SSE instruction
   with an absolute operand reaches a target aligned as the original's (1,502 of 1,502), every keyed piece of `.rdata`
   at its original address (15,585 of 15,585 after 3c1a, 15,674 of 15,674 after 3c1b). Since stage 3d the gate covers
@@ -1077,6 +1220,17 @@ every data island. Each is a place where source should replace the original's by
   `iosptrs.obj`'s `_Ptr_cin` at 0x0126fc4c. So it saw the storage cut at 0x0126fae8 and 0x0126fc49, which were the
   stage's two new stops before the classification (3 / 0 / 1,108 / 171,744). Rerun on `snapshot_3c2`, it changes
   nothing (`C:\fnv-toolchain\link_m3d\checks_3c2_rerun`).
+- **Static checks on stage 3e's relink** (`C:\fnv-toolchain\image_diff\snapshot_3e`, of `link_m3e/s1`, its files
+  verified against its `SNAPSHOT.txt` before and after; stop / debt / note / OK; the record is
+  `C:\fnv-toolchain\link_m3e\checks_3e.txt`): W1 1 / 270 / 4,136 / 144,739, W5 1 / 0 / 1,110 / 171,744, W8 0 / 146 / 82
+  / 85,460 and coarse 0 / 146 / 85 / 85,291, all stage 3d's; W7 0 / 0 / 74 / 49,276 [0 / 0 / 93 / 49,257].
+  - W1 and W5 equal stage 3d's item by item.
+  - W7's 19 notes that turned OK are the stage's own: the resource directory entry, the section `.rsrc`, and the 17
+    resources, whose data entries' code pages are now the original's.
+  - W8 equals stage 3d's by original address, kind, class and severity, in both variants. The name an item carries
+    can be another of its address's names, which varies even between two runs on one snapshot.
+  - A first run met a flipped bit in the snapshot's map (Hazards); the numbers are the rerun's after the map was copied
+    again, and the first run gave the same items.
 - **Initialiser tables** (`tools/check_inittab.py`): since stage 3b2, `__xc_a..__xc_z` has 51,142 slots (61,685 until stage 3c1 removed the emptied registration sections) holding
   17,728 entries, the original's count: the 17,725 game initialisers and the runtime's 3, in the original's slots.
   Stage 3b1 had 61,684 slots and 17,741 entries, with 16 of the runtime libraries' own. `__xi_a..__xi_z` has 8. Every
@@ -1293,6 +1447,11 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   So every relink that is booted is linked twice, and the two must give the same checkpoint; and before a static
   check's numbers are taken, every file of its snapshot is verified against the SHA-256 its `SNAPSHOT.txt` recorded
   when it was taken (a file that differs is copied again from the link folder, verified, and every check run again).
+  A fourth flip, in stage 3e: one byte of `snapshot_3e`'s copy of the map changed from 0x39 to 0x31 (a symbol name's
+  `FUN_009398d0` read `FUN_009318d0`) while the file sat on disk, with its size and time unchanged, between the verify
+  after the snapshot was taken and the one after the checks. The map was copied again from the stage's out-dir (whose
+  copy still had the recorded SHA-256), the snapshot verified, and the four checks run again; they gave the same
+  items.
 
 - **A removed section still defines its names to link.exe** (milestone 3, stage 3a's first link, k1). link.exe
   resolves a name to the first definition it reads, also when that definition sits in an `IMAGE_SCN_LNK_REMOVE`
@@ -1465,8 +1624,10 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   and `CONST` equal the original's raw, and `.rdata` does too but for the record's GUID and the debug directory's time
   stamp; the 351,931 base relocations are the original's. So the game's own pointer arithmetic across variables, and
   hard-coded addresses in scripts or plugins such as NVSE, meet the original's layout; no plugin has been run on the
-  relink yet. What still differs is stage 3e's and 3f's: the headers, `.rsrc`, `.reloc`'s size, and the wrapper's
-  `.bind` and signature. Before milestone 3 the layout did not hold still between links either. A change in
+  relink yet. Since stage 3e the PE header stands at the original's offset and `.rsrc` equals the original's raw; what
+  still differs is the list of known differences ("Checks of the executable"): the stub area, the wrapper's fields,
+  `.bind` and signature, the link's stamps, SizeOfInitializedData and `.reloc`'s size. Before milestone 3 the layout
+  did not hold still between links either. A change in
   `code.obj` alone (the v2 inventory's six thunk islands for three) made link.exe keep other copies of identical code
   for 3,260 static names, by our reading its `/OPT:ICF` folding, and moved `WinMain` by 320 bytes
   (`docs/ghidra_reanalysis.md`, "The switch, measured"). Milestone 3 pins those choices: `/OPT:NOICF` since stage
