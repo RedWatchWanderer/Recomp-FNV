@@ -202,7 +202,10 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       image but for the known differences (`docs/link.md`, "Checks of the executable": the wrapper's, the resource
       updater's, the link's own stamps, `.reloc`'s size), each with its cause. What remains of it is the debt
       (`docs/link.md`, "The debt": the image's bytes that source should replace), the inventory follow-ups named in
-      `docs/milestone3_plan.md` (3b2, 3d), and a kit re-trial from a clean folder with step 7's new command.
+      `docs/milestone3_plan.md` (3b2, 3d), and a kit re-trial from a clean folder with step 7's new command (done
+      2026-11-05, `docs/kit_trial_2026-11-05.md`: from a fresh clone and root every checkpoint came out the project's,
+      launches 127 to 129; left as follow-ups: the RTTI work list's link at today's `link.py` (F30) and W2/W4 on
+      today's records (F31)).
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).
