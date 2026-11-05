@@ -2993,8 +2993,12 @@ class Linker:
             if item and item[2]['cls'] == 'library':
                 if first_library is None:
                     first_library = len(slots)
-                slots.append(None)
-                stats['library slots left to the library'] += 1
+                # (stage 3b2: the runtime's own initialiser takes its original slot, by name: wflog's at slot 3 runs
+                # after the two initlocks of slots 1 and 2, which its locale code needs, as in the original)
+                name = self.runtime_initialiser_name(v) if self.level >= 4 else None
+                slots.append((name, 0) if name else None)
+                stats['library slots: the runtime\'s initialiser, by name' if name else
+                      'library slots left to the library'] += 1
                 continue
             c = self.canon(v, code_only=True)
             if c is None:
@@ -3004,6 +3008,22 @@ class Linker:
         cut = first_library if first_library is not None else len(slots)
         self.init_table = [('.CRT$XCT', slots[:cut]), ('.CRT$XCV', slots[cut:])]
         return stats
+
+    def runtime_initialiser_name(self, v):
+        """The public name of the runtime member section placed at original address v (an initialiser of the C++
+        table's library slots: wclog's wflog, iosptrs' init_atexit, locale0's classic_locale), given one where it
+        has none (they are statics), or None."""
+        node = next((n for n, a in getattr(self, 'member_places', {}).items() if a == v), None)
+        if node is None:
+            return None
+        obj = self.objs_by_oid[node[0]]
+        for x in obj.coff.sections[node[1]].symbols:
+            if x.value == 0 and x.storage == 2:
+                return x.name
+        name = '__fnvrt_%08x' % v
+        if not any(d[0] == name for d in obj.extra_defs):
+            obj.extra_defs.append((name, node[1], 0, 0x20))
+        return name
 
     def island_data(self, v):
         return self.canon(v)
@@ -3876,11 +3896,16 @@ class Linker:
                     if table:
                         # an initialiser-table entry stays where its initialiser is the original's runtime code (a
                         # placement); the others' slots hold the recipe's generated initialisers (code.obj's table)
-                        # or are not the original's: the entry is deleted (zero, which _initterm skips)
-                        if not any(t is not None and t[0] != 'game' and t in places for t in targets):
+                        # or are not the original's: the entry is deleted (zero, which _initterm skips). The C++
+                        # table's entries all go: code.obj reproduces that table slot for slot, the runtime's three
+                        # initialisers in their original slots by name (plan_code)
+                        cpp = obj.coff.sections[secn].name.startswith('.CRT$XC')
+                        if cpp or not any(t is not None and t[0] != 'game' and t in places for t in targets):
                             if (oid, secn, n) not in table_drops:
                                 table_drops.add((oid, secn, n))
-                                registrations['entries deleted (the initialiser is no placement)'] += 1
+                                registrations['entries deleted (%s)' % (
+                                    'the C++ table: code.obj\'s holds the slot' if cpp else
+                                    'the initialiser is no placement')] += 1
                             continue
                         registrations['entries kept'] += 1
                     for name, t in zip(names, targets):
