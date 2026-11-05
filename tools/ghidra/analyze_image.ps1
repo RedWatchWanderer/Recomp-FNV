@@ -27,7 +27,7 @@
 #
 # A first analysis takes about 20 minutes for 12 MB of x86 code (8-12 cores, 8-12 GB of heap).
 #
-# usage: powershell -File tools\ghidra\analyze_image.ps1 [-Image <exe>] [-ProjectDir <dir>] [-Out <json>]
+# usage: powershell -ExecutionPolicy Bypass -File tools\ghidra\analyze_image.ps1 [-Image <exe>] [-ProjectDir <dir>] [-Out <json>]
 #        [-Legacy] [-Reanalyze] [-MaxCpu 12] [-TimeoutSeconds 7200] [-HeapSize 12G]
 param(
     [string]$Image = $(if ($env:FNV_TOOLCHAIN) { $env:FNV_TOOLCHAIN } else { 'C:\fnv-toolchain' }) + '\image\FalloutNV_1.4.0.525_plain.exe',
@@ -58,7 +58,11 @@ foreach ($r in $records.Keys) {
     }
 }
 if (-not (Test-Path $Image)) { throw "image not found: $Image (make it with tools\dump_image.py; keep it outside every repo)" }
-. (Join-Path $root 'tools\ghidra_env.ps1')
+$envFile = Join-Path $root 'tools\ghidra_env.ps1'
+if (-not (Test-Path $envFile)) {
+    throw "no $envFile (it names Ghidra and its JDK): install them with tools\get_ghidra.ps1, which writes it, or write its three lines yourself (docs/rebuild.md, section 2)"
+}
+. $envFile
 $headless = Join-Path $env:GHIDRA_HOME 'support\analyzeHeadless.bat'
 if (-not (Test-Path $headless)) { throw "no analyzeHeadless.bat under GHIDRA_HOME=$env:GHIDRA_HOME; run tools\get_ghidra.ps1" }
 $env:GHIDRA_HEADLESS_MAXMEM = $HeapSize

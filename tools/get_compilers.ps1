@@ -7,8 +7,8 @@
 # against the SHA-256 pinned upstream before it is opened. The unpacked trees are checked against the
 # digests fnv_decomp's CI pins (match.yml MSVC_*_DIGEST), so a tree that passes is exactly what CI builds with.
 #
-# usage: powershell -File tools\get_compilers.ps1 [-Dest C:\fnv-toolchain] [-Compilers sp1,rtm,vc8]
-#                                                [-SkipDownload] [-SkipExtract] [-Digest <dir>]
+# usage: powershell -ExecutionPolicy Bypass -File tools\get_compilers.ps1 [-Dest C:\fnv-toolchain] [-Compilers sp1,rtm,vc8]
+#                                                                        [-SkipDownload] [-SkipExtract] [-Digest <dir>]
 # Result: $Dest\sp1 (VC\ + SDK\), $Dest\rtm (VC\), $Dest\vc8 (VC\). Point the environment variables at them:
 #   FNV_MSVC9_ROOT=$Dest\sp1   FNV_MSVC9_RTM_ROOT=$Dest\rtm   FNV_MSVC8_ROOT=$Dest\vc8
 # rtm and vc8 reuse sp1's SDK: msvc.py looks for <root>\SDK, so this script copies sp1\SDK into them too
