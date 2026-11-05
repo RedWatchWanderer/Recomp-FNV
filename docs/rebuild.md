@@ -87,7 +87,7 @@ generated object the project's byte for byte; `tools/out/link.json`, `globals`).
 |---|---|---|
 | Windows | tested on Windows 11 Home (build 26300) only | |
 | the game | Fallout: New Vegas PC **1.4.0.525**, Steam (app 22380). A GOG copy was not tested: `docs/plan.md` names a GOG executable as an alternative to the capture, and nobody has checked one against the fingerprint check [unverified] | Steam |
-| Python | **3.8.2**, standard library; it is the Python on the project's machine, and the kit trial ran every step on it, the decomp's own tools included. `setup.ps1` checks for 3.8 or later | |
+| Python | **3.8.2**, standard library; it is the Python on the project's machine, and both kit trials ran every step on it, the decomp's own tools included. `setup.ps1` checks for 3.8 or later | |
 | git | any recent (2.41 on the project's machine) | |
 | 7-Zip | at `C:\Program Files\7-Zip\7z.exe`: `tools/get_compilers.ps1` and `tools/get_ghidra.ps1` use that path | |
 | Visual C++ 2008 Express **SP1** | `cl` 15.00.30729.01, builds 2,713 units | `tools/get_compilers.ps1` |
@@ -95,15 +95,16 @@ generated object the project's byte for byte; `tools/out/link.json`, `globals`).
 | Visual C++ 2005 **SP1** (from the Feb 2007 Vista SDK) | `cl` 14.00.50727.762, builds 1 unit | `tools/get_compilers.ps1` |
 | the decomp | `momusdigital/fnv_decomp` at upstream **`87eb937`** (2026-11-02), with this project's `patches/` applied | `setup.ps1` |
 | your plain executable | made from your running game; for the Steam 1.4.0.525 it is 16,549,704 bytes with SHA-256 `826949ea2e94e5c7f02f47cd1fdb7edf305ac1c55d02119d64b543ecb486e672` (the project's capture and the kit trial's were this file) | `tools/dump_image.py` |
-| Ghidra | **required to rebuild the project's relink** (step 6): 12.1.4 with a portable Temurin JDK 21.0.13 | `tools/get_ghidra.ps1`: two zips, each checked against a pinned SHA-256, unpacked into `%USERPROFILE%` [unverified: the kit trial used the project's installation and did not run it]. It also writes `tools\ghidra_env.ps1`, which is per machine and not in the repository; with Ghidra installed another way, write that file yourself (below). Used by `tools/ghidra/analyze_image.ps1`, which writes the function list `tools/out_of_scope.py` reads (`tools/out/ghidra_functions.json`), and by the Ghidra check of section 5 (three other checks read its export when present) |
-| disk | about 8 GB under the toolchain root: the ISOs 2.8 GB and the unpacking scratch `work\` 2.5 GB (both can go once the digests match), the three compilers 0.75 GB, Ghidra's project 0.4 GB, your image, the objects, the links and the checks' snapshot 0.5 GB, and the probe's copy of your Saves folder (516 MB on the trial's machine); the clone with the decomp 0.5 GB beside it | the kit trial's root |
+| Ghidra | **required to rebuild the project's relink** (step 6): 12.1.4 with a portable Temurin JDK 21.0.13 | `tools/get_ghidra.ps1`: two zips from GitHub (570 MB and 205 MB), each checked against a pinned SHA-256, unpacked into `%USERPROFILE%`, or into `-HomeDir`, which it makes when missing; `-Downloads` (by default `%USERPROFILE%\Downloads\_ghidra_dl`) keeps the zips. The re-trial ran it with both folders under its own root, since the defaults held the project's installation (60 s): the two trees came out the project's installation file for file. It also writes `tools\ghidra_env.ps1`, which is per machine and not in the repository; with Ghidra installed another way, write that file yourself (below). Used by `tools/ghidra/analyze_image.ps1`, which writes the function list `tools/out_of_scope.py` reads (`tools/out/ghidra_functions.json`), and by the Ghidra check of section 5 (three other checks read its export when present). The first analysis with a newly unpacked JDK raises Windows Firewall's prompt (section 4) |
+| disk | about 8 GB under the toolchain root: the ISOs 2.8 GB and the unpacking scratch `work\` 2.5 GB (both can go once the digests match), the three compilers 0.75 GB, Ghidra's project 0.4 GB, your image, the objects, the links and the checks' snapshot 0.5 GB, and the probe's copy of your Saves folder (516 MB on the trials' machine); the clone with the decomp 0.5 GB beside it. Ghidra and its JDK take 1.25 GB more, in `%USERPROFILE%` unless you pass `-HomeDir`, and their zips 0.78 GB, which can go once the install is checked | the kit trials' roots |
 
 The unit counts are the ones `setup.ps1` and `tools/toolchain_env.ps1` print; the three `cl` versions and `link.exe`
 9.00.30729.01 were read from the tools' banners, on the project's machine and on the kit trial's own trees.
 
 **`tools\ghidra_env.ps1` by hand.** `tools/get_ghidra.ps1` writes it; with Ghidra 12.1.4 and a JDK 21 installed
 another way, write these three lines into it, your own folders in place of the project's (the kit trial copied the
-project's file):
+project's file; the re-trial's was written by `tools/get_ghidra.ps1`). Without it, `analyze_image.ps1` stops at once
+and names the script:
 
 ```
 $env:JAVA_HOME = 'C:\Users\<you>\jdk-21'
@@ -112,7 +113,7 @@ $env:GHIDRA_HOME = 'C:\Users\<you>\ghidra_12.1.4_PUBLIC'
 ```
 
 **The compilers.** `tools/get_compilers.ps1` downloads Microsoft's three ISOs from Microsoft's servers: 785 MB,
-938 MB and 1.24 GB (749, 895 and 1,180 MiB; about 55 s at the trial's 50 MB/s). It checks each against the SHA-256
+938 MB and 1.24 GB (749, 895 and 1,180 MiB; about 55 s at the trials' 50 MB/s). It checks each against the SHA-256
 that the decomp pins in `fnv_decomp/.github/ci/compilers.sh`:
 
 - SP1: `6d3b5eedfa461969c5d645871b53002d162a2e238486900d2fdf71774d53fb91`
@@ -121,8 +122,8 @@ that the decomp pins in `fnv_decomp/.github/ci/compilers.sh`:
 
 It then unpacks them without installing anything: 7-Zip plus `msiexec /a`, an administrative install that only
 extracts files. It checks the unpacked trees against the digests the decomp's CI pins, so a tree that passes is
-exactly what CI builds with, and prints `MATCHES fnv_decomp CI` for each. On the project's machine and in the kit
-trial all three trees reproduced CI's digests (`8d83bb2b...`, `3ac1c851...`, `53f5254e...`); along the way msiexec's
+exactly what CI builds with, and prints `MATCHES fnv_decomp CI` for each. On the project's machine and in both kit
+trials all three trees reproduced CI's digests (`8d83bb2b...`, `3ac1c851...`, `53f5254e...`); along the way msiexec's
 error 1308 came up, and was handled, for `vcredist_x86.exe` (SP1) and `vcredistmin_x86.exe` (RTM).
 
 **How the decomp finds them.** `fnv_decomp/tools/msvc.py` reads three environment variables:
@@ -134,10 +135,12 @@ error 1308 came up, and was handled, for `vcredist_x86.exe` (SP1) and `vcredistm
 Each must point at a folder with `VC\bin\cl.exe` (and `VC\include`, `VC\lib`, `SDK\Include`, `SDK\Lib`). On Windows
 it runs the compiler directly; elsewhere it runs it under Wine, in the prefix `FNV_MSVC9_PREFIX` (`FNV_MSVC8_PREFIX` for
 VC 2005). Set the variables with `. tools\toolchain_env.ps1`, which also sets `FNV_TOOLCHAIN` (section 3); in a
-PowerShell you opened yourself, run `Set-ExecutionPolicy -Scope Process Bypass` first (section 4). The kit trial
-dot-sourced it in every PowerShell command that built anything. `-Persist` stores the four variables for your user,
-and a program started before you stored them does not see them, so open a new terminal, or dot-source the script in
-the one you use [unverified: the project's working notes; the trial never stored them].
+PowerShell you opened yourself, run `Set-ExecutionPolicy -Scope Process Bypass` first (section 4); without it the
+dot-source stops with "running scripts is disabled on this system" (the re-trial, in a fresh PowerShell under this
+machine's own policy). Both kit trials dot-sourced it in every PowerShell command that built anything. `-Persist`
+stores the four variables for your user, and a program started before you stored them does not see them, so open a
+new terminal, or dot-source the script in the one you use [unverified: the project's working notes; neither trial
+stored them].
 
 **Your plain executable.** The Steam build keeps its code section (`.text`) encrypted on disk. A stub in an extra
 `.bind` section decrypts it in memory at each launch, after checking in with Steam. So the decomp's fingerprint
