@@ -382,6 +382,8 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    COMMON variables `tools/layout_diff.py` had counted with them are the runtime's).
 6. **The keys: the game's code in the original's order, at its original address plus K** (milestone 3, stage 3b1:
    `docs/milestone3_plan.md`, Part 2 "Section-name sorting" and "The funclets"; `plan_keys`, after the kept set).
+   This step describes stage 3b1's relink. Step 7 (stage 3b2) gives every span below its provider, so K is 0 and no
+   placeholder is left.
    link.exe sorts the contributions of one image section by the name after the `$` (plain `.text` first, then every
    `.text$<key>`, then `.text$x`, `.text$yc`, `.text$yd`), so every kept code section of the objects is named by its
    original address, `.text$<eight lowercase hex digits>` (a COFF long name, `/<offset>` into the string table:
@@ -430,8 +432,8 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
    or a rel32 call or jump target (decoded from every symbol of the map in `.text`) lies inside one; in the stage's
    relink none does (0 and 0, 12,612,374 bytes decoded). The code that the original calls in those spans, the runtime
    above all, is called at the front, in plain `.text`: the 26,082 rel32 of the game's code whose original target lies
-   in a placeholder's span are bound today to the runtime at the front and to link.exe's import thunks
-   (`tools/layout_diff.py` follows each one), none to a placeholder.
+   in a placeholder's span were bound, in stage 3b1's relink, to the runtime at the front and to link.exe's import
+   thunks (`tools/layout_diff.py` follows each one), none to a placeholder.
 
    What proves the bindings right is that byte comparison, made on the stage's relink (`tools/layout_diff.py`, `keys`,
    `shifted_code`): its one run is the whole of 0x00401000..0x00fde58b (12,440,971 bytes, the original's `.text`) at
@@ -1013,9 +1015,10 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
 
   **R8 (`compiled.md`) is closed by stage 3b2**, earlier than planned, by step 1's runtime-owner rule as the original's
   linker applied it (step 7; the manager's D3): objects first, and the library's copy only where it is placed code or
-  a strict definition of an original member. All 6 references to `codecvt<char>::id` (0x011c33e0) and its neighbour
-  reach one storage, globals.obj's `g_011c33e0`: the game's initialiser, and 4 reads in `FUN_00ad4fd0`. No member
-  references the id, and the objects' COMDAT copy of it has 0 references. The address is stage 3c1's and 3d's.
+  a strict definition of an original member. The 5 references to `codecvt<char>::id` (0x011c33e0) reach one storage,
+  globals.obj's `g_011c33e0`: the game's initialiser and 4 reads in `FUN_00ad4fd0`. A sixth reference, to
+  0x011c33e4, reaches the variable there. No member references the id, and the objects' COMDAT copy of it has 0
+  references. The address is stage 3c1's and 3d's.
 
   **The wide-stderr filebuf** (0x0126fbc0, `wflog` here before) **is closed by stage 3b2** too, by step 7's binding
   of writable storage (the manager's decision at G2). Slot 3's initialiser and its destructor now build and destroy
