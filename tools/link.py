@@ -4470,6 +4470,63 @@ class Linker:
             return len(m.group(2)) // 2
         return None
 
+    @staticmethod
+    def literal_bytes(sec, off):
+        """The extent of the literal at offset off of a section: its name's length where it says one, else a string
+        to its terminator (the alignment padding after it is not part of it, as literal_is_original reads it)."""
+        names = [x for x in sec.symbols if x.value == off and x.storage in (2, 3)]
+        for x in names:
+            n = Linker.literal_extent(x.name)
+            if n:
+                return n
+        end = min([x.value for x in sec.symbols if x.value > off] or [len(sec.data)])
+        return len(bytes(sec.data[off:end]).rstrip(b'\0')) + 1
+
+    def hole_census(self, holes, stats):
+        """What holds the original's bytes in each hole of the keyed layout: an object section not keyed (several
+        original places: the split; an extent not the original's), a removed section with an original address (stage
+        3a's deferred sections: nothing kept reaches them, and only the kept-set rule brings them back), or nothing
+        (the original's bytes no object provides and nothing references: an island kept for identity, the debt's
+        second kind). Bytes by class; the rows say per hole."""
+        held = []
+        for obj in self.objs:
+            for sec in obj.coff.sections[1:]:
+                if not self.readonly_data(sec) and not (sec.index in obj.remove and sec.data and
+                                                        not sec.flags & (coff_lib.IMAGE_SCN_CNT_CODE | SCN_MEM_WRITE)):
+                    continue
+                node_keyed = sec.index in obj.keys
+                if node_keyed:
+                    continue
+                places = obj.places.get(sec.index, ())
+                lits = self.literal_places.get((obj.oid, sec.index), ())
+                label = ('a removed section with an original address' if sec.index in obj.remove else
+                         'an object section not keyed')
+                for s, e, a, ok in places:
+                    held.append((a, a + e - s, label))
+                for v, a in lits:
+                    held.append((a, a + self.literal_bytes(sec, v), label))
+        held.sort()
+        starts = [h[0] for h in held]
+        out = collections.Counter()
+        for row in holes:
+            lo, hi = row['hole']
+            cover = {}
+            i = max(0, bisect.bisect_left(starts, lo) - 64)
+            while i < len(held) and held[i][0] < hi:
+                s, e, label = held[i]
+                for x in range(max(s, lo), min(e, hi)):
+                    cover.setdefault(x, label)
+                i += 1
+            by = collections.Counter(cover.values())
+            nonzero = sum(1 for x in range(lo, hi) if x not in cover and (self.prog.read(x, 1) or b'\0') != b'\0')
+            by['nothing (bytes not zero)'] = nonzero
+            by['nothing (zeros)'] = hi - lo - len(cover) - nonzero
+            row['held'] = {k: v for k, v in by.items() if v}
+            for k, v in by.items():
+                out['holes: bytes held by %s' % k] += v
+        stats.update(out)
+        return out
+
     def data_section_kind(self, obj, sec):
         """What a read-only data section holds, for the census: an EH table (.xdata$x), an RTTI record (.rdata$r), a
         literal COMDAT, a vftable, a plain section of the object (several items: a /Od unit's $SG strings among them),
@@ -4621,7 +4678,7 @@ class Linker:
                     where['literal_padding'] = n - ext[0]
                     stats['literal COMDATs longer than their name says'] += 1
                     stats['literal COMDATs longer than their name says, bytes past the literal'] += n - ext[0]
-                spans = [(a, e - s) for s, e, a, ok in places] + [(a, 1) for v, a in lits]
+                spans = [(a, e - s) for s, e, a, ok in places] + [(a, self.literal_bytes(sec, v)) for v, a in lits]
                 if len(bases) != 1:
                     note('objects', kind, 'several original places (the split)' if bases else 'no original address',
                          n, spans=spans, bases=[hx(b) for b in sorted(bases)][:6], **where)
@@ -4631,6 +4688,16 @@ class Linker:
                 if group not in self.DATA_PREFIX:
                     note('objects', kind, 'outside the groups of keyed data (%s)' % group, n, base=hx(base), **where)
                     continue
+                cut = self.vft_cut.get((obj.oid, sec.index))
+                if cut is not None:
+                    # (slots past the original's vftable run, the trap's referents: the bytes can still read as the
+                    # original's structure, other relocated pointers lying there in the original)
+                    note('objects', kind, "longer (vftable slots past the original's run)", n, spans=spans,
+                         base=hx(base), prefix=cut, first_item=min(s for s, e, a, ok in places), **where)
+                    continue
+                if self.data_cut.get((obj.oid, sec.index)):
+                    where['data_cut'] = [[a, b] for a, b in self.data_cut[(obj.oid, sec.index)]][:4]
+                    stats['sections with a piece past an address the original points at (data_cut)'] += 1
                 if not self.same_structure(sec, 0, base, n):
                     first = min([s for s, e, a, ok in places] + [v for v, a in lits])
                     pre = self.structure_prefix(sec, 0, base, n)
@@ -4700,7 +4767,7 @@ class Linker:
                     stats['holes before a piece (gap of 16 or more, or more than its address allows)'] += 1
                     stats['holes, bytes'] += gap
                     rows.append(dict(provider=provider, kind=kind, status='after a hole', base=hx(start), gap=gap,
-                                     bytes=end - start, after=prev[3], after_kind=prev[5]))
+                                     bytes=end - start, after=prev[3], after_kind=prev[5], hole=[prev_end, start]))
                 if al is None:
                     al = max(1, min(own, min(start & -start, 16)))
                 prefix = self.DATA_PREFIX[self.data_group(start)]
@@ -4720,6 +4787,10 @@ class Linker:
                 prev_end, prev = end, p
         stats['keys that two or more pieces carry'] = sum(
             1 for k, v in collections.Counter(r[3] for r in self.data_key_rows).items() if v > 1)
+        holes = [r for r in rows if r['status'] == 'after a hole']
+        self.hole_census(holes, stats)
+        for r in holes:
+            r['hole'] = [hx(x) for x in r['hole']]
         return stats
 
     def undo_kept_set(self):
