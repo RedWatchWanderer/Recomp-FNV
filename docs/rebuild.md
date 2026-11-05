@@ -280,8 +280,8 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    through steps 8 and 9 like the project's (section 0), but none of the checkpoints here holds for it, and its
    relink gives step 7's other value.
 
-7. **Link** (about 3 minutes: 181 to 195 s measured at milestone 3's stage 3b1, link.exe 49 to 53 s of it with 75,000
-   section names; 135 s before milestone 3):
+7. **Link** (about 3½ minutes: 200 to 211 s measured at milestone 3's stage 3b2, link.exe 48 to 52 s of it with 76,000
+   section names; 181 to 195 s at stage 3b1, 135 s before milestone 3):
 
    ```
    python tools/link.py
@@ -289,25 +289,37 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    ```
 
    Output: `C:\fnv-toolchain\link\FalloutNV_relink.exe` and its `.map`, plus the generated `globals.obj`,
-   `code.obj`, `aliases.obj` and `original.res` (your bytes), all outside the repository. Before it runs link.exe,
-   `link.py` checks that `globals.obj` reproduces your image byte for byte at the original addresses and stops if not.
+   `code.obj`, `aliases.obj`, `imports.obj` and `original.res` (your bytes), all outside the repository.
+
+   The out-dir's `rt\libcmt.lib` and `rt\libcpmt.lib` are link.py's edited extractions of your runtime members (your
+   toolchain's code, copied out of your SP1 libraries at link time). Your own libraries follow them on the line, and
+   the pulls from your libraries are measured per library path and must be 0 (`tools/out/link.json`, `final`,
+   `library members loaded`).
+
+   Before it runs link.exe, `link.py` checks that `globals.obj` reproduces your image byte for byte at the original
+   addresses, and stops if not.
+
    Success: link.exe exits 0 with **0 unresolved externals and 0 duplicate definitions** (`tools/out/link.json`,
-   `final`: `unresolved` 0, `lnk2005` 0), and eight warnings LNK4078 ("multiple sections found with different
-   attributes"): one for each section name under which link.exe meets the sections the kept set removes, which carry
-   `IMAGE_SCN_LNK_REMOVE` and alignment 1 (`.rdata`, `.data`, `.text`, `.bss`, `.xdata`, `.debug`, `.CRT`), and one for
-   `.tls`, the original's template in `globals.obj` against the objects' sections. Then
-   `check_inittab.py` checks that every entry of the initialiser tables is the start of a function, exits 0 when all
-   are, and prints `___xi_a..___xi_z: 8 slots, 8 entries`, `___xc_a..___xc_z: 61684 slots, 17741 entries` and
-   `0 entries that are not the start of a function in .text`. `tools/out/link.json` also holds the link's own checks
-   against your image: headers, entry point, imports, sections [unverified for the expected values: `docs/link.md`,
-   "Checks of the executable"].
+   `final`: `unresolved` 0, `lnk2005` 0), and seven warnings LNK4078 ("multiple sections found with different
+   attributes"):
+   - one for each section name under which link.exe meets the sections the kept set removes, which carry
+     `IMAGE_SCN_LNK_REMOVE` and alignment 1: `.rdata`, `.data`, `.text`, `.bss`, `.xdata` and `.debug`;
+   - one for `.tls`: the original's template in `globals.obj` against the objects' sections.
+
+   Before stage 3b2 there were eight; the eighth was `.CRT`, from R8's object `blk_00ac0000_od_ob1_variant.obj`.
+
+   Then `check_inittab.py` checks that every entry of the initialiser tables is the start of a function, and exits 0
+   when all are. It prints `___xi_a..___xi_z: 8 slots, 8 entries`, `___xc_a..___xc_z: 61685 slots, 17728 entries`
+   (the original's 17,728 entries) and `0 entries that are not the start of a function in .text`.
+   `tools/out/link.json` also holds the link's own checks against your image: headers, entry point, imports, sections
+   [unverified for the expected values: `docs/link.md`, "Checks of the executable"].
 
    **Checkpoints.** `tools/out/code_islands.json`
-   `aeecb1440ea2c3ca4b84e53fe8b2854c1d3bcb22ea529e3d2b8fd56ef337cd20`, and the relink itself. link.exe stamps the
+   `75e3d9772bd88a15f7e2d0dae6c0a7bc9cbdbb86aedae0f3dad83a38a3409358`, and the relink itself. link.exe stamps the
    link's time into the PE header (the COFF header's `TimeDateStamp`, 4 bytes at `e_lfanew + 8`) and `/RELEASE` writes
    a checksum over the file (the optional header's `CheckSum`, 4 bytes at `e_lfanew + 88`); the command reads
-   `e_lfanew` from the file (`0x100` for the stage 3a relink, `0x108` before it), so today they sit at file offsets
-   `0x108` and `0x158`. Set those 8 bytes to zero and hash the rest:
+   `e_lfanew` from the file (`0xe0` for the stage 3b2 relink, `0x100` for stage 3a's, `0x108` before it), so today they
+   sit at file offsets `0xe8` and `0x138`. Set those 8 bytes to zero and hash the rest:
 
    ```
    python -c "import hashlib,struct,sys; b=bytearray(open(sys.argv[1],'rb').read()); p=struct.unpack_from('<I',b,0x3c)[0]; b[p+8:p+12]=b[p+88:p+92]=bytes(4); print(hashlib.sha256(b).hexdigest())" C:/fnv-toolchain/link/FalloutNV_relink.exe
@@ -317,7 +329,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    | the value | your relink |
    |---|---|
-   | `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8` | **the project's**: the checkpoint (milestone 3, stage 3b1: the stage's relink and a second link of the same code in another folder gave it, with `code_islands.json` and the generated objects byte-identical; stage 3a's was `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
+   | `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def` | **the project's**: the checkpoint (milestone 3, stage 3b2: the stage's relink, a second link of the same code in another folder and the link into the link folder gave it, with `code_islands.json` and the generated objects byte-identical; stage 3b1's was `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621`) |
    | `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra, as the code stood before stage 3a (the kit trial's, with or without `eh_check.py`); not re-measured since: the stage's link gives that relink another value |
    | anything else | another inventory, other objects or another image: compare the checkpoints of steps 3 and 6 first |
 

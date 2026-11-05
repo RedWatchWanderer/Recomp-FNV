@@ -364,7 +364,7 @@ def compare_code(rel, org, a_r, a_o, length=None, stop='jmp', limit=4096):
             # a relocated dword where an instruction would start, in both: a jump table inside the code (memcpy's)
             vr, vo = rel.u32(a_r + i), org.u32(a_o + i)
             pairs.append(('abs', i, vr, vo))
-            if vr - a_r == vo - a_o and i < vr - a_r < limit:
+            if vr - a_r == vo - a_o and i < vr - a_r < limit and rel.in_text(vr):
                 reach = max(reach, vr - a_r)
             i += 4
             continue
@@ -395,7 +395,10 @@ def compare_code(rel, org, a_r, a_o, length=None, stop='jmp', limit=4096):
                 mask |= set(range(k, k + 4))
                 vr, vo = struct.unpack_from('<I', cr, k)[0], struct.unpack_from('<I', co, k)[0]
                 pairs.append(('abs', i + k, vr, vo))
-                if vr - a_r == vo - a_o and i < vr - a_r < limit:
+                # (only a pointer into .text can extend the code: since milestone 3, stage 3b2, the IAT stands at its
+                # original address in both images, right after the original's .text, and a call through a slot there
+                # had read as a branch past the function's ret)
+                if vr - a_r == vo - a_o and i < vr - a_r < limit and rel.in_text(vr):
                     reach = max(reach, vr - a_r)
         for k in range(nr):
             if k not in mask and cr[k] != co[k]:
