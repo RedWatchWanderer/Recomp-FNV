@@ -5348,6 +5348,16 @@ class Linker:
                 if x.storage == 2 and x.section > 0 and x.value == 0 and x.index not in obj.rename and \
                         x.name.startswith(('__real@', '__xmm@')) and obj.coff.sections[x.section].is_comdat:
                     by_bytes[bytes(obj.coff.sections[x.section].data)].append((obj, x.index, x.section, x.name))
+        # (where each literal name stands: the one address its copies' verified sites read, or plan_literal_addresses'
+        # choice; a copy read only there is one of many that would leave with the kept set, and can be lent once its
+        # own sites name the kept copy instead)
+        stands, sites_of = collections.defaultdict(set), collections.defaultdict(list)
+        for name, o, secn, n, a in getattr(self, 'literal_sites', ()):
+            sites_of[(o.oid, name)].append((secn, n))
+        for (oid, secn), pl in self.literal_places.items():
+            for x in self.objs_by_oid[oid].coff.sections[secn].symbols:
+                if x.value == 0 and x.storage == 2 and LITERAL.match(x.name):
+                    stands[x.name] |= {a for v, a in pl}
         for obj in self.objs:
             for sec in obj.coff.sections[1:]:
                 if sec.index in obj.remove or not self.writable_data(sec) or self.is_bss(sec):
@@ -5358,12 +5368,23 @@ class Linker:
                     data = bytes(sec.data[s:e])
                     cand = by_bytes.get(data, [])
                     # (a copy no verified site reads, beyond the one that keeps its name: an alias onto the name must
-                    # still resolve, and a copy some site reads takes that site's address)
+                    # still resolve; else a copy whose verified sites read it only where its name stands, those sites
+                    # bound to the name, which another copy keeps)
                     spare = [c for c in cand if (c[0].oid, c[2]) not in self.literal_places]
+                    moved = False
+                    if not spare:
+                        spare = [c for c in cand if len(stands.get(c[3], ())) == 1 and
+                                 {x for v, x in self.literal_places.get((c[0].oid, c[2])) or ()} <= stands[c[3]]]
+                        moved = True
                     if len(cand) < 2 or not spare or self.prog.read(a, len(data)) != data:
                         continue
                     o, si, secn, name = min(spare, key=lambda c: c[0].oid)
                     cand.remove((o, si, secn, name))
+                    if moved:
+                        for rsecn, rn in sites_of.get((o.oid, name), ()):
+                            t, delta = o.target(rsecn, rn)
+                            o.redirect[(rsecn, rn)] = (o.ext(name), delta)
+                            stats['... the lent copy\'s own sites bound to the name\'s kept copy'] += 1
                     new = '%s$fnvlit%08x' % (name, a)
                     o.rename[si] = new
                     self.literal_places[(o.oid, secn)] = {(0, a)}
@@ -6048,7 +6069,10 @@ class Linker:
             if secn in obj.remove or secn in obj.drop:
                 continue
             gone = obj.drop_rel.get(secn, ())
-            own = {s.name for s in obj.coff.symbols.values() if s.storage == 2 and s.section > 0}
+            # (the member's own live literals: a copy it defines that gave way to the objects' (a COMDAT both define,
+            # objects first) is renamed away, and its references name the objects' copy, undname.obj's "," among them)
+            own = {s.name for s in obj.coff.symbols.values() if s.storage == 2 and s.section > 0 and
+                   s.section not in obj.remove and s.index not in obj.rename}
             for n, (off, si, typ) in enumerate(sec.relocs):
                 if typ != DIR32 or n in gone:
                     continue
