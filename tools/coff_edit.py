@@ -28,7 +28,11 @@ must not use lose their relocations. The edits:
                                    existing ones, each with its piece's bytes (in place), relocations and symbols, and
                                    a section symbol of its own, COMDAT-associative to the same parent; references
                                    through the old section symbol follow their piece (milestone 3, stage 3b1: a .text$x
-                                   section whose funclets stand at several places in the original)
+                                   section whose funclets stand at several places in the original; stage 3c1: a plain
+                                   .rdata section holding items of several places)
+  trim_section(sec, lo, hi)        a section keeps only its bytes [lo, hi): relocations outside deleted, the rest and
+                                   the symbols rebased, references through its section symbol too (stage 3c1: a
+                                   vftable's slot -1 the original's item lacks, slots past the original's run)
 
 Section contents and relocation tables stay where they are (a deleted relocation shortens the table in place; a
 table that grows is copied, with its additions, to just before the symbol table); the symbol table is rewritten with
@@ -446,6 +450,64 @@ class CoffEdit:
         self.moved.update(moved)
         self.changed = True
         return new_secs
+
+    def trim_section(self, sec, lo, hi):
+        """Keep only the bytes [lo, hi) of section sec (milestone 3, stage 3c1: a vftable whose object section begins
+        with a slot -1 the original's item does not have, or runs past the original's vftable). The header points at
+        the bytes from lo and holds hi - lo; the relocations outside the range are deleted, the others rebased; the
+        symbols defined in the section move by -lo (none may lie outside the range but the section symbol); a
+        relocation anywhere in the object through the section symbol (symbol + offset in the field) is rebased too.
+        Returns the number of relocations deleted."""
+        h = self.section_header(sec)
+        size, raw = struct.unpack_from('<II', self.data, h + 16)
+        if not 0 <= lo < hi <= size or not raw:
+            raise ValueError('%s: cannot trim section %d (%d bytes) to [%d, %d)' % (self.name, sec, size, lo, hi))
+        si_sec = self.section_symbol.get(sec)
+        j = 0
+        while j < self.nsyms:
+            name8, value, section, typ, storage, naux = self._symbol(j)
+            if section == sec and j != si_sec and storage in (2, 3):
+                if not lo <= value < hi:
+                    raise ValueError('%s: symbol %s of section %d lies outside [%d, %d)' % (
+                        self.name, self.symbol_name(j), sec, lo, hi))
+                struct.pack_into('<I', self.data, self.symptr + j * SYM_SIZE + 8, value - lo)
+            j += 1 + naux
+        for rec_i, rec in enumerate(self.new_symbols):       # (a definition this editor added in the section)
+            if len(rec) == SYM_SIZE and struct.unpack_from('<h', rec, 12)[0] == sec and rec[16] in (2, 3):
+                value = struct.unpack_from('<I', rec, 8)[0]
+                if not lo <= value < hi:
+                    raise ValueError('%s: an added definition of section %d lies outside [%d, %d)' % (
+                        self.name, sec, lo, hi))
+                self.new_symbols[rec_i] = rec[:8] + struct.pack('<I', value - lo) + rec[12:]
+        start, count = self.relocations(sec)
+        entries = [struct.unpack_from('<IIH', self.data, start + n * RELOC_SIZE) for n in range(count)]
+        keep = [(off - lo, si, typ) for off, si, typ in entries if lo <= off and off + 4 <= hi]
+        for n, e in enumerate(keep):
+            struct.pack_into('<IIH', self.data, start + n * RELOC_SIZE, *e)
+        flags, = struct.unpack_from('<I', self.data, h + 36)
+        if flags & NRELOC_OVFL:
+            struct.pack_into('<I', self.data, start - RELOC_SIZE, len(keep) + 1)
+        else:
+            struct.pack_into('<H', self.data, h + 32, len(keep))
+        struct.pack_into('<II', self.data, h + 16, hi - lo, raw + lo)
+        if si_sec is not None:
+            struct.pack_into('<IH', self.data, self.symptr + (si_sec + 1) * SYM_SIZE, hi - lo, min(len(keep), 0xffff))
+        # relocations through the section symbol: the field is an offset into the section
+        for s in range(1, self.nsections + 1):
+            st, cnt = self.relocations(s)
+            sraw, ssize = self.section_raw(s)
+            for n in range(cnt):
+                off, si, typ = struct.unpack_from('<IIH', self.data, st + n * RELOC_SIZE)
+                if si != si_sec or typ not in RELOC_FIELD or not sraw:
+                    continue
+                fmt = RELOC_FIELD[typ]
+                v, = struct.unpack_from(fmt, self.data, sraw + off)
+                if not lo <= v <= hi:
+                    raise ValueError('%s: a reference through section %d\'s symbol reaches offset %d, outside [%d, %d]'
+                                     % (self.name, sec, v, lo, hi))
+                struct.pack_into('<I', self.data, sraw + off, (v - lo) & 0xffffffff)
+        self.changed = True
+        return len(entries) - len(keep)
 
     # -- writing ----------------------------------------------------------------------------------------------------
     def bytes(self):

@@ -257,6 +257,12 @@ class Generator:
         sv, prog = self.sv, self.prog
         ranges = {}                 # start -> [end, kind, origin]
         covered = []                # sorted starts, for lookups while the closure runs
+        # (tools/link.py, milestone 3 stage 3c1: pieces an object or the runtime owns at their original address hold
+        # the original's bytes there already; no island copies them, and an island before one ends at its start)
+        for s, e in getattr(self, 'owned', ()):
+            ranges[s] = [e, 'owned', 'owned']
+            covered.append(s)
+        covered.sort()
         # every named address first: a pointer reaching one must not claim it with the tighter pointer bound (a row
         # marked pointer_root is an address only a pointer reaches, named for another object: the pointer bound)
         named = [(a, 'name') for a in sorted({int(r['address'], 16) for r in self.storage if not r.get('pointer_root')},
@@ -306,6 +312,8 @@ class Generator:
         islands = []
         for a in covered:
             end, kind, origin = ranges[a]
+            if kind == 'owned':
+                continue
             if islands and islands[-1]['end'] == a and islands[-1]['kind'] == kind:
                 islands[-1]['end'] = end
                 islands[-1]['origins'].add(origin)
