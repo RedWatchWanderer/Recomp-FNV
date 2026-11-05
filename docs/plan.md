@@ -189,7 +189,9 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       equal to the original's outside the relocated pointers; launches 111 and 112; `docs/link.md` step 7). Stage 3c1 done
       2026-11-05 (read-only data at its original addresses: `.rdata` the original's size at its address, every piece in
       place, equal outside relocated pointers and the three known values; launches 114 to 117, launch 113 the midpoint's
-      failure; `docs/link.md` step 8; one open item for 3d). Next: 3c2.
+      failure; `docs/link.md` step 8; one open item for 3d). Stage 3c2 done 2026-11-05 (every import hint the
+      original's, the import directory equal byte for byte; `CONST` the original's 31 writable bytes, its address with
+      3d; launches 118 and 119; `docs/link.md` step 9). Next: 3d.
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).
