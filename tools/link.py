@@ -1761,7 +1761,8 @@ class Linker:
         if a in self.short_vft:         # every object's copy of this vftable is shorter than the original's
             if dry:
                 return '_fnv_data_%08x' % a, 0
-            g.add_storage(a - 4)        # its complete-object locator pointer: RTTI reads vftable[-1]
+            if self.locator_before(a):  # its complete-object locator pointer: RTTI reads vftable[-1]
+                g.add_storage(a - 4)    # (stage 3c1: a class without RTTI has none; the dword is the item before's)
             return g.add_storage(a), 0
         if self.inside_vft_run(a):      # a vftable inside a run (no RTTI): the original's bytes from there on
             self.vft_run_refs.add(a)
@@ -2081,7 +2082,9 @@ class Linker:
                 if self.islands is not None and self.islands.need(a, 'bound by an object'):
                     made += 1
             else:
-                if a in self.short_vft or a in self.fake_vftables:
+                # (slot -1 of a vftable: its locator where the original has one; stage 3c1: a class without RTTI has
+                # none, and a storage name there, inside the item before, ended that item early in the checks' view)
+                if (a in self.short_vft or a in self.fake_vftables) and self.locator_before(a):
                     self.generator.add_storage(a - 4)
                 self.generator.add_storage(a)
                 made += 1
@@ -4514,6 +4517,8 @@ class Linker:
         stats = collections.Counter()
         shapes, pieces = {}, []
         cache = self.__dict__.setdefault('_section_rows', {})
+        runs = getattr(self, 'extent_runs', {})
+        copies = []
         for obj in self.objs:
             for sec in obj.coff.sections[1:]:
                 if sec.index in obj.remove or not self.readonly_data(sec):
@@ -4527,12 +4532,42 @@ class Linker:
                     continue
                 shapes[key] = rows
                 for lo, hi, a in rows:
-                    if a is not None:
-                        pieces.append((a, a + hi - lo, 1, not sec.is_comdat, obj.oid, obj, sec.index, lo, hi))
+                    if a is None:
+                        continue
+                    if self.data_group(a) is None:
+                        # Rule 6 (one storage per writable address): an item the decomp declares const where the
+                        # original's is writable data is globals.obj's storage there, as plan_layout made it; its
+                        # read-only piece is dead (hkpExtendedMeshShape's _DAT_011b2e90: 6 sites read the object's
+                        # 20-byte copy in .rdata, with a zero where the original has an address)
+                        copies.append((obj, sec.index, lo, hi, a, (a, None), 'writable'))
+                        stats['pieces at a writable original address: dead in read-only data (rule 6)'] += 1
+                        continue
+                    pieces.append((a, a + hi - lo, 1, not sec.is_comdat, obj.oid, obj, sec.index, lo, hi))
         for a, (name, data) in self.runtime_literal_owner.items():
             pieces.append((a, a + len(data), 0, False, -1, None, name, 0, len(data)))
+        # (the extent rule's runs end where another piece starts inside them: no other owner there)
+        if runs:
+            starts = sorted(p[0] for p in pieces)
+            for i, p in enumerate(pieces):
+                run = runs.get((p[4], p[6])) if p[5] is not None else None
+                if run is None or p[8] != run[1]:
+                    continue
+                inner, end = p[0] + run[0] - p[7], p[1]
+                j = bisect.bisect_left(starts, inner)
+                stop = starts[j] if j < len(starts) and starts[j] < end else end
+                if stop < end:
+                    hi = p[7] + stop - p[0]
+                    pieces[i] = p[:1] + (stop,) + p[2:8] + (hi,)
+                    key = (p[4], p[6])
+                    n = len(p[5].coff.sections[p[6]].data)
+                    shapes[key] = [r for r in shapes[key] if r[1] <= p[7]] + [(p[7], hi, p[0])] + \
+                        ([(hi, n, None)] if hi < n else [])
+                    stats['extent runs taken back at another piece'] += 1
+                if pieces[i][1] > inner:
+                    stats['extent runs: pieces past their last verified item'] += 1
+                    stats['extent runs, bytes'] += pieces[i][1] - inner
         pieces.sort(key=lambda p: (p[0], -(p[1] - p[0]), p[2], p[3], p[4]))
-        owned, starts, copies = [], [], []
+        owned, starts = [], []
         for p in pieces:
             i = bisect.bisect_right(starts, p[0]) - 1
             if i >= 0 and owned[i][1] > p[0]:
@@ -4573,12 +4608,34 @@ class Linker:
         if len(bases) == 1:
             base = next(iter(bases))
             lo, hi = items[0][0], max(e for s, e, a in items)
+            # (the original's own bytes before the first item: a vftable's locator slot. Never rule 2's slot -1, a
+            # class the original compiled without RTTI: the dword there is the last slot of the vftable before it,
+            # whatever it reads as, and a piece that began there cut globals.obj's copy of that vftable one slot
+            # short (16 vftables at the stage's midpoint, ImageSpaceShaderBlur's among them: W1's stops))
             if lo and self.structure_prefix(sec, 0, base, lo) >= lo:
-                lo = 0          # (the original's own bytes before the first item: a vftable's locator slot)
+                if base + lo in self.vft_starts and self.locator_before(base + lo) is None:
+                    self.__dict__.setdefault('slot_minus_1_kept_out', set()).add((obj.oid, sec.index))
+                else:
+                    lo = 0
             cut = self.vft_cut.get((obj.oid, sec.index))
             if cut is not None:
                 hi = min(hi, cut)
             if self.same_structure(sec, lo, base + lo, hi - lo):
+                # The extent rule (stage 3c1): the piece runs on past its last verified item over the object's own
+                # items, to a symbol's start or the section's end, where their bytes are the original's at the same
+                # base: the trim cuts at the original's extent, not at the last item the inventory names. zlib's
+                # crc32.obj holds crc_table[8][256] in one section, the inventory names its first table, and the code
+                # reads the other seven at +0x400 * k; zutil.obj's z_errmsg[10] was kept to its first four entries.
+                # data_shapes takes the run back to the start of any other piece inside it (no other owner there).
+                ends = sorted({x.value for x in sec.symbols if hi < x.value < n} | {n})
+                if cut is not None:
+                    ends = [e for e in ends if e <= cut]
+                if ends:
+                    k = self.structure_prefix(sec, hi, base + hi, ends[-1] - hi)
+                    run = max([e for e in ends if e <= hi + k] or [hi])
+                    if run > hi:
+                        self.__dict__.setdefault('extent_runs', {})[(obj.oid, sec.index)] = (hi, run)
+                        hi = run
                 parts = [(lo, hi, base + lo)]
         if parts is None:
             parts = items
@@ -5004,6 +5061,33 @@ class Linker:
         stats.update(sstats)
         if [(o[0], o[1]) for o in owned] != [(o[0], o[1]) for o in getattr(self, 'data_owned_pieces', ())]:
             raise SystemExit('link.py: the owned data pieces differ from those globals.obj\'s islands were built around')
+        # (rule 6: a piece at a writable original address leaves read-only data, and its references go to the name
+        # globals.obj defines there, or to the name of globals.obj's island around it plus the offset; with neither,
+        # the piece stays where it was, unkeyed, and is counted)
+        store = {}
+        for r in self.generator.storage:
+            store.setdefault(int(r['address'], 16), r['name'])
+        writable = set()
+        for k, c in enumerate(copies):
+            obj, secn, lo, hi, a, own, kind = c
+            if kind != 'writable':
+                continue
+            at, name = a, store.get(a)
+            if name is None:
+                i = self.generator.island_containing(a)
+                if i is not None:
+                    at = self.generator.islands[i]['start']
+                    name = store.get(at)
+            if name is None:
+                shapes[(obj.oid, secn)] = [(x, y, a if x == lo else b) for x, y, b in shapes[(obj.oid, secn)]]
+                copies[k] = None
+                stats['pieces at a writable original address with no storage of globals.obj there: left'] += 1
+                continue
+            copies[k] = (obj, secn, lo, hi, a, (at, name), kind)
+            writable.add((obj.oid, secn))
+        copies = [c for c in copies if c is not None]
+        stats['vftables whose slot -1 reads as the original\'s but is the item before (rule 2): trimmed'] = len(
+            getattr(self, 'slot_minus_1_kept_out', ()))
         for obj in self.objs:
             for sec in obj.coff.sections[1:]:
                 if sec.index not in obj.remove and not sec.flags & (coff_lib.IMAGE_SCN_CNT_CODE | SKIP_SECTION) and \
@@ -5036,7 +5120,9 @@ class Linker:
                     obj.remove.add(sec.index)
                     if sec.relocs:
                         obj.drop.add(sec.index)
-                    note('objects', kind, 'removed: a copy of what another piece owns', n, **where)
+                    note('objects', kind, 'removed: writable in the original (rule 6: globals.obj\'s storage)'
+                         if (obj.oid, sec.index) in writable else 'removed: a copy of what another piece owns', n,
+                         **where)
                     continue
                 if any(self.data_group(r[2]) not in self.DATA_PREFIX for i, r in live):
                     note('objects', kind, 'outside the groups of keyed data', n, **where)
