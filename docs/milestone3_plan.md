@@ -559,7 +559,10 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
    whole pages (the original's `.text` ends 2,677 bytes before the page of `.rdata`).
 3. **Alignment**: an unchanged piece keeps the alignment the rule gave it (a property of the piece, so the unchanged
    runs after a change keep their own layout and only move); a changed or new piece, whose original address no longer
-   applies, takes 16, the compiler's own for code (data: its compiler's own).
+   applies, takes 16, the compiler's own for code (data: its compiler's own). The rule for data (stage 3c1, accepted at
+   its G1): a piece takes its own alignment as far as its original address allows, never less than the smallest power
+   of two that exceeds the gap after the piece before it; a gap no alignment can make is a hole, which the link holds
+   (an island) rather than let what follows move, since data off its original alignment can fault (launch 113).
 4. **A changed function is still an owner**: its key is its original address, and it stays in the kept set.
 5. **A new piece with no original address** takes a key by one of two policies, chosen by the patch. The default puts
    it after every original piece it can follow without moving one, and what that moves depends on the group:
@@ -567,10 +570,10 @@ rule, measured by `modbuild_mid` and `modbuild_end` (Part 2):
      of slack before `.rdata`'s page; `modbuild_end`);
    - uninitialised data: `.bss$G~<n>` moves nothing while `.data` stays within its page (1,380 bytes before `.tls`);
    - initialised writable data: `.data$G~<n>` moves all of `.bss`, which follows it in the same section;
-   - read-only data: no key moves nothing, because link.exe's own groups follow every key of ours (`.rdata$T`, the
-     record's `.rdata$debug`, the `.rdata$r` keys, `.rtc$*`, `.xdata$x`, then the import directory). `.rdata$G~<n>`
-     moves the TLS directory, the record, every RTTI record and EH table and the import directory; `.xdata$x~<n>`, the
-     least, moves only the import directory, its lookup table and names.
+   - read-only data: `.xdata$x~<n>`, which moves only the import directory, its lookup table and names. No key is no
+     option since stage 3c1: link.exe lays plain `.rdata` (the debug directory alone in the original) before every
+     keyed group, so an unkeyed piece moves all of G and everything after it. `.rdata$G~<n>` moves the TLS directory,
+     the record, every RTTI record and EH table and the import directory.
 
    The other policy keys it right after its unit's last piece of the group (that piece's key + `_<n>`), when a patch
    wants it beside its unit's, at the price of shifting what follows in the group (`modbuild_mid`). A new piece is kept
@@ -811,6 +814,38 @@ operation, 3c1a and 3c1b below, each with its own "done when"; it is described a
   and vftables that link.py copies from the image already sit in globals.obj's islands and must keep their owners
   (rules 2 and 3), while the objects' own 26,254 RTTI sections leave; the extents (an item the decomp declares longer
   than the original's is a source fix or data debt, counted). **Boot**: yes.
+- **Measured, 3c1a** (two sessions; `docs/link.md`, "What `link.py` does", step 8). The first session built the groups
+  and keys, the shapes (trims and the split of 222 sections into 2,336 pieces), one owner per original address with
+  2,006 rebound references checked at their sites, `/DEBUG` with the original's PDB path, `CONST` and `.fnvrm`
+  (`link_m3c1/7`, commit 7800b3a). That midpoint linked clean, but W1 found 27 stops on it [3]: the extent rule (6
+  pieces), rule 2's slot -1 (60 sections, and globals.obj's storage at slot -1 only before a locator) and rule 6 for
+  read-only pieces (3 sections) closed 24 (commit 1b6a679). Its boot, launch 113, failed: an aligned SSE load reached a
+  constant off its alignment while the layout stood off its original addresses. The manager's G1 then held every
+  hole (139 runs for identity, 3 referenced islands, the runtime's data no linked member holds as 3c1b's to retire),
+  gave the runtime's own pieces their addresses (objects first for a COMDAT both define; option A's copies for the
+  members' 6 RTTI records), and added the alignment gate (commit cfe613b). The relink `link_m3c1b/10`, linked twice
+  and into the link folder with the five-field checkpoint `b4935dfb...`:
+  - `.rdata` at 0x00fdf000, 1,716,300 bytes [the original's]; plain `.rdata` the debug directory alone (28 bytes)
+    [269 at the midpoint];
+  - the IAT, the CRT tables, the debug directory, G, the TLS directory (0x0110147c), the record (0x01101494), r,
+    `.rtc` (0x0113ec30), x (0x0113ec40) and the import directory (0x0118062c) at their original addresses;
+  - every keyed piece at its original address, 15,585 of 15,585 [0 of 11,103 at the midpoint]; G's bytes differ only in
+    relocated dwords; the IAT equal raw (1,188 of 1,188); the import directory's 55 differing bytes are the hints
+    (3c2);
+  - `.rdata` data symbols at their original address 28,604 of 28,609 [8 of 28,413]; breaks inside the objects' provider
+    1 and out of order 4 [34 and 4], all of them literal names read at several original addresses (3c1b);
+  - globals.obj: 733,858 bytes of your image in 2,073 islands [737,950 in 2,029 after 3b2];
+  - link.exe 0 unresolved, 0 LNK2005, 4 LNK4078 (`.fnvrm`); RVA-0, placeholder and alignment gates pass;
+  - static checks on the relink (scratch snapshots; stop / debt / note / OK): W1 1 / 270 / 4,208 / 144,660 [3 / 270 /
+    4,242 / 144,445]; W5 1 / 0 / 1,050 / 171,725 [5 / 0 / 1,143 / 172,938]; W7 0 / 0 / 146 / 49,204 [2 / 0 / 146 /
+    49,202]. W1's stop is 3b2's CHD at 0x0113e89c; W5's is a loop bound 4 bytes past a table's end, explained; the
+    SpeedTree stops and R8's RayMask stops are gone;
+  - the boot (`docs/link.md`, launches 114 and 115): the main menu; Goodsprings, the walk and the save (1,544,220
+    bytes); the game's own exit with code 0; 0 exceptions; your files as they were.
+- **Left to 3c1b** after 3c1a: `undname.obj` as a data-only member found by its bytes (its name table and strings,
+  1,752 bytes held by islands meanwhile); one literal copy per address (258 addresses whose sites read a literal
+  another object keeps elsewhere, FLT_MAX at 0x010f1ad0, and the 5 literal names above); W8 and the official
+  `snapshot_3c1`; the kit's checkpoint by the five-field command; launches 116 and 117.
 
 ### 3c2. The import table and `CONST`
 
