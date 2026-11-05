@@ -762,16 +762,18 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 | `C:\fnv-toolchain\image\` | your plain executable and its `_oep.exe` copy | no, never |
 | `C:\fnv-toolchain\obj\` | the 2,988 objects | no, never |
 | `C:\fnv-toolchain\ghidra_v2\` | the Ghidra project of your image (step 6, 0.4 GB) | no, never |
+| `%USERPROFILE%\ghidra_12.1.4_PUBLIC`, `%USERPROFILE%\jdk-21` (or `get_ghidra.ps1 -HomeDir`), `%USERPROFILE%\Downloads\_ghidra_dl` (or `-Downloads`) | Ghidra and its JDK (1.25 GB), outside the toolchain root, and their zips (0.78 GB, not needed once the install is checked) | no |
+| `tools\ghidra_env.ps1` | the three lines naming them, written by `get_ghidra.ps1` (section 2), per machine | no (ignored by git) |
 | `C:\fnv-toolchain\link\` | the relink, its map and PDB, `globals.obj`, `code.obj`, `aliases.obj`, `imports.obj`, `rsrc.obj`, `stub.bin` and `rt\`; the probe's `prefs_backup\`, `owner_saves\` (a verified copy of your Saves folder), `saves\` and `shots\` | no, never |
 | the run's save folder | `C:\fnv-toolchain\link\saves\<time>\`, or `--saves`: on the drive of your Documents folder (step 8) | no, never |
 | `C:\fnv-toolchain\link_nortti\` | the second link, for the RTTI work list (section 5) | no, never |
 | `C:\fnv-toolchain\results\` | build-and-match results | no |
 | `C:\fnv-toolchain\image_diff\`, `C:\fnv-toolchain\ghidra_relink\` | the checks' snapshot, the runtime check's dumps, the Ghidra projects | no, never |
 
-`.gitignore` excludes `*.exe`, `*.dll`, `*.obj`, `*.pdb`, `*.esm`, `*.bsa` and `*.fos` as a second line of defence.
-Before every commit, the project runs a check that no tracked file has one of the game's or a build's extensions; it
-must print nothing:
+`.gitignore` excludes `*.exe`, `*.dll`, `*.obj`, `*.pdb`, `*.lib`, `*.esm`, `*.bsa` and `*.fos` as a second line of
+defence. Before every commit, the project runs a check that no tracked file has one of the game's or a build's
+extensions; it must print nothing (the re-trial ran it before each of its commits):
 
 ```
-git ls-files | grep -iE '\.(exe|obj|pdb|esm|esp|bsa|fos|png|jpg|bmp|ini)$'
+git ls-files | grep -iE '\.(exe|obj|pdb|esm|esp|bsa|fos|png|jpg|bmp|ini|lib|dll|res|bin)$'
 ```
