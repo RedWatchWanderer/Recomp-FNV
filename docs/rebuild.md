@@ -162,7 +162,7 @@ byte, with the SHA-256 above.
 ## 3. The steps
 
 Each step gives the command, the time it took in the kit trial (the project's machine: 16 threads, an NVMe drive, a
-50 MB/s line), and what success looks like. Paths are this project's defaults; pass your own where yours differ (your
+50 MB/s line), and the re-trial's where it differed, and what success looks like. Paths are this project's defaults; pass your own where yours differ (your
 game folder in particular). Run every command from the repository's root folder: several tools take relative default
 paths (`tools/out/...`). A fresh clone has no `tools/out/` (git ignores it); the first tool that writes there creates
 it.
@@ -176,7 +176,9 @@ the variable in the shell you run the tools from: `$env:FNV_TOOLCHAIN = 'D:\fnv-
 stores all four for your user. An option you pass still wins over the root (`--image`, `--objs`, `--out-dir`, `--exe`,
 `--backup-dir` and the others). The usage lines that `--help` prints name the default root. The kit trial ran with its
 root at `E:\fnv-kit-trial\toolchain`; a root on another drive than your Documents folder needs `--saves` in steps 8
-and 9.
+and 9. The re-trial's root, `C:\fnv-kit-trial2\toolchain`, was on the Documents drive, and steps 8 and 9 ran there with
+the probe's default save folder. A few commands below name `C:\fnv-toolchain` in paths that no tool reads from the
+root (steps 5 and 7): under another root, write yours in those paths.
 
 **PowerShell's execution policy.** Windows PowerShell runs no script under its default policy: "cannot be loaded
 because running scripts is disabled on this system" (the trial's machine sets no policy, which is that default). So
@@ -184,7 +186,7 @@ every `powershell -File` below carries `-ExecutionPolicy Bypass`, which holds fo
 dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first run
 `Set-ExecutionPolicy -Scope Process Bypass` in it: it lasts until you close that window. Change no other setting.
 
-1. **Get the decomp** (11 s).
+1. **Get the decomp** (11 s; 14 s in the re-trial).
 
    ```
    powershell -ExecutionPolicy Bypass -File setup.ps1
@@ -194,10 +196,10 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    `setup.ps1` clones `https://github.com/momusdigital/fnv_decomp` into `fnv_decomp\` (depth 50), checks for Python 3.8
    or later, reports the toolchain root and the compiler variables as `[OK]` or `[MISSING]`, and prints upstream's
    HEAD. The `git` command pins the commit this kit was made against. A depth-50 clone holds `87eb937` only while
-   upstream is within 50 commits of it (two on 2026-11-04). If the checkout cannot find the commit, fetch the whole
-   history first: `git -C fnv_decomp fetch --unshallow`.
+   upstream is within 50 commits of it (two on 2026-11-04 and on 2026-11-05). If the checkout cannot find the commit,
+   fetch the whole history first: `git -C fnv_decomp fetch --unshallow`.
 
-2. **Get the compilers** (190 s, the downloads about 55 s of it).
+2. **Get the compilers** (190 s, the downloads about 55 s of it; 202 s in the re-trial).
 
    ```
    powershell -ExecutionPolicy Bypass -File tools\get_compilers.ps1
@@ -205,9 +207,10 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    ```
 
    Success: the three trees under `C:\fnv-toolchain\{sp1,rtm,vc8}`, each reported `MATCHES fnv_decomp CI`, and
-   `setup.ps1` run again shows all three `[OK]`. Dot-source `toolchain_env.ps1` in every PowerShell you build from, or
-   add `-Persist` once to store the variables for your user [unverified: the trial never stored them]. The unpacking
-   scratch `C:\fnv-toolchain\work` (2.5 GB) is not needed once the digests match.
+   `setup.ps1` run again shows all three `[OK]`. With `FNV_TOOLCHAIN` set, `get_compilers.ps1` unpacks under that root
+   and `toolchain_env.ps1` takes it as its `-Root` (the re-trial's run). Dot-source `toolchain_env.ps1` in every
+   PowerShell you build from, or add `-Persist` once to store the variables for your user [unverified: neither trial
+   stored them]. The unpacking scratch `C:\fnv-toolchain\work` (2.5 GB) is not needed once the digests match.
 
 3. **Capture your plain executable** (2.3 s). Start the game through Steam to the main menu, then:
 
@@ -220,7 +223,8 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    image's SHA-256 is `826949ea2e94e5c7f02f47cd1fdb7edf305ac1c55d02119d64b543ecb486e672` for the Steam 1.4.0.525
    (section 2). This is the one run of your real game outside the probe, with your settings and saves; in the trial,
    with the game already at the main menu when the digests were taken, its exit changed only `FalloutPrefs.ini`'s
-   time, nothing under `Saves`.
+   time, nothing under `Saves`. The re-trial did not repeat the capture: it worked from a copy of the project's image,
+   this file.
 
 4. **Apply this project's patches** to the clone, on that branch:
 
@@ -235,8 +239,10 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    whose tree is the project's (`2134314123e9...`, the tree of the project's clone's `269ce01`). Never commit changes
    to `fnv_decomp` for your own features: keep them as patches (`CLAUDE.md`).
 
-5. **Build and match every unit** (188 s; the project's run 170 s). The matcher writes `--out` at the very end without
-   creating its folder, so create the folder first:
+5. **Build and match every unit** (188 s; 179 s in the re-trial; the project's run 170 s). The matcher writes `--out` at
+   the very end without creating its folder, so create the folder first. `build_and_match.py` is the decomp's own tool
+   and reads no `FNV_TOOLCHAIN`: under another root, write yours in these three paths (the re-trial wrote
+   `C:\fnv-kit-trial2\toolchain`):
 
    ```
    New-Item -ItemType Directory -Force C:\fnv-toolchain\results
@@ -244,14 +250,16 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    ```
 
    Success: exit 0; 2,988 units ok, functions 68,667 of 68,667, bytes 11,458,254 of 11,458,254, exception-handling
-   tails 1,954 of 1,954 (138,526 bytes; 525 through 1,001 names bound from the original, 0 conflicting). These are the
-   kit trial's numbers on the patched tree, every unit's record equal to the project's run at `87eb937` before the
+   tails 1,954 of 1,954 (138,526 bytes; 525 through 1,001 names bound from the original, 0 conflicting). These are
+   both kit trials' numbers on the patched tree, every unit's record equal to the project's run at `87eb937` before the
    patch. A quick first check is `--only miscstats`: 5 of 5 functions, 496 of 496 bytes, in a second.
 
-6. **Build the objects and the inventories for the link** (about 22 minutes, 17 of them Ghidra's):
+6. **Build the objects and the inventories for the link** (about 22 minutes, 17 of them Ghidra's; 26 minutes in the
+   re-trial, 20 of them Ghidra's):
 
    ```
    python tools/build_objs.py
+   powershell -ExecutionPolicy Bypass -File tools\get_ghidra.ps1
    powershell -ExecutionPolicy Bypass -File tools\ghidra\analyze_image.ps1
    python tools/out_of_scope.py
    python tools/eh_check.py
@@ -259,29 +267,40 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    python tools/undefined_symbols.py
    ```
 
-   - `build_objs.py` writes the 2,988 objects to `C:\fnv-toolchain\obj` (137 s). Each object records its own path in
-     its `.debug$S` section, which the link drops: your objects differ from the project's there and in their time
-     stamps only.
+   - `build_objs.py` writes the 2,988 objects to `C:\fnv-toolchain\obj` (137 s; 150 s in the re-trial). Each object
+     records its own path in its `.debug$S` section, which never reaches the executable (since milestone 3's stage
+     3c1 the link runs `/DEBUG`, and the PDB holds it): your objects differ from the project's there and in their time
+     stamps, and in one name. `bsrandom.obj`, the one object with an anonymous namespace, carries a hash in that
+     namespace's decorated name which the compiler makes for each compile; its one function, kept only so that the
+     compiler emits the helpers it calls, is removed by the link (the re-trial's 2,988 objects against the project's,
+     section by section and symbol by symbol).
+   - `get_ghidra.ps1` installs Ghidra 12.1.4 and its JDK, once per machine, and writes `tools\ghidra_env.ps1`
+     (section 2; 60 s in the re-trial). Skip it when Ghidra came another way and you wrote that file yourself.
    - `analyze_image.ps1` imports your image into a Ghidra project, `C:\fnv-toolchain\ghidra_v2`, analyses it in two
      headless runs with the Microsoft analyzers, and writes Ghidra's function list to `tools/out/ghidra_functions.json`
-     (1,035 s on 12 cores, 986 s of it the analysis; 79,112 functions). It needs `tools\ghidra_env.ps1` (section 2).
+     (1,035 s on 12 cores, 986 s of it the analysis; 1,215 s in the re-trial, 1,168 s of it the analysis; 79,112
+     functions). It needs `tools\ghidra_env.ps1` (section 2) and stops at once, naming `get_ghidra.ps1`, without it.
+     Its first run with a newly unpacked JDK raises Windows Firewall's prompt for Java: a security question for you
+     to answer yourself, since the analysis finishes either way. Answer it before steps 8 and 9, which need the game's
+     window in front (section 4).
    - `out_of_scope.py` writes `tools/out/out_of_scope.json`: what your image holds besides the decomp's functions (the
      C and C++ runtime, matched byte for byte against the SP1 libraries; import thunks; NVAPI's and DirectInput's
      static code; exception handling; initialisers). It cuts the code no unit compiles at Ghidra's function starts
-     (40 s).
+     (40 s; 42 s in the re-trial).
    - `eh_check.py` compiles the 470 units that own the parents of unlisted exception-handling code and records which
-     pieces their objects already hold (32 s); `out_of_scope.py`, run again, marks each piece by that. Without this
-     pair the link comes out the same, but the inventory's records do not.
-   - `undefined_symbols.py` writes `tools/out/undefined.json` (16 s). It and `link.py` open the inventory and stop
-     without it. Pass neither tool `--doc`: it rewrites part of a tracked document.
+     pieces their objects already hold (32 s; 34 s); `out_of_scope.py`, run again, marks each piece by that. Without
+     this pair the link comes out the same, but the inventory's records do not.
+   - `undefined_symbols.py` writes `tools/out/undefined.json` (16 s; 32 s in the re-trial). It and `link.py` open the
+     inventory and stop without it. Pass neither tool `--doc`: it rewrites part of a tracked document.
 
    **Checkpoints.** These files hold no byte of your game, and with the image of step 3 they come out the same for
    every reader: `tools/out/out_of_scope.json`
    `0b7e545d1d00c6a79957308d85754b4516601843f0d4dc9bb216bdfa91f59482`, `tools/out/eh_check.json`
-   `a5df44be0d5d9ebf932c98666c4206f8665fb4562b41c9d728d0f13538cd8271`. Ghidra's export is no checkpoint: a fresh
-   analysis may differ in details that never reach the inventory. The trial's did, in one listed function's switch
-   tables (`TickPlayer` at `0x0093e860`: 2 ranges of 22,971 bytes against 5 of 22,603, and 48 more case labels), and
-   its inventory was still the project's byte for byte.
+   `a5df44be0d5d9ebf932c98666c4206f8665fb4562b41c9d728d0f13538cd8271` (both kit trials' values). Ghidra's export is
+   no checkpoint: a fresh analysis may differ in details that never reach the inventory. The trial's did, in one
+   listed function's switch tables (`TickPlayer` at `0x0093e860`: 2 ranges of 22,971 bytes against 5 of 22,603, and 48
+   more case labels), and its inventory was still the project's byte for byte; the re-trial's export came out the
+   project's file byte for byte.
 
    **Without Ghidra**, `out_of_scope.py` runs without the function list, and you get another inventory and another
    link: in the trial, 54 pieces of unlisted code stayed merged with a neighbour, and the link placed 32 islands
@@ -289,11 +308,12 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    through steps 8 and 9 like the project's (section 0), but none of the checkpoints here holds for it, and its
    relink gives step 7's other value.
 
-7. **Link** (about 4 minutes: 236 to 256 s measured at milestone 3's stage 3f, link.exe 42 to 47 s of it; 216 to 236 s
-   at stage 3c1, 200 to 211 s at stage 3b2, 181 to 195 s at stage 3b1, 135 s before milestone 3):
+7. **Link** (about 4 minutes: 236 to 256 s measured at milestone 3's stage 3f, link.exe 42 to 47 s of it, and 252 to
+   258 s in the re-trial's three links, link.exe 45 s; 216 to 236 s at stage 3c1, 200 to 211 s at stage 3b2, 181 to
+   195 s at stage 3b1, 135 s before milestone 3):
 
    ```
-   python tools/link.py
+   python tools/link.py --game "<your game folder>"
    python tools/check_inittab.py
    ```
 
@@ -319,9 +339,9 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    The hints of the imports your toolchain has no import library for come from the DLLs' own export name tables, which
    `link.py` only reads: `binkw32.dll`, `libvorbisfile.dll` and `steam_api.dll` in your game folder (`--game "<your game
-   folder>"`, by default this project's), `d3dx9_38.dll` and `dinput8.dll` in Windows' 32-bit system folder
-   (`--system-dlls`); it stops when one is missing, unless `--hints-without-source`, which writes 0 for those hints and
-   so gives another checkpoint.
+   folder>"`, as the command above passes it; its default is this project's), `d3dx9_38.dll` and `dinput8.dll` in
+   Windows' 32-bit system folder (`--system-dlls`); it stops when one is missing, late in the link, with a message that
+   names both options, unless `--hints-without-source`, which writes 0 for those hints and so gives another checkpoint.
 
    Success: link.exe exits 0 with **0 unresolved externals and 0 duplicate definitions** (`tools/out/link.json`,
    `final`: `unresolved` 0, `lnk2005` 0), and four warnings LNK4078 ("multiple sections found with different
@@ -333,12 +353,17 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    Then `check_inittab.py` checks that every entry of the initialiser tables is the start of a function, and exits 0
    when all are. It prints `___xi_a..___xi_z: 8 slots, 8 entries`, `___xc_a..___xc_z: 51142 slots, 17728 entries`
    (the original's 17,728 entries) and `0 entries that are not the start of a function in .text`.
-   `tools/out/link.json` also holds the link's own checks against your image: headers, entry point, imports, sections
-   [unverified for the expected values: `docs/link.md`, "Checks of the executable"].
+   `tools/out/link.json` also holds the link's own checks against your image: headers, entry point, imports, sections.
+   The re-trial's held the values of `docs/link.md`, "Checks of the executable": the seven sections at the original's
+   sizes (`.text` 12,440,971 bytes, `.rdata` 1,716,300, `.data` 977,564, `.tls` 709, `CONST` 31, `.rsrc` 834,184, and
+   `.reloc` 745,156, link.exe's estimate), the entry point `_WinMainCRTStartup` at 0x00ecc4db, 280 imports from 17
+   DLLs, the PE header at 0x120. Its whole record equals milestone 3's but for the link's own checksums and one name
+   among the removed sections (step 6's `bsrandom.obj`).
 
    **Checkpoints.** `tools/out/code_islands.json`
    `75e3d9772bd88a15f7e2d0dae6c0a7bc9cbdbb86aedae0f3dad83a38a3409358`, and the relink itself, by its whole-image
-   checkpoint (milestone 3's stage 3f), the same command on the relink and on your plain image:
+   checkpoint (milestone 3's stage 3f), the same command on the relink and on your plain image (under another root,
+   write yours in the two paths):
 
    ```
    python tools/layout_diff.py --checkpoint C:/fnv-toolchain/link/FalloutNV_relink.exe C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe
@@ -371,7 +396,8 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    since stage 3e's stub put e_lfanew at the original's 0x120: `0xf0` since stage 3c1b, `0xe0` for the stage 3b2 relink,
    `0x100` for stage 3a's, `0x108` before it), the debug directory's time stamp (4), and the CodeView record's GUID (16)
    and age (4), both found through the debug directory. `python tools/layout_diff.py --checkpoint-five <relink>` prints
-   it; so does the one-line command step 7 gave until stage 3f:
+   it; so does the one-line command step 7 gave until stage 3f (pasted into PowerShell as printed, it gave the re-trial
+   the same value):
 
    ```
    python -c "import hashlib,struct,sys; b=bytearray(open(sys.argv[1],'rb').read()); p=struct.unpack_from('<I',b,0x3c)[0]; b[p+8:p+12]=b[p+88:p+92]=bytes(4); S=[struct.unpack_from('<8sIIII',b,p+24+struct.unpack_from('<H',b,p+20)[0]+40*i) for i in range(struct.unpack_from('<H',b,p+6)[0])]; o=lambda r:[x[4]+r-x[2] for x in S if x[2]<=r<x[2]+max(x[1],x[3])][0]; r,n=struct.unpack_from('<II',b,p+24+96+48); e=o(r); q=struct.unpack_from('<I',b,e+24)[0]; b[e+4:e+8]=bytes(4); b[q+4:q+24]=bytes(20); print(hashlib.sha256(b).hexdigest())" C:/fnv-toolchain/link/FalloutNV_relink.exe
@@ -381,16 +407,18 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    | the value | your relink |
    |---|---|
-   | whole image `8dcc62789d44e1014036fbd1f08278e1e8977df0a395fd89c87c606512c29490`, equal to your image's | **the project's**: the checkpoint (milestone 3, stage 3f). The stage's relink, a second link of the same code and the link into the link folder gave it, with `code_islands.json` and the generated objects byte-identical (`globals.obj`, `code.obj`, `aliases.obj`, `imports.obj`, `rsrc.obj` and `stub.bin` also stage 3e's), and the link folder's relink booted, played, saved and loaded that save (launches 124 to 126 of `docs/link.md`). Stage 3e's relink gives it too: stage 3f changes no byte |
-   | five fields `23c1fa3bdeb144ba92c97eea09dbdaa92fea61f9a22f774a2e22ab86c411311b` | the project's relink by the five-field command, the stage 3e relink and stage 3f's (which changes no byte of it). Stage 3d's was `268391f62df8be3a3887fa576cf86a79ebd7e8274704d23279ae31e9e45c4d45`, stage 3c2's `b7b55a837f5e409eece990bfd6fb16b7412326636895bfca7481e2fe08a5a19c`, stage 3c1's `8dc71410fb993e16c1b95470c6d2d82ff8805785e2cba51bd1655049bf357653` and stage 3c1a's end `b4935dfbd18b965124e3615411323ba2cfe46bb947c1dd3ea551e570e53c08cf`. With the two-stamp command of the stages before: stage 3b2's was `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def`, stage 3b1's `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621` |
+   | whole image `8dcc62789d44e1014036fbd1f08278e1e8977df0a395fd89c87c606512c29490`, equal to your image's | **the project's**: the checkpoint (milestone 3, stage 3f). The stage's relink, a second link of the same code and the link into the link folder gave it, with `code_islands.json` and the generated objects byte-identical (`globals.obj`, `code.obj`, `aliases.obj`, `imports.obj`, `rsrc.obj` and `stub.bin` also stage 3e's), and the link folder's relink booted, played, saved and loaded that save (launches 124 to 126 of `docs/link.md`). Stage 3e's relink gives it too: stage 3f changes no byte. So did the re-trial's three links, from a fresh clone: their generated objects stage 3f's byte for byte, the executables apart from each other in the link's own fields only (22 bytes in 4 runs: the two time stamps, the checksum, the GUID), and the first booted, played, saved and loaded that save (launches 127 to 129) |
+   | five fields `23c1fa3bdeb144ba92c97eea09dbdaa92fea61f9a22f774a2e22ab86c411311b` | the project's relink by the five-field command, the stage 3e relink and stage 3f's (which changes no byte of it), and the re-trial's. Stage 3d's was `268391f62df8be3a3887fa576cf86a79ebd7e8274704d23279ae31e9e45c4d45`, stage 3c2's `b7b55a837f5e409eece990bfd6fb16b7412326636895bfca7481e2fe08a5a19c`, stage 3c1's `8dc71410fb993e16c1b95470c6d2d82ff8805785e2cba51bd1655049bf357653` and stage 3c1a's end `b4935dfbd18b965124e3615411323ba2cfe46bb947c1dd3ea551e570e53c08cf`. With the two-stamp command of the stages before: stage 3b2's was `bd358f91311a95ea6592740d46f0db97ada604ee08fdbc4ccb14b1326b647def`, stage 3b1's `97d47c4610bc616f016572ba8855d45203d7b494c0a8dabd458b4be1c497d8a8`, stage 3a's `38013e8561643f09d500ce0373591f761c5010d3d4416aafb211de0864b5d4c3`, before it `13786611ffda2ba5f65344d80bb74d03ec6e105260b17513a2adac55a5be1621` |
    | five fields `e65c79d1610367a81ffd4d2fa7e1aa9733ff4c47f8daa9adb87968622b7f9ba6` | the relink of step 6 without Ghidra, as the code stood before stage 3a (the kit trial's, with or without `eh_check.py`); not re-measured since: the stage's link gives that relink another value |
    | anything else | another inventory, other objects, another image, or other copies of the DLLs the hints are read from: compare the checkpoints of steps 3 and 6 first, then read the runs the command prints |
 
    Nothing else in the file depends on when or where you link: links of the same inputs on two drives, four hours apart,
-   differed in the link's own fields only. The map differs in its time stamp line and, when your objects sit in another
-   folder, in the order of names that share an address.
+   differed in the link's own fields only, and so did the re-trial's links against the project's. The map differs in
+   its time stamp line and, when your objects sit in another folder, in the order of names that share an address (the
+   re-trial's maps: equal to the project's as a multiset of lines, but that one).
 
-8. **First run, through the probe** (129 s):
+8. **First run, through the probe** (129 s; 130 s in the re-trial). Before it, answer any Windows dialog that holds the
+   screen (step 6's firewall prompt among them), since a play needs the game's window in front (section 4):
 
    ```
    python tools/launch_probe.py --no-debugger --windowed --seconds 120 --game "<your game folder>"
@@ -400,18 +428,20 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    that Steam's API starts. It protects your settings and saves (section 4). The run's own save folder,
    `C:\fnv-toolchain\link\saves\<time>\` by default, must be on the drive of your Documents folder, because the game
    appends it to `Documents\My Games\FalloutNV`: with a root on another drive the probe refuses before it makes
-   anything, and you pass `--saves <a folder on that drive>` (the trial passed `--saves C:\fnv-kit-trial\saves\<run>`).
-   It also refuses a `--game` folder without `FalloutNV.exe` (its default is this project's game folder). Success: the
-   run ends with **"your files: as they were"**; the report names the game's window and says whether it was alive at
-   the end. In the trial: alive at 120 s, the window in the foreground, 0 exceptions, both relinks. On the project's
-   machine the main menu showed at about 60 s [unverified: `docs/link.md`, launch 42].
+   anything, and you pass `--saves <a folder on that drive>` (the trial passed `--saves C:\fnv-kit-trial\saves\<run>`;
+   the re-trial, its root on the Documents drive, passed none, and the probe took its default folder). It also refuses
+   a `--game` folder without `FalloutNV.exe` (its default is this project's game folder). Success: the run ends with
+   **"your files: as they were"**; the report names the game's window and says whether it was alive at the end. In the
+   trial: alive at 120 s, the window in the foreground, 0 exceptions, both relinks. In the re-trial (launch 127): alive
+   at 120 s, 0 exceptions, the window behind the firewall prompt of step 6, which still stood. On the project's machine
+   the main menu showed at about 60 s [unverified: `docs/link.md`, launch 42].
 
    *Why not by double-click:* a double-click gives the relink your real Saves folder and INIs to write to, with
    nothing backed up or checked, and no `SteamAppId`. If you must, back up `Documents\My Games\FalloutNV` and
    `%LOCALAPPDATA%\FalloutNV` first, and point `sLocalSavePath` in both INIs at a scratch folder. No run by hand is
    recorded [unverified].
 
-9. **The play test** (198 s; milestone 2's sequence):
+9. **The play test** (198 s; 202 s in the re-trial; milestone 2's sequence):
 
    ```
    python tools/launch_probe.py --no-debugger --windowed --seconds 330 --play tools/play/goodsprings_save.txt --game "<your game folder>"
@@ -421,12 +451,16 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    walks for about 60 s among the town's actors, saves (`fnvrelink01`), and quits through the game's own `qqq`.
    Success: exit code 0, the save `fnvrelink01.fos` (about 1.5 MB) in the run's own folder, and "your files: as they
    were". In the trial, on both relinks: loaded at 94 s, the save written at 186 s, the game's own exit with code 0 at
-   192 s. Its pictures go to `C:\fnv-toolchain\link\shots\`, and may be black (section 4). The 330 s are the runtime
-   check's limit for its own plays.
+   192 s; in the re-trial (launch 128) the same to the second, the save 1,548,648 bytes. While another window holds the
+   focus the script stops at its first key, "Windows refused to bring the game to the front; nothing sent", and the
+   run ends with your files put back (the re-trial's first launch 128, behind step 6's firewall prompt). Its pictures go
+   to `C:\fnv-toolchain\link\shots\`, and may be black (section 4). The 330 s are the runtime check's limit for its own
+   plays.
 
    `tools/play/load_save.txt` loads a save through the Load menu, plays 30 s and quits; `--place-save <file>` copies
    a save into the run's folder first. In the trial, the relink loaded its own step 9 save this way: exit 0 in 151 s,
-   loaded by 102 s, the game's own exit with code 0. Run the same scripts on your own image for comparison:
+   loaded by 102 s, the game's own exit with code 0; in the re-trial (launch 129) exit 0 in 152 s, loaded at 102 s,
+   the game's own exit with code 0, the placed save unchanged. Run the same scripts on your own image for comparison:
    `--exe C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe`. The probe then runs a copy whose entry point skips the
    Steam stub, `<image>_oep.exe`, made once next to the image (section 5 makes it without a run); the trial did not
    run your image [unverified]. `--attach 60` starts without a debugger and attaches one at 60 s, which records where
