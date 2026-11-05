@@ -1077,7 +1077,7 @@ every data island. Each is a place where source should replace the original's by
   `iosptrs.obj`'s `_Ptr_cin` at 0x0126fc4c. So it saw the storage cut at 0x0126fae8 and 0x0126fc49, which were the
   stage's two new stops before the classification (3 / 0 / 1,108 / 171,744). Rerun on `snapshot_3c2`, it changes
   nothing (`C:\fnv-toolchain\link_m3d\checks_3c2_rerun`).
-- **Initialiser tables** (`tools/check_inittab.py`): since stage 3b2, `__xc_a..__xc_z` has 61,685 slots holding
+- **Initialiser tables** (`tools/check_inittab.py`): since stage 3b2, `__xc_a..__xc_z` has 51,142 slots (61,685 until stage 3c1 removed the emptied registration sections) holding
   17,728 entries, the original's count: the 17,725 game initialisers and the runtime's 3, in the original's slots.
   Stage 3b1 had 61,684 slots and 17,741 entries, with 16 of the runtime libraries' own. `__xi_a..__xi_z` has 8. Every
   entry is the start of a function in `.text`.

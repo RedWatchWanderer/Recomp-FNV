@@ -316,7 +316,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    and one for `.tls`; before stage 3b2 eight, the eighth `.CRT`.
 
    Then `check_inittab.py` checks that every entry of the initialiser tables is the start of a function, and exits 0
-   when all are. It prints `___xi_a..___xi_z: 8 slots, 8 entries`, `___xc_a..___xc_z: 61685 slots, 17728 entries`
+   when all are. It prints `___xi_a..___xi_z: 8 slots, 8 entries`, `___xc_a..___xc_z: 51142 slots, 17728 entries`
    (the original's 17,728 entries) and `0 entries that are not the start of a function in .text`.
    `tools/out/link.json` also holds the link's own checks against your image: headers, entry point, imports, sections
    [unverified for the expected values: `docs/link.md`, "Checks of the executable"].

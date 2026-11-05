@@ -191,7 +191,9 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       place, equal outside relocated pointers and the three known values; launches 114 to 117, launch 113 the midpoint's
       failure; `docs/link.md` step 8; one open item for 3d). Stage 3c2 done 2026-11-05 (every import hint the
       original's, the import directory equal byte for byte; `CONST` the original's 31 writable bytes, its address with
-      3d; launches 118 and 119; `docs/link.md` step 9). Next: 3d.
+      3d; launches 118 and 119; `docs/link.md` step 9). Stage 3d done 2026-11-05 (the writable data at its original
+      addresses with the runtime's state at one storage: `.text`, `.data`, `.tls` and `CONST` equal raw, `.rdata` but for
+      the two debug values, the relocation sets equal; launches 120 and 121; `docs/link.md` step 10). Next: 3e.
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).
