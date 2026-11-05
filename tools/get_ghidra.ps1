@@ -3,7 +3,7 @@
 # registry change. Every download is checked against a SHA-256 pinned here (Ghidra's from its GitHub release notes,
 # the JDK's from the Adoptium API) before it is opened.
 #
-# usage: powershell -File tools\get_ghidra.ps1 [-HomeDir $env:USERPROFILE] [-Downloads $env:USERPROFILE\Downloads\_ghidra_dl]
+# usage: powershell -ExecutionPolicy Bypass -File tools\get_ghidra.ps1 [-HomeDir $env:USERPROFILE] [-Downloads $env:USERPROFILE\Downloads\_ghidra_dl]
 # Result: $HomeDir\ghidra_12.1.4_PUBLIC\   $HomeDir\jdk-21\   and tools\ghidra_env.ps1 to dot-source before using Ghidra.
 
 [CmdletBinding()]
@@ -27,6 +27,7 @@ $Files = @(
 )
 
 if (-not (Test-Path $Downloads)) { New-Item -ItemType Directory $Downloads | Out-Null }
+if (-not (Test-Path $HomeDir)) { New-Item -ItemType Directory $HomeDir | Out-Null }
 foreach ($f in $Files) {
     $zip = Join-Path $Downloads $f.Name
     if (-not ((Test-Path $zip) -and (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -eq $f.Sha)) {
