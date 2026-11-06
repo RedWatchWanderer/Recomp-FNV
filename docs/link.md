@@ -1527,7 +1527,11 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   items. A fifth, in the kit re-trial (2026-11-05, launch 128): in the probe's listing of the owner's Saves after the
   run, one save read with another SHA-256 (size, time and attributes unchanged) and read equal 2 s later; all 72
   saves then compared equal to the probe's verified copy, that save read three times equal. The first flip seen at
-  read time: the file never changed, one read of it did.
+  read time: the file never changed, one read of it did. **The cause is the machine's memory**: the Windows Memory
+  Diagnostic, run on 2026-11-05 at the owner's reboot (System log, `MemoryDiagnostics-Results` events 1202 and
+  1102 at 23:50), "tested the computer's memory and detected hardware errors". Until the memory is fixed (the
+  XMP profile off, a module replaced), the double link and the snapshot verification stay, every checkpoint is
+  reproduced before it is trusted, and the modified build (A3) waits: its failures would not be attributable.
 
 - **A removed section still defines its names to link.exe** (milestone 3, stage 3a's first link, k1). link.exe
   resolves a name to the first definition it reads, also when that definition sits in an `IMAGE_SCN_LNK_REMOVE`
