@@ -747,6 +747,23 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 - **Without Ghidra, another relink.** Step 6 without Ghidra's function list gives a relink that boots, plays and saves
   (the kit trial's), but not the project's: none of the checkpoints of steps 6 and 7 holds for it, and the static
   checks' numbers of section 5 describe the project's.
+- **`patches\a3\` is not part of this rebuild.** It holds the first modified build of plan item A3
+  (`docs/a3_modified_build.md`): one call added to the radiation-stage callback, which shows a HUD message when a
+  radiation stage changes. Step 4 applies `patches\0001-...` only, and step 7's checkpoint is the plain rebuild's. To make
+  the modified build, apply the patch on a branch of its own on top of step 4's, then build and link into folders of
+  their own, so that the plain objects and relink stay as they are:
+
+  ```
+  git -C fnv_decomp checkout -b fnv-spellcraft/a3-change-1
+  git -c user.name="<your name>" -c user.email="<your e-mail>" -C fnv_decomp am ../patches/a3/0001-A3-change-1-a-UI-message-in-the-radiation-stage-call.patch
+  python tools/build_objs.py --out C:/fnv-toolchain/obj_a3
+  python tools/link.py --objs C:/fnv-toolchain/obj_a3 --out-dir C:/fnv-toolchain/link_a3 --game "<your game folder>"
+  ```
+
+  The project's whole-image checkpoint of that relink, against your image, is
+  `445dc114ceedd3cf7a4c213333c34fabc0f6d531520091b815b32c9e66841bf4` (measured from the project's own clone, not by a
+  trial from scratch), not step 7's: the change moves code by design. `git -C fnv_decomp checkout
+  fnv-spellcraft/a2.1-import-names` returns to the plain source.
 
 ## 8. Files and where everything goes
 
