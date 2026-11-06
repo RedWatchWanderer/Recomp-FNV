@@ -2839,6 +2839,7 @@ class Linker:
                         stats['of which an import called under another name'] += 1
                     self.rebound[(name, target)] += 1
         stats['of which one variable under two names'] = self.unified
+        stats.update(self.bind_changed_literals())     # (rule 1, A3 pass 3: after every verified site's literal)
         return stats
 
     def short_of_item(self, name, a):
@@ -3269,6 +3270,13 @@ class Linker:
         if t is None and obj.name_of(si) in self.literal_to_runtime.values():
             stats['literal: the runtime\'s, by name (step 1)'] += 1
             return
+        if t is not None and t.section > 0 and t.storage == 3 and t.name.startswith('$SG') and \
+                self.in_changed_code(obj, sec.index):
+            # (rule 1, A3 pass 3: a changed function's $SG literal is bound by its bytes, once every verified site has
+            # placed the literals it reads; bind_changed_literals, at the end of plan_bindings)
+            self.__dict__.setdefault('changed_literal_refs', []).append((obj, sec.index, n, si))
+            stats['literal: a changed function\'s $SG static, bound by its bytes (rule 1)'] += 1
+            return
         if typ != DIR32 or t is None or t.section <= 0 or p is None or not ok or p not in prog.site_set:
             stats['literal, site not verified'] += 1
             return
@@ -3300,6 +3308,54 @@ class Linker:
         if ((a - 4) in prog.site_set and self.sv.region(prog.u32(a - 4)) == 'rdata' and first is not None
                 and self.sv.region(first) == 'text'):
             self.fake_vftables.add(a)
+
+    def in_changed_code(self, obj, secn):
+        """True for a changed function's own section or one of its EH sections (a modified build)."""
+        return (obj.oid, secn) in self.changed_at or (obj.oid, secn) in getattr(self, 'changed_eh_sections', ())
+
+    def bind_changed_literals(self):
+        """Rule 1 (A3 pass 3): a changed function binds its string literals by their bytes, never by the map's names. A
+        unit compiled without string pooling names each literal $SG<n> from one counter of its file, so an edit renumbers
+        every later literal and the unit's map names their original addresses by the old numbers. The changed
+        function's relocation reaches its object's own static; measured before this rule (docs/a3_linker_pass3.md): a
+        literal no verified site of an unchanged function places was a dead piece of the unit's split section, and the
+        reference resolved to the image base, which the RVA-0 gate refused. Here each such literal of a changed function
+        is placed by its bytes (to the terminator): where an unchanged function's verified site placed it, as it
+        stands; else at the lowest original address among the unit's own literals (the addresses its map gives its $SG
+        names) whose bytes in your image are the same, read-only data with no pointer in it (literal_places: the
+        object's own piece is kept and keyed there); else it is a new piece, split out of its section and keyed after
+        every original piece of read-only data (new_spans, plan_data_keys). Units with string pooling name their
+        literals by their bytes (??_C@): nothing to do. None in the unmodified build. Counts."""
+        stats = collections.Counter()
+        cands = {}
+        for obj, secn, n, si in getattr(self, 'changed_literal_refs', ()):
+            t = obj.sym(si)
+            tsec = obj.coff.sections[t.section]
+            key = (obj.oid, t.section)
+            if any(v == t.value for v, a in self.literal_places.get(key, ())):
+                stats['rule 1: a changed function\'s $SG references to a literal a verified site placed'] += 1
+                continue
+            size = self.literal_bytes(tsec, t.value)
+            data = bytes(tsec.data[t.value:t.value + size])
+            if obj.oid not in cands:        # the unit's own literals: its map's $SG addresses
+                cands[obj.oid] = sorted({a for name, a in obj.umap.items() if LITERAL.match(name) and
+                                         name.startswith('$SG')})
+            at = next((a for a in cands[obj.oid] if self.sv.region(a) == 'rdata' and self.prog.read(a, size) == data
+                       and not self.prog.sites_in(a - 3, a + size)), None)
+            if at is not None:
+                self.literal_places[key].add((t.value, at))
+                stats['rule 1: a changed function\'s $SG references placed by their bytes at a literal of the unit'] += 1
+                self.__dict__.setdefault('changed_literal_rows', []).append(dict(
+                    object=obj.rel, section=t.section, symbol=t.name, bytes=size, address=hx(at), rule='by its bytes'))
+                continue
+            spans = self.__dict__.setdefault('new_spans', collections.defaultdict(set))
+            if (t.value, t.value + size) not in {(s, e) for s, e, k in spans[key]}:
+                spans[key].add((t.value, t.value + size, 'read-only'))
+                self.__dict__.setdefault('changed_literal_rows', []).append(dict(
+                    object=obj.rel, section=t.section, symbol=t.name, bytes=size, address=None,
+                    rule='no literal of the unit has its bytes: a new piece'))
+            stats['rule 1: a changed function\'s $SG references to a new literal (a new piece)'] += 1
+        return stats
 
     def literal_copy_bytes(self, name):
         """The bytes of the literal a name stands for (an object's COMDAT copy, as literal_is_original reads it, or
@@ -6750,6 +6806,22 @@ class Linker:
                 if any((sec.index, s - 4) in obj.constants for s, e, a, ok in places):
                     where['slot_minus_1'] = "the original's dword (rule 2: no RTTI in the original)"
                 shape = shapes.get((obj.oid, sec.index))
+                fresh_spans = sorted(getattr(self, 'new_spans', {}).get((obj.oid, sec.index), ()))
+                if fresh_spans:
+                    # (rules 1 and 3, A3 pass 3: a new piece inside a section of original items, a changed function's
+                    # literal no literal of the unit matches, a changed item larger than the original's: its bytes are
+                    # a row of their own, keyed after every original piece of their kind; the rest keeps its shape)
+                    if shape is None:
+                        shape = [(0, n, None)]
+                    shape = self.cut_new_spans(shape, fresh_spans)
+                if shape is not None and len(shape) == 1 and isinstance(shape[0][2], str):
+                    # (the whole section is the new piece: keyed whole, no split)
+                    key = self.next_new_key(shape[0][2], '%s #%d %s' % (obj.rel, sec.index, sec.name), n)
+                    if key:
+                        obj.keys[sec.index] = (key, self.section_alignment(sec))
+                        obj.flags[sec.index] = key_flags(key, sec.flags)
+                    note('objects', kind, 'a new piece, whole (%s)' % (key or 'refused'), n, **where)
+                    continue
                 if shape is None and rw:
                     # (the rule for a modified build, 5: a new writable piece, no original address, takes .data$G~<n>
                     # or .bss$G~<n>, after every original piece of its part; left in plain .data or .bss it would
@@ -6782,8 +6854,9 @@ class Linker:
                 if shape is None:
                     note('objects', kind, 'no verified item', n, **where)
                     continue
-                live = [(i, r) for i, r in enumerate(shape) if r[2] is not None]
-                if not live:            # a copy of another owner, the whole of it: it leaves (rebind_copies)
+                live = [(i, r) for i, r in enumerate(shape) if isinstance(r[2], int)]
+                fresh = [(i, r) for i, r in enumerate(shape) if isinstance(r[2], str)]     # (rules 1 and 3: new pieces)
+                if not live and not fresh:  # a copy of another owner, the whole of it: it leaves (rebind_copies)
                     obj.remove.add(sec.index)
                     if sec.relocs:
                         obj.drop.add(sec.index)
@@ -6804,12 +6877,12 @@ class Linker:
                 # name of their own, a decomp-only string after the item, are a piece of a split instead)
                 named_dead = any(lo <= x.value < hi for lo, hi, a in shape if a is None for x in sec.symbols
                                  if x.storage in (2, 3) and x.index not in obj.undefine)
-                if len(shape) == 1:
+                if len(shape) == 1 and not fresh:
                     lo, hi, a = shape[0]
                     status = 'whole'
                     pieces.append([a, a + n, own, 'objects', (obj, sec.index), kind])
                 elif len(live) == 1 and (shape[0][2] is None or shape[-1][2] is None) and len(shape) <= 3 and \
-                        not named_dead:
+                        not named_dead and not fresh:
                     i, (lo, hi, a) = live[0]
                     obj.trims[sec.index] = (lo, hi)
                     # (the relocations a trim leaves behind are deleted up front, so nothing counts them as used: the
@@ -6837,10 +6910,15 @@ class Linker:
                                                 if any(lo <= off < hi for lo, hi, a in shape if a is None)}
                     status = 'split'
                     stats['split: pieces keyed'] += len(live)
-                    stats['split: pieces dead (removed)'] += len(shape) - len(live)
+                    stats['split: pieces dead (removed)'] += len(shape) - len(live) - len(fresh)
                     stats['split: bytes dead (removed)'] += sum(hi - lo for lo, hi, a in shape if a is None)
                     for i, (lo, hi, a) in live:
                         pieces.append([a, a + hi - lo, own, 'objects', (obj, sec.index, i), kind])
+                    for i, (lo, hi, what) in fresh:     # (rules 1 and 3: after every original piece of their kind)
+                        key = self.next_new_key(what, '%s #%d %s +%d' % (obj.rel, sec.index, sec.name, lo), hi - lo)
+                        if key:
+                            obj.splits[sec.index][i][2:] = [key, own]
+                        stats['split: new pieces (rules 1 and 3), %s' % (key.split('~')[0] if key else 'refused')] += 1
                 stats['objects: sections %s' % status] += 1
                 if len(where) > 3:      # (the census lists what a trim or split took: trap referents, slot -1)
                     rows.append(dict(provider='objects', kind=kind, status=status, bytes=n, **where))
@@ -7033,19 +7111,63 @@ class Linker:
         contribution of .data before its .bss part, so .data$G~ moved all of .bss, which plugins address by number, and
         grow moves code only, never a keyed data piece); --appended-section never refuses it under both (main, with the
         numbers). None in the unmodified build. Returns the census status."""
-        later = self.__dict__.setdefault('writable_later', collections.Counter())
-        if self.is_bss(sec):
-            later['.bss$G'] += 1
-            obj.keys[sec.index] = ('.bss$G~%05d' % later['.bss$G'], self.section_alignment(sec))
-            return 'no original address: keyed after every original piece (.bss$G~)'
-        if self.args.appended_section == 'never':
-            self.writable_refused.append('%s #%d %s: %d bytes of new initialised writable data' % (
-                label, sec.index, sec.name, n))
+        key = self.next_new_key('bss' if self.is_bss(sec) else 'writable', '%s #%d %s' % (label, sec.index, sec.name), n)
+        if key is None:
             return 'no original address: refused (--appended-section never; .data$G~ would move .bss)'
+        obj.keys[sec.index] = (key, self.section_alignment(sec))
+        return 'no original address: keyed %s' % (
+            'after every original piece (.bss$G~)' if key.startswith('.bss') else
+            'in the new data section (%s$~)' % APPENDED_DATA_SECTION)
+
+    def next_new_key(self, kind, label, n):
+        """The key of a new piece of a modified build, a piece with no original address, by its kind (the rule for a
+        modified build, 5, as A3 passes 2 and 3 left it): read-only, .idata$~<n> under append (after the import names, in
+        .rdata's slack), .xdata$x~<n> under grow; uninitialised, .bss$G~<n>; initialised writable, .fnvd$~<n> under both
+        policies, or None under --appended-section never (refused, writable_refused: main gives the numbers)."""
+        if kind == 'read-only':
+            later = self.__dict__.setdefault('readonly_later', collections.Counter())
+            group = '.idata$' if self.args.placement == 'append' else '.xdata$x'
+            later[group] += 1
+            return '%s~%05d' % (group, later[group])
+        later = self.__dict__.setdefault('writable_later', collections.Counter())
+        if kind == 'bss':
+            later['.bss$G'] += 1
+            return '.bss$G~%05d' % later['.bss$G']
+        if self.args.appended_section == 'never':
+            self.writable_refused.append('%s: %d bytes of new initialised writable data' % (label, n))
+            return None
         later[APPENDED_DATA_SECTION] += 1
-        obj.keys[sec.index] = ('%s$~%05d' % (APPENDED_DATA_SECTION, later[APPENDED_DATA_SECTION]),
-                               self.section_alignment(sec))
-        return 'no original address: keyed in the new data section (%s$~)' % APPENDED_DATA_SECTION
+        return '%s$~%05d' % (APPENDED_DATA_SECTION, later[APPENDED_DATA_SECTION])
+
+    @staticmethod
+    def cut_new_spans(shape, spans):
+        """A section's shape [(lo, hi, address or None)] with each new span (lo, hi, kind) a row of its own, its third
+        field the kind (a string, never an address): rules 1 and 3 (A3 pass 3). A new span lies in dead rows (no
+        original address placed it); a row it overlaps is cut around it."""
+        rows = list(shape)
+        for s, e, kind in sorted(spans):
+            out = []
+            for lo, hi, a in rows:
+                if hi <= s or lo >= e or isinstance(a, str):
+                    out.append((lo, hi, a))
+                    continue
+                if a is not None:
+                    raise SystemExit('link.py: a new piece [%d, %d) overlaps a placed one [%d, %d) at %s' % (
+                        s, e, lo, hi, hx(a)))
+                if lo < s:
+                    out.append((lo, s, None))
+                out.append((max(lo, s), min(hi, e), kind))
+                if hi > e:
+                    out.append((e, hi, None))
+            rows = out
+        starts = {s for s, e, k in spans}
+        merged = []                     # (a span cut over two dead rows is one row again; two spans stay two)
+        for lo, hi, a in rows:
+            if merged and isinstance(a, str) and merged[-1][2] == a and merged[-1][1] == lo and lo not in starts:
+                merged[-1] = (merged[-1][0], hi, a)
+            else:
+                merged.append((lo, hi, a))
+        return merged
 
     def writable_section_kind(self, obj, sec):
         """What a writable data section holds, for the census (stage 3d): a type descriptor (the objects' .data
@@ -8086,6 +8208,7 @@ def main():
         result['fields'] = dict(L.plan_fields())
         L.log('fields: %s' % result['fields'])
         result['bindings'] = dict(L.plan_bindings())
+        result['changed literals (rule 1)'] = getattr(L, 'changed_literal_rows', [])   # (a modified build's; none plain)
         result['locators'] = dict(L.redirect_locators())
         result['locator slots'] = dict(L.bind_locator_slots())
         L.log('locator slots: %s' % result['locator slots'])
@@ -8419,7 +8542,8 @@ def main():
                            owner_rebinds=L.owner_rebind_rows(), placement=args.placement,
                            holds=L.hold_records(), fills=L.fill_records(), changed_eh=L.changed_eh,
                            changed_data=L.changed_data_records(),
-                           appended_section=getattr(L, 'appended_section', None)), f, indent=0)
+                           appended_section=getattr(L, 'appended_section', None),
+                           changed_literals=getattr(L, 'changed_literal_rows', [])), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
