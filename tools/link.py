@@ -99,7 +99,7 @@ from out_of_scope import hx                                                     
 from pe_info import tls as tls_directory                                                # noqa: E402
 from x86_len import decode, DecodeError, PREFIXES                                       # noqa: E402
 from undefined_symbols import (Survey, TOOLCHAIN, IMAGE, RUNTIME_LIBS, DATA_REGIONS, link_objects,   # noqa: E402
-                               section_kind)
+                               section_kind, changed_function, piece_matches)
 
 STEPS = ['baseline', 'duplicates', 'bindings', 'code', 'final']
 DIR32, REL32 = coff_lib.DIR32, coff_lib.REL32
@@ -2414,54 +2414,21 @@ class Linker:
         makes to an undefined name whether the original relocates that site, reading the function's offsets as the
         original's, and a name that no relocated site references is a constant, an absolute symbol (Survey, its sites
         and classify). A changed function's offsets past its first changed byte are not the original's, so its
-        references are evidence of nothing: they are taken out of the count before the classification, as the survey
-        made it (A3's change 1: the four Settings only the changed function names would have become absolute symbols,
-        their references without a base relocation). Returns the counts taken out; none in the unmodified build."""
-        out = collections.Counter()
-        for obj in objs:
-            for fn in obj.unit['functions']:
-                cands = [s for s in obj.coff.by_name.get(fn['symbol'], []) if s.section > 0]
-                if len(cands) != 1:
-                    continue
-                s, a = cands[0], int(fn['address'], 16)
-                sec = obj.coff.sections[s.section]
-                if not self.changed_function(sec, s.value, fn['size'], a):
-                    continue
-                out['changed functions'] += 1
-                for off, si, typ in sec.relocs:
-                    t = obj.coff.symbols[si]
-                    if not s.value <= off < s.value + fn['size'] or t.storage != 2 or t.section != 0:
-                        continue
-                    if typ == REL32:
-                        sv.sites[t.name][2] -= 1
-                    elif typ == DIR32:
-                        sv.sites[t.name][0 if a - s.value + off in self.prog.site_set else 1] -= 1
-                    else:
-                        continue
-                    out['references taken out of the survey\'s count'] += 1
-        return dict(out)
+        references are evidence of nothing (A3's change 1: the four Settings only the changed function names would
+        have become absolute symbols, their references without a base relocation). The survey leaves them out of its
+        count itself (undefined_symbols.Survey, with changed_function: one test, shared), so tools/undefined_symbols.py
+        run on its own classifies as the link does. Returns the counts it left out; none in the unmodified build."""
+        return dict(sv.changed)
 
     def changed_function(self, sec, start, size, a):
-        """True for a modified build's changed function: a listed function whose bytes are not the original's over the
-        recipe's extent, outside its relocated fields (piece_matches), or whose section runs past the recipe's size with
-        bytes that are not the original's fill there (plan_keys' test). None in the unmodified build: 68,667 of 68,667
-        listed functions are the original's."""
-        if start + size > len(sec.data) or not self.piece_matches(sec, start, start + size, a):
-            return True
-        n = len(sec.data)
-        return start == 0 and n > size and bytes(sec.data[size:]) != self.prog.read(a + size, n - size)
+        """True for a modified build's changed function (undefined_symbols.changed_function, which the survey uses too):
+        a listed function whose bytes are not the original's over the recipe's extent, outside its relocated fields, or
+        whose section runs past the recipe's size with bytes that are not the original's fill there. None in the
+        unmodified build: 68,667 of 68,667 listed functions are the original's."""
+        return changed_function(self.prog, sec, start, size, a)
 
     def piece_matches(self, sec, start, end, a):
-        if end <= start or end - start > 1 << 20:
-            return False
-        if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA:
-            return self.sv.region(a) in ('bss', 'data')
-        orig = self.prog.read(a, end - start)
-        if orig is None:
-            return False
-        mask = sec.mask()
-        data = sec.data
-        return all(mask[i] or data[i] == orig[i - start] for i in range(start, end))
+        return piece_matches(self.prog, sec, start, end, a, self.sv.region)
 
     # -- step 2: bind every relocation by address ----------------------------------------------------------------------
     def intended(self, obj, sec, off, typ, si):

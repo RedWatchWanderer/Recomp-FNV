@@ -144,6 +144,33 @@ def extents(obj):
     return out
 
 
+def piece_matches(prog, sec, start, end, a, region=None):
+    """True when the section's bytes [start, end) are the original's at address a outside the fields its relocations
+    patch (the matcher's comparison: relocated fields masked); for uninitialised data, when a lies in .data or .bss
+    (region: Survey.region). tools/link.py's verified place."""
+    if end <= start or end - start > 1 << 20:
+        return False
+    if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA:
+        return region is not None and region(a) in ('bss', 'data')
+    orig = prog.read(a, end - start)
+    if orig is None:
+        return False
+    mask = sec.mask()
+    data = sec.data
+    return all(mask[i] or data[i] == orig[i - start] for i in range(start, end))
+
+
+def changed_function(prog, sec, start, size, a):
+    """True for a modified build's changed function: a listed function whose bytes are not the original's over the
+    recipe's extent, outside its relocated fields (piece_matches), or whose section runs past the recipe's size with
+    bytes that are not the original's fill there (tools/link.py's plan_keys test). None in the unmodified build: 68,667
+    of 68,667 listed functions are the original's (docs/a3_modified_build.md, rule 1)."""
+    if start + size > len(sec.data) or not piece_matches(prog, sec, start, start + size, a):
+        return True
+    n = len(sec.data)
+    return start == 0 and n > size and bytes(sec.data[size:]) != prog.read(a + size, n - size)
+
+
 def name_class(name):
     """Coarse class from the name alone (used for data names)."""
     if name.startswith('__imp_'):
@@ -271,6 +298,7 @@ class Survey:
         self.refs = {}                          # name -> [set of oids, declared as function, declared as data]
         self.weak = {}                          # weak external name -> its default
         self.sites = collections.defaultdict(lambda: [0, 0, 0])   # name -> [DIR32 relocated, DIR32 not, REL32]
+        self.changed = collections.Counter()    # a modified build's changed functions and the references not counted
         self.vft_targets = collections.defaultdict(set)           # name -> addresses its vftable slots hold
         self.static_data = []                   # (address, size, name, oid): statics a unit's own map places
         self.rtti_sections = []                 # ([(name, value)], [(offset, target name, addend)]) per vftable/RTTI section
@@ -318,7 +346,11 @@ class Survey:
                         if typ == coff_lib.DIR32 and t.storage == 2:
                             relocs.append((off, t.name, int.from_bytes(sec.data[off:off + 4], 'little')))
                     self.rtti_sections.append((names, relocs))
-            # every relocation of a listed function to an external: was the original's site relocated?
+            # every relocation of a listed function to an external: was the original's site relocated? (Not for a
+            # modified build's changed function: past its first changed byte its offsets are not the original's, so
+            # its references are evidence of nothing, and the four Settings only A3's change 1 names would have become
+            # absolute symbols, their references without a base relocation. docs/a3_modified_build.md, rule 2; the
+            # count taken out is self.changed, which tools/link.py records)
             for fn in unit['functions']:
                 cands = [s for s in o.by_name.get(fn['symbol'], []) if s.section > 0]
                 if len(cands) != 1:
@@ -326,12 +358,17 @@ class Survey:
                 s = cands[0]
                 sec = o.sections[s.section]
                 a0 = int(fn['address'], 16) - s.value
+                changed = changed_function(self.prog, sec, s.value, fn['size'], a0 + s.value)
+                if changed:
+                    self.changed['changed functions'] += 1
                 for off, si, typ in sec.relocs:
                     if s.value <= off < s.value + fn['size']:
                         t = o.symbols[si]
                         if t.storage == 2 and t.section == 0:
                             c = self.sites[t.name]
-                            if typ == coff_lib.REL32:
+                            if changed and typ in (coff_lib.REL32, coff_lib.DIR32):
+                                self.changed["references taken out of the survey's count"] += 1
+                            elif typ == coff_lib.REL32:
                                 c[2] += 1
                             elif typ == coff_lib.DIR32:
                                 c[0 if a0 + off in sites else 1] += 1
