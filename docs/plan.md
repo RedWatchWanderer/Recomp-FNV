@@ -209,7 +209,10 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
 
 ### A3. Make the source semantically correct, not just byte-correct
 - [ ] Boot the identical relink (sanity).
-- [ ] Make one harmless change (add a `Warning()` in `OnActorValueStageChange`) and relink. Boot.
+- [ ] Make one harmless change (add a `Warning()` in `OnActorValueStageChange`, the radiation-stage callback at
+      0x8c5350; JohnnyGuitar overwrites four operands inside it when JIP LN is loaded, so the test matrix is
+      plugin-free, then xNVSE + JIP LN, then with JohnnyGuitar: `docs/scout/nvse_layout_survey_verified_2026-11-06.md`,
+      row 3) and relink. Boot.
       Everything that breaks is a hidden hardcoded assumption (raw offsets like `((int*)p)[1]`, fixed
       sizes, `unkXX` padding). Fix them unit by unit; keep each fix as a patch in `patches/`.
 - [ ] Add a debug build configuration (`/Od /Zi`) — the first time this engine has ever had one.
@@ -226,7 +229,8 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
 - [ ] Lore wrapper decision: psykers / Big MT tech / holograms.
 
 ### B2. Native casting (NVSE plugin, `plugin/`)
-- [ ] Hook a keybind → `MagicCaster::CastSpellAtTarget(spell, target, false)` using the signatures and
+- [ ] Hook a keybind → `MagicCaster::CastMagicItem(spell, ..., target, ...)` (the general cast, vtable slot 3;
+      `CastSpellAtTarget` casts only diseases: verified 2026-11-06, `docs/findings.md` section 15) using the signatures and
       `SpellItem`/`MagicTarget` layouts from `fnv_decomp/include/`.
 - [ ] Magicka cost in the same call; placeholder animation (grenade throw).
 - [ ] Expose `CalcEffectCost` to scripts (call 0x6490b0 directly) so the GECK side can price spells.

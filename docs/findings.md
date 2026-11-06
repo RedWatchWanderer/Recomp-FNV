@@ -11,7 +11,10 @@ versus a reasonable inference.
   Hardcore need is a SPEL cast through this pipeline.
 - Casting API: `MagicCaster::CastSpellOnCaster(SpellItem*, bool immediate)`,
   `CastSpellAtTarget(SpellItem*, MagicTarget*, bool)`, `CastMagicItem(MagicItem*, bool, MagicTarget*,
-  float strength, bool)`. Target delivery dispatches the projectile via `FUN_0081e040`; an area-target
+  float strength, bool)`. Verified 2026-11-06 against the decomp's bodies and the plugins' names (section 15):
+  `CastSpellOnCaster` (0x815600, vtable slot 0) casts only an ability, `CastSpellAtTarget` (0x8157a0, slot 4) only
+  a disease spell with a target, and `CastMagicItem` (0x815740, slot 3) is the general cast. Target delivery
+  dispatches the projectile via `FUN_0081e040`; an area-target
   collector gathers actors within the scaled radius (magiccaster.cpp ~line 3548).
 - Spell projectile classes exist: `MagicBallProjectile`, `MagicBoltProjectile`, `MagicFogProjectile`.
 - Casting-type enum is Oblivion's enchantment enum: `CAST_ONCE, WHEN_USED, WHEN_STRIKES,
@@ -20,7 +23,9 @@ versus a reasonable inference.
   isRangeTarget)` @0x6490b0 in `fallout_shared/magic/magicformulas.cpp`:
   `max(fArea*area,1) * (base * fDur * dur) * magnitude^fMagExp * (range ? fRangeMult : 1)`. The game
   settings it reads still exist.
-- Hardcore pattern to copy: `OnActorValueStageChange` @0x8c5350 (`fallout/ai/actor_magic.cpp`):
+- Stage pattern to copy: `OnActorValueStageChange` @0x8c5350 (`fallout/ai/actor_magic.cpp`; the recipe's
+  `Actor::HandleRadiationValueChange`, the RadiationRads callback; the Hardcore needs are its siblings at 0x8c5610,
+  0x8c5890 and 0x8c5b10, verified 2026-11-06):
   when an AV crosses a stage, `actor->FUN_00824400(oldStageSpell)` (remove) then
   `actor->Cast(newStageSpell, false)`.
 - Effect archetype classes compiled in (`fallout/magic/`): absorb, bounditem, calm, chameleon,
@@ -548,3 +553,66 @@ From the eight static checks (`docs/image_diff/`, compiled in `compiled.md`) and
 - **Where it stands**: launch 62's crash, the one stop milestone 2 left open, was not seen in 12 debugger-free walks
   and 2 loads after the rules (against 1 in 5 walks before); its two suspects were both fixed by then, so the runs
   do not say which it was.
+
+## 15. What the NVSE ecosystem depends on (verified 2026-11-06)
+
+Verified by the survey-verification worker (2026-11-06) from the plugins' sources, read and never run; the
+scouting answer it checked is `docs/scout/nvse_layout_survey_answer_2026-11-06.md`, the verdicts row by row
+`docs/scout/nvse_layout_survey_verified_2026-11-06.md`.
+
+The plugins were read, never run. The full tables, the sources and their commits are in
+`docs/scout/nvse_layout_survey_verified_2026-11-06.md`.
+
+- **Identification** (xNVSE@0ccd23a `nvse/loader_common/IdentifyEXE.cpp:45-72, :93-249, :384-406`) reads three things:
+  the version resource (1.4.0.525 = 0x000100040000020D), the section names (`.bind` = Steam, `UPX0` refused) and the
+  RSDS path (`FalloutNVng.pdb` refused). It checks no size, time stamp, checksum or hash. The relink passes as a
+  "normal exe": its `.rsrc` is the original's, and it has no `.bind`.
+- **Loading** (`nvse_loader/main.cpp:51-191`; `steam_loader/main.cpp:48-281`). The loader starts the game suspended
+  and injects `nvse_steam_loader.dll`, for any executable. That DLL patches the IAT entries `GetSystemTimeAsFileTime`
+  and `GetStartupInfoA` (0x00FDF184, 0x00FDF190); at their first call it rewrites the `call WinMain` at 0x00ECC46B
+  (CRT code outside the recipe, with no opcode check) so that `nvse_1_4.dll` loads first. The game never loads NVSE
+  itself (`README.md:22` points to an external patcher for a direct start).
+- **`-altexe <path>`** takes any path that passes identification. Everything else comes from the current folder,
+  except that `nvse_1_4.dll` takes its plugin folder and `nvse_config.ini` from the executable's folder
+  (`nvse/nvse/Utilities.cpp:108-152`; `PluginManager.cpp:544-548`). The logs go to the current folder. Steam's
+  environment variables are set only for a `.bind` executable (`main.cpp:125-146`).
+- **What a plugin is told** (`PluginManager.cpp:98-121`): compile-time constants only (`runtimeVersion` 0x040020D0,
+  `nvseVersion`, `isEditor` 0, `isNogore` 0). JG, ShowOff, kNVSE, SUP and AnhNVSE require `runtimeVersion >=
+  0x040020D0`, UIO requires `== 0x040020D0`, and JIP LN checks only `nvseVersion` (JIP@5a30ac4 `jip_nvse.cpp:83-104`).
+- **Class layouts.** Every plugin declares its own engine classes, and the eight core sizes agree in all of them,
+  mostly asserted: TESForm 0x18, TESObjectREFR 0x68, Actor 0x1B4, Character 0x1C8, PlayerCharacter 0xE50, Creature
+  0x1C0, TESObjectCELL 0xE0, TESWorldSpace 0xEC. They disagree inside: on the third-person byte (0x64A or 0x64C), on
+  `TESRegionList` (0x0C or 0x10), and on kNVSE's CELL navmesh array (0x60, where the others say 0x64). A field added
+  to `TESObjectREFR` breaks every such assert and every derived offset.
+- **Offsets in assembly.** JIP LN keeps its flags in Actor's padding at +0x105..+0x107 and tests them in inline
+  assembly (`internal/hooks.h:1086` and four more lines). JIP and ShowOff also reuse TESForm's +0x05..+0x07, and JG
+  does under a build flag.
+- **Addresses** (distinct literals in the image's range, own code; the `.text` share in brackets): xNVSE 786 (652),
+  JIP LN 7,506 (865), JohnnyGuitar 9,797 (4,774: 3,129 function entries, 1,584 inside functions), ShowOff 452 (383),
+  kNVSE 2,136 (280), NVTF 102 (86). Most of the rest is tables: game settings in JIP LN and JG (4,550 `.data`
+  addresses shared by the two) and vtables in JIP LN and kNVSE (1,842 and 1,829 `kVtbl_*`, 1,670 shared). Only six
+  code addresses appear in all five main plugins (0x40FF60, 0x410140, 0x88C650, 0x88C790, 0xA012D0, 0xA01350).
+- **Patches inside functions** land on instruction boundaries: five sites in 0x5E1550 (JIP LN), xNVSE's save hook at
+  0x847C45 inside 0x847850, and JG's 16 operand writes in 0x8C5350 and its siblings. They depend on a function's code,
+  not only on its address.
+- **Vtables.** Every call to a virtual depends on slot order. Some plugins overwrite slots: xNVSE at 0x108AE28, and JG
+  at +0x130 and +0x134 of 142 TESForm vtables, guarded by a check that the slot still holds the default stub
+  (JG@4df6567 `JG/internal/JG/EditorIDRestoration.cpp:481-487`).
+- **The interface** (`nvse/nvse/PluginAPI.h`). Serialization, logging, player controls and the lifecycle and
+  save-path messages are address-free for plugins. Command arguments, events, scripts, arrays (`TESForm*`) and ten
+  messages (:230-302) pass engine pointers, and the Data interface hands out NVSE's internals. NVSE itself relocates
+  the engine's command table by rewriting 19 instruction operands (`nvse/nvse/CommandTable.cpp:70-124, :416-418`), so
+  keeping the interface on a changed engine means porting `nvse_1_4.dll`.
+- **The A3 function, 0x8C5350**, is `Actor::HandleRadiationValueChange`, the RadiationRads callback
+  (`fnv_decomp/src/fallout_shared/actorvalue.cpp:110-111`). The Hardcore needs are its siblings, 0x8C5610, 0x8C5890
+  and 0x8C5B10. No plugin names it or hooks its entry. JohnnyGuitar, with JIP LN 57.30 and default settings,
+  overwrites the operand of the four 6-byte `fld dword ptr [0x010162C0]` (2.0) duration loads of its
+  `QueueUIMessage` calls, at +0x195, +0x1D5, +0x231 and +0x271 (the form read from the plain image;
+  `JG/internal/JIP/JIPFixes.cpp:476-680`). JIP LN alone changes the duration inside `QueueUIMessage` (0x7052F0) for
+  callers returning at or below 0x96A262 (`internal/patches_game.h:3952-3965, :5151`).
+- **Names that differ from the decomp's.** 0x7052F0 is `QueueUIMessage` to every plugin; the recipe calls it
+  `DispatchMessageToSink` (`bgssaveloadmanager.cpp`). MagicCaster slot 4, the decomp's `CastSpellAtTarget`
+  (0x8157A0), casts only a disease, and only with a target (JG `TransferDisease`). Slot 3, `CastMagicItem` (0x815740),
+  is the general cast (JG `CastSpellImmediate`), and slot 0, `CastSpellOnCaster`, casts only an ability. 0x5E1550 is
+  `ScriptRunner::ParseBlock` in the recipe and "RunLine" in xNVSE. 0x5E58F0 is `ApplyPerkModifiers` both in the
+  plugins and in the recipe's unit.

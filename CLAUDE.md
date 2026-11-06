@@ -52,11 +52,11 @@ fnv-spellcraft/
 
 | What | Where (`fnv_decomp/src/...`) | Address |
 |---|---|---|
-| Cast on self | `fallout/magic/magiccaster.cpp` `MagicCaster::CastSpellOnCaster(SpellItem*, bool)` | see file |
-| Cast at target | `MagicCaster::CastSpellAtTarget(SpellItem*, MagicTarget*, bool)` | see file |
-| Generic cast | `MagicCaster::CastMagicItem(MagicItem*, bool, MagicTarget*, float, bool)` | see file |
+| Cast on self (casts only an ability: verified 2026-11-06, `docs/findings.md` section 15) | `fallout/magic/magiccaster.cpp` `MagicCaster::CastSpellOnCaster(SpellItem*, bool)` | 0x815600 |
+| Cast at target (casts only a disease spell, with a target; not the general cast) | `MagicCaster::CastSpellAtTarget(SpellItem*, MagicTarget*, bool)` | 0x8157a0 |
+| Generic cast (the general cast for spells, vtable slot 3) | `MagicCaster::CastMagicItem(MagicItem*, bool, MagicTarget*, float, bool)` | 0x815740 |
 | Spell cost formula (Oblivion spellmaking) | `fallout_shared/magic/magicformulas.cpp` `CalcEffectCost` | 0x6490b0 |
-| Stage-spell cast pattern (Hardcore needs) | `fallout/ai/actor_magic.cpp` `OnActorValueStageChange` | 0x8c5350 |
+| Stage-spell cast pattern (the radiation stages: the recipe's `Actor::HandleRadiationValueChange`; the Hardcore needs are its siblings 0x8c5610, 0x8c5890, 0x8c5b10) | `fallout/ai/actor_magic.cpp` `OnActorValueStageChange` | 0x8c5350 |
 | Effect archetypes | `fallout/magic/*effect.cpp` (40+ classes, many dormant) | — |
 | Spell projectiles | `fallout/magic/magic{ball,bolt,fog}projectile.cpp` | — |
 | Perk entry-point dispatcher | `fallout_shared/bgsentrypoint.cpp` `ExecuteEntryPoint` | 0x5e58f0 |
