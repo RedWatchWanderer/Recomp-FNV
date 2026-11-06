@@ -763,7 +763,10 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   The project's whole-image checkpoint of that relink, against your image, is
   `445dc114ceedd3cf7a4c213333c34fabc0f6d531520091b815b32c9e66841bf4` (measured from the project's own clone, not by a
   trial from scratch), not step 7's: the change moves code by design. `git -C fnv_decomp checkout
-  fnv-spellcraft/a2.1-import-names` returns to the plain source.
+  fnv-spellcraft/a2.1-import-names` returns to the plain source. Its `0002-...` and `0003-...` add the synthetic
+  build 1b on top of it (`docs/a3_linker_pass2.md`, Part B): a test of `link.py`'s rules for a changed function with
+  EH pieces and a changed data item, applied after 0001 the same way; the project's checkpoint of 1b's relink under
+  `append` is `58f61d2322af36135d5e0e185f77e7cd9aa1ab4c302e0e146aec39a7bf7c2166`.
 - **`link.py --placement` decides where a modified build's changed code goes** (`docs/a3_linker_pass2.md`). `append`,
   the default, keeps every original piece of the game at its address with its bytes and puts the changed code after
   all of it, a jump to the new copy standing where the changed function was, so that NVSE and plugins that patch the

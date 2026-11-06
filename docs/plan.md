@@ -237,6 +237,12 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       every plugin's size assert on the class fails (expected: `docs/findings.md` section 15). The first rule is
       already visible: one declaration per class instead of a private copy per unit (header unification, a
       byte-preserving refactor upstream can accept) would make every later layout change cheap.
+      What it inherits from the linker's second pass (2026-11-06, `docs/a3_linker_pass2.md`, "What the second
+      change inherits now"): append and hold, rules a to d (a changed function's EH pieces, a changed data item of
+      the original's size, the standalone survey, the hold report), proved by launches 134 to 139. Still to build
+      before it: the new image section after `CONST` (hundreds of changed copies will not fit `.text`'s 2,677 bytes
+      of slack: the link refuses, by design), a changed function's `$SG` literals bound by bytes in units without
+      string pooling, a changed data item of another size.
 - [ ] Add a debug build configuration (`/Od /Zi`) — the first time this engine has ever had one.
 
 ## Track B — spellcasting & spellcrafting
