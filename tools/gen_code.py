@@ -36,6 +36,11 @@ How a range of the original's code becomes movable:
                through its .data slot, written from the slot's address (a fact the inventory reads from the image) like
                a linker's import thunk, keyed at its original address and aligned 2 as nvapi.lib's are; every stub is
                written, referenced or not (358), and the stubs' addresses resolve to them, not to islands.
+  holds        Generated, not copied (A3, tools/link.py --placement append): the original extent of a modified build's
+               changed function, keyed at its original address with the plain build's alignment, a `jmp rel32` to the
+               function's new copy (appended after every original piece) at its first byte and INT3 for the rest,
+               under the function's public names, so that every reference that names the function reaches it where
+               the original has it and nothing after it moves.
 
 The objects' own .CRT$XC* entries are dropped by link.py (relocations deleted, fields zeroed: the CRT skips nulls).
 """
@@ -203,14 +208,19 @@ class CodeIslands:
                 out.append([s, e, [s]])
         return out
 
-    def emit(self, path, init_table=None, thunks=(), placeholders=()):
+    def emit(self, path, init_table=None, thunks=(), placeholders=(), holds=()):
         """placeholders: [(start, end, what)] of code stage 3b2 provides (link.py's placeholder_spans), each written as
         INT3 of its size keyed at its original address, with one public symbol ?fnvph_<address>@@ at its start that
-        the map, tools/layout_diff.py and the checks name it by: none of the image's bytes, never reached."""
+        the map, tools/layout_diff.py and the checks name it by: none of the image's bytes, never reached.
+        holds: [(start, size, names, target, align)] of a modified build's changed functions under append-and-hold
+        (link.py's plan_holds), each written as `E9 <rel32>` (a REL32 relocation to target, the new copy's name) and
+        INT3 to its size, keyed at its original address and aligned as given, with the public names at its start; an
+        island's reference to one of those names binds to it here. None of the image's bytes: an address, a size."""
         prog = self.prog
         w = CoffWriter()
         w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
         stats = collections.Counter()
+        own = {}                        # names this object defines -> symbol index (never also an external)
         self.placeholders = list(placeholders)
         for s, e, what in self.placeholders:
             align = (self.align_of(s) if self.align_of else None) or ISLAND_ALIGN
@@ -218,6 +228,15 @@ class CodeIslands:
             w.symbol(placeholder_name(s), 0, number, 0x20, 2)
             stats['placeholders'] += 1
             stats['placeholder bytes'] += e - s
+        hold_sections = []
+        for s, size, names, target, align in holds:
+            number, _ = w.section('.text$%08x' % s, CODE_FLAGS | align_flag(align),
+                                  bytearray(b'\xe9' + bytes(4) + b'\xcc' * (size - 5)), size)
+            for name in names:
+                own[name] = w.symbol(name, 0, number, 0x20, 2)
+            hold_sections.append((number, target))
+            stats['holds'] += 1
+            stats['hold bytes'] += size
         isl = self.islands()
         starts = [x[0] for x in isl]
         layout = []
@@ -238,7 +257,6 @@ class CodeIslands:
                 return layout[i]
             return None
 
-        own = {}                        # names this object defines -> symbol index (never also an external)
         for a, name in sorted(self.exports.items()):
             lay = island_of(a)
             if lay is None:
@@ -275,6 +293,8 @@ class CodeIslands:
             struct.pack_into('<I', data, 2, target[1] & 0xffffffff)
             w.reloc(number, 2, ref(target[0]), coff_lib.DIR32)
             stats['stubs'] += 1
+        for number, target in hold_sections:    # the jmp to the new copy (its field 0: the target itself)
+            w.reloc(number, 1, ref(target), coff_lib.REL32)
         for s, e, base, number, symindex, data, members in layout:
             for m in members:
                 d = self.decoded[m]
@@ -321,7 +341,7 @@ class CodeIslands:
         # what code.obj defines must not also be one of its own externals (a refused island defines nothing)
         defined = {n for a, n in self.exports.items() if island_of(a) is not None}
         defined |= ({self.trap} if self.trap else set()) | {n for n, _ in thunks} | {code_name(s) for s in self.stubs} \
-            | {v[2] for v in self.stubs.values() if v[2]}
+            | {v[2] for v in self.stubs.values() if v[2]} | {n for s, size, names, target, align in holds for n in names}
         for name in list(w.externals):
             if name in defined:
                 raise SystemExit('gen_code: %s is both defined and referenced by code.obj' % name)

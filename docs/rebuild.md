@@ -764,6 +764,13 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   `445dc114ceedd3cf7a4c213333c34fabc0f6d531520091b815b32c9e66841bf4` (measured from the project's own clone, not by a
   trial from scratch), not step 7's: the change moves code by design. `git -C fnv_decomp checkout
   fnv-spellcraft/a2.1-import-names` returns to the plain source.
+- **`link.py --placement` decides where a modified build's changed code goes** (`docs/a3_linker_pass2.md`). `append`,
+  the default, keeps every original piece of the game at its address with its bytes and puts the changed code after
+  all of it, a jump to the new copy standing where the changed function was, so that NVSE and plugins that patch the
+  game by address still find it where they expect; `grow` lets the changed function grow in place, which moves
+  everything after it, NVSE's start-up hook among it. Since `append` became the default, the command above gives
+  `b72b534c62da33b9336f30645a189bec0289cfaeec3b08dc9ca9de79eec90b6d`; `445dc114...` is the same command with
+  `--placement grow`, and the plain rebuild is the same under both.
 
 ## 8. Files and where everything goes
 

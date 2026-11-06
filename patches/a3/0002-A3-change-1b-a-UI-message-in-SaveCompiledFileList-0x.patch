@@ -1,0 +1,48 @@
+From 2502248b9496ffe695eddcc00272e45b171526a2 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Fri, 6 Nov 2026 10:10:40 -0400
+Subject: [PATCH 2/3] A3 change 1b: a UI message in SaveCompiledFileList
+ (0x00847590), a function with EH pieces
+
+fnv-spellcraft's synthetic build 1b (Track A, A3 linker pass 2, Part B rule a): one harmless call
+added to SaveCompiledFileList (@fnv 0x00847590, BGSSaveLoadGame's writer of the plugin list, called
+once per save by SaveGame). The function has EH pieces of its own (its BGSSaveGameBuffer's unwind
+funclet and handler stub, its unwind table and FuncInfo); the call is placed after the buffer is
+constructed, inside the EH state. It is change 1's kind of call: QueueUIMessage (0x007052f0, the
+recipe's DispatchMessageToSink, which this unit names nowhere else), change 1's icon path and a
+4-second duration, with a message of its own. The message and the icon path are selectany arrays,
+not string literals: this unit is compiled without string pooling, so a literal is a $SG<n> static
+of a counter of the file. The edit still renumbers the later $SG statics (+11), which the unit's map
+names: the matcher reports 51 of 59 functions, the 7 more mismatches being those names only.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/misc/saveload/bgssaveloadgame.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/fallout/misc/saveload/bgssaveloadgame.cpp b/src/fallout/misc/saveload/bgssaveloadgame.cpp
+index 728e257..9c14f65 100644
+--- a/src/fallout/misc/saveload/bgssaveloadgame.cpp
++++ b/src/fallout/misc/saveload/bgssaveloadgame.cpp
+@@ -1169,10 +1169,16 @@ struct FUN_00847590_shell : public BGSSaveLoadGame
+     void SaveCompiledFileList(void* apFile);
+ };
+ 
++bool __cdecl DispatchMessageToSink(int, int, int, int, float, unsigned char);
++extern __declspec(selectany) const char g_fnvA3Change1bMessage[] =
++    "fnv-spellcraft A3 change 1b: a function with EH pieces runs from its new copy";
++extern __declspec(selectany) const char g_fnvA3Change1bIcon[] = "Interface\\Icons\\Message Icons\\glow_message_vaultboy_very_happy.dds";
++
+ // @fnv 0x00847590
+ void FUN_00847590_shell::SaveCompiledFileList(void* apFile)
+ {
+     BGSSaveGameBuffer buffer;
++    DispatchMessageToSink((int)g_fnvA3Change1bMessage, 0, (int)g_fnvA3Change1bIcon, 0, 4.0f, 0);
+     BGSSaveGameBuffer* pbuffer = &buffer;
+     unsigned char ucFileCount = reinterpret_cast<TESDataHandlerSaveLoad*>(g_dataHandler)->GetCompiledFileCount();
+     pbuffer->SaveData(&ucFileCount, 1, 0);
+-- 
+2.41.0.windows.1
+

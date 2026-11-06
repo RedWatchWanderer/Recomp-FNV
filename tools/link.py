@@ -71,9 +71,14 @@ edited objects in C:/fnv-toolchain/link/obj, globals.obj, code.obj, aliases.obj,
 tools/out/link.json and tools/out/code_islands.json (addresses and names only, gitignored). The executable, the
 objects and everything generated from the image hold the game's bytes: never commit or share them.
 
+A modified build (A3: docs/a3_modified_build.md, docs/a3_linker_pass2.md) is placed by one of two policies,
+--placement: append (the default: a changed function's new code after every original piece, its original extent held
+by a jmp to it, so every original piece keeps its address) or grow (a changed function grows in place).
+
 usage: python tools/link.py [--step baseline|duplicates|bindings|code|final] [--image <plain exe>]
            [--objs C:/fnv-toolchain/obj] [--out-dir C:/fnv-toolchain/link] [--pdb] [--no-link] [--no-placeholders]
            [--game <your game folder>] [--system-dlls <Windows' 32-bit system folder>] [--hints-without-source]
+           [--placement append|grow]
 """
 import argparse
 import bisect
@@ -99,7 +104,7 @@ from out_of_scope import hx                                                     
 from pe_info import tls as tls_directory                                                # noqa: E402
 from x86_len import decode, DecodeError, PREFIXES                                       # noqa: E402
 from undefined_symbols import (Survey, TOOLCHAIN, IMAGE, RUNTIME_LIBS, DATA_REGIONS, link_objects,   # noqa: E402
-                               section_kind)
+                               section_kind, changed_function, piece_matches)
 
 STEPS = ['baseline', 'duplicates', 'bindings', 'code', 'final']
 DIR32, REL32 = coff_lib.DIR32, coff_lib.REL32
@@ -180,6 +185,7 @@ class Obj:
         self.late_defs = []             # (name, section, value): public names defined after the trims and splits
         self.values = {}                # symbol -> its new value (stage 3d: a COMMON variable's size 0, a reference)
         self.weak_default = {}          # weak external -> the symbol index its default becomes (Linker.plan_kept_set)
+        self.flags = {}                 # section -> new characteristics (a modified build's .idata$~ piece: append)
         self.comdat_sym, self.assoc = {}, {}
         for s in self.coff.symbols.values():
             if s.section <= 0 or s.section >= len(self.coff.sections):
@@ -303,7 +309,7 @@ class Obj:
         return bool(self.rename or self.undefine or self.promote or self.new_ext or self.redirect or self.drop
                     or self.extra_defs or self.selection or any(self.drop_rel.values()) or self.added
                     or self.constants or self.section_names or self.remove or self.weak_default or self.keys
-                    or self.splits or self.trims or self.late_defs or self.values)
+                    or self.splits or self.trims or self.late_defs or self.values or self.flags)
 
     def write(self, path):
         with open(self.path, 'rb') as f:
@@ -355,6 +361,8 @@ class Obj:
                 # CRT tables became an image section of their own after .data (LNK4254). Named REMOVED_SECTION, it is
                 # in no group the image has
                 ed.set_section_name(sec, REMOVED_SECTION)
+        for sec, flags in sorted(self.flags.items()):   # (before the keys: set_alignment edits these flags' field)
+            ed.set_flags(sec, flags)
         for sec, (name, align) in sorted(self.keys.items()):   # kept code only: never a TLS or removed section
             ed.set_section_name(sec, name)
             ed.set_alignment(sec, align)
@@ -845,6 +853,9 @@ class Linker:
         self.tls_template = None         # the original's TLS template [start, end), from its TLS directory
         self.tls_island = None           # ... the part globals.obj provides (plan_tls)
         self.tls_names = {}              # names that resolve into the template -> original address
+        self.changed_at = {}             # (a modified build) (oid, section) of a changed function -> (address, size, symbol)
+        self.holds = []                  # ... its held extent under --placement append (plan_keys, plan_holds)
+        self.append_refused = []         # new initialised writable pieces, refused under append (plan_data_keys)
         self.log('%d objects loaded [%.0fs]' % (len(objs), time.time() - self.t0))
 
     # -- owners ------------------------------------------------------------------------------------------------------
@@ -2206,6 +2217,7 @@ class Linker:
         prog, sv = self.prog, self.sv
         stats = collections.Counter()
         self.changed_functions = []     # (a modified build) listed functions whose bytes are not the original's
+        self.changed_at = {}
         self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
         self.data_starts = {p[0] for p in sv.data_placements()}
         self.data_cut = collections.defaultdict(list)     # (oid, section) -> [(from, to)] past the original item
@@ -2233,6 +2245,7 @@ class Linker:
                         obj.places[d.section].append((d.value, d.value + size, a, False))
                         self.changed_functions.append(dict(object=obj.rel, address=hx(a), symbol=name, recipe_size=size,
                                                            section_bytes=len(coff.sections[d.section].data)))
+                        self.changed_at[(obj.oid, d.section)] = (a, size, d.index)
                         stats["listed functions whose bytes are not the original's (changed): placed, not verified"] += 1
                         continue
                     work.append((d.section, d.value, d.value + size, a, True))
@@ -2414,54 +2427,21 @@ class Linker:
         makes to an undefined name whether the original relocates that site, reading the function's offsets as the
         original's, and a name that no relocated site references is a constant, an absolute symbol (Survey, its sites
         and classify). A changed function's offsets past its first changed byte are not the original's, so its
-        references are evidence of nothing: they are taken out of the count before the classification, as the survey
-        made it (A3's change 1: the four Settings only the changed function names would have become absolute symbols,
-        their references without a base relocation). Returns the counts taken out; none in the unmodified build."""
-        out = collections.Counter()
-        for obj in objs:
-            for fn in obj.unit['functions']:
-                cands = [s for s in obj.coff.by_name.get(fn['symbol'], []) if s.section > 0]
-                if len(cands) != 1:
-                    continue
-                s, a = cands[0], int(fn['address'], 16)
-                sec = obj.coff.sections[s.section]
-                if not self.changed_function(sec, s.value, fn['size'], a):
-                    continue
-                out['changed functions'] += 1
-                for off, si, typ in sec.relocs:
-                    t = obj.coff.symbols[si]
-                    if not s.value <= off < s.value + fn['size'] or t.storage != 2 or t.section != 0:
-                        continue
-                    if typ == REL32:
-                        sv.sites[t.name][2] -= 1
-                    elif typ == DIR32:
-                        sv.sites[t.name][0 if a - s.value + off in self.prog.site_set else 1] -= 1
-                    else:
-                        continue
-                    out['references taken out of the survey\'s count'] += 1
-        return dict(out)
+        references are evidence of nothing (A3's change 1: the four Settings only the changed function names would
+        have become absolute symbols, their references without a base relocation). The survey leaves them out of its
+        count itself (undefined_symbols.Survey, with changed_function: one test, shared), so tools/undefined_symbols.py
+        run on its own classifies as the link does. Returns the counts it left out; none in the unmodified build."""
+        return dict(sv.changed)
 
     def changed_function(self, sec, start, size, a):
-        """True for a modified build's changed function: a listed function whose bytes are not the original's over the
-        recipe's extent, outside its relocated fields (piece_matches), or whose section runs past the recipe's size with
-        bytes that are not the original's fill there (plan_keys' test). None in the unmodified build: 68,667 of 68,667
-        listed functions are the original's."""
-        if start + size > len(sec.data) or not self.piece_matches(sec, start, start + size, a):
-            return True
-        n = len(sec.data)
-        return start == 0 and n > size and bytes(sec.data[size:]) != self.prog.read(a + size, n - size)
+        """True for a modified build's changed function (undefined_symbols.changed_function, which the survey uses too):
+        a listed function whose bytes are not the original's over the recipe's extent, outside its relocated fields, or
+        whose section runs past the recipe's size with bytes that are not the original's fill there. None in the
+        unmodified build: 68,667 of 68,667 listed functions are the original's."""
+        return changed_function(self.prog, sec, start, size, a)
 
     def piece_matches(self, sec, start, end, a):
-        if end <= start or end - start > 1 << 20:
-            return False
-        if sec.flags & coff_lib.IMAGE_SCN_CNT_UNINITIALIZED_DATA:
-            return self.sv.region(a) in ('bss', 'data')
-        orig = self.prog.read(a, end - start)
-        if orig is None:
-            return False
-        mask = sec.mask()
-        data = sec.data
-        return all(mask[i] or data[i] == orig[i - start] for i in range(start, end))
+        return piece_matches(self.prog, sec, start, end, a, self.sv.region)
 
     # -- step 2: bind every relocation by address ----------------------------------------------------------------------
     def intended(self, obj, sec, off, typ, si):
@@ -3968,10 +3948,13 @@ class Linker:
         (place_sections: a listed function's address; for a section of EH funclets and handler stubs, each placed
         piece's address minus its offset). A kept section with no place takes a key that sorts after every address,
         .text$~<n> (the rule for a modified build: a new piece moves nothing before it); one whose places name
-        several bases keeps its compiler's name, which sorts after every key too, until it is split. Returns counts;
-        self.key_rows lists every key (addresses and names only)."""
+        several bases keeps its compiler's name, which sorts after every key too, until it is split. A modified build
+        under --placement append (the manager's G1): a changed function's section takes .text$~<n> too, aligned 16,
+        and its original extent is held at its key by a generated jmp to it (self.holds, plan_holds), so that every
+        original piece keeps its address. Returns counts; self.key_rows lists every key (addresses and names only)."""
         stats = collections.Counter()
         self.key_rows, self.unkeyed_rows, self.split_rows = [], [], []
+        self.holds = []
         by_key = collections.defaultdict(list)
         later = 0
         keyed = []
@@ -3994,6 +3977,19 @@ class Linker:
                     # (a modified build: a changed function keeps its key, its original address, and takes the
                     # compiler's 16, docs/milestone3_plan.md, "The rule for a modified build", 3)
                     kind = 'listed function of another size than the recipe\'s (changed)'
+                held = self.changed_at.get((obj.oid, sec.index)) if self.args.placement == 'append' else None
+                if held:
+                    # (append and hold: the changed function's new code after every original piece of .text, aligned
+                    # as its compiler aligns code; its original extent held at its address by a jmp to it, plan_holds;
+                    # docs/a3_modified_build.md, "The placement policy")
+                    a, size, si = held
+                    later += 1
+                    obj.keys[sec.index] = ('.text$~%05d' % later, 16)
+                    self.holds.append(dict(obj=obj, section=sec.index, symbol=si, address=a, recipe_size=size,
+                                           size=max(size, 5), new_key='.text$~%05d' % later, new_bytes=len(sec.data)))
+                    stats['changed functions (append): appended, sections'] += 1
+                    stats['changed functions (append): appended, bytes'] += len(sec.data)
+                    continue
                 pieces = self.split_plan(obj, sec, stats) if sec.index in obj.assoc else None
                 if pieces:              # one section per piece: each live verified piece at its own address
                     obj.splits[sec.index] = []
@@ -4030,7 +4026,29 @@ class Linker:
         # cover several funclet sections, and only the sections show where each one ends
         size_of = lambda sec, row: row[1] - row[0] if row else len(sec.data)
         self.original_code_pieces(extra=[(a, a + size_of(sec, row)) for a, obj, sec, kind, row in keyed] +
-                                  [(s, e) for s, e, m in (self.islands.islands() if self.islands else ())])
+                                  [(s, e) for s, e, m in (self.islands.islands() if self.islands else ())] +
+                                  [(h['address'], h['address'] + h['size']) for h in self.holds])
+        starts, spans = self.original_code_pieces()
+        for h in self.holds:
+            # the hold: the recipe's extent, at least a jmp rel32's 5 bytes, which may take the original's fill up to
+            # the next piece (keyed at its own address, aligned above the shorter gap, it stays there), at the plain
+            # build's alignment for the key; its names are the function's (plan_holds)
+            a = h['address']
+            i = bisect.bisect_right(starts, a)
+            nxt = starts[i] if i < len(starts) else None
+            if nxt is not None and a + h['size'] > nxt:
+                raise SystemExit('link.py: --placement append: the changed function %s at %s is %d bytes, too small for '
+                                 'the jmp of its hold (5 bytes) before the next original piece at %s; refused '
+                                 '(--placement grow keeps it in place)' % (h['obj'].name_of(h['symbol']), hx(a),
+                                                                            h['recipe_size'], hx(nxt)))
+            h['align'] = self.code_alignment(a) or 16
+            h['name'] = self.owner_name(h['obj'], h['symbol'], a)
+            h['target'] = h['name'] + '$fnvnew'
+            h['key'] = '.text$%08x' % a
+            stats['holds (append): keyed at the original address'] += 1
+            stats['holds (append): bytes'] += h['size']
+            self.key_rows.append((a, h['align'], 'code.obj', 0, 'the hold of %s' % h['name'], h['size'],
+                                  'the held extent of a changed function (append)'))
         for base, obj, sec, kind, row in keyed:
             align = self.code_alignment(base) if 'changed' not in kind else 16
             if align is None:
@@ -4051,6 +4069,126 @@ class Linker:
         self.key_dups = {k: ['%s #%d' % (o.rel, s) for o, s in v] for k, v in by_key.items() if len(v) > 1}
         self.key_rows.sort()
         return stats
+
+    # -- append and hold (A3 pass 2: docs/a3_linker_pass2.md) ----------------------------------------------------------
+    def hold_rows(self):
+        """code.obj's holds (gen_code.py's emit): [(original address, size, names, the new copy's name, alignment)]. The
+        names are the function's: its owner name, and the second public names its section defines at its start
+        (index_owners' extra_defs: a runtime name the game defines, an import thunk's name), which move to the hold."""
+        rows = []
+        for h in self.holds:
+            obj, s = h['obj'], h['obj'].sym(h['symbol'])
+            h['names'] = [h['name']] + sorted(n for n, sec, v, t in obj.extra_defs if sec == h['section'] and v == s.value)
+            rows.append((h['address'], h['size'], h['names'], h['target'], h['align']))
+        return rows
+
+    def plan_holds(self):
+        """Append and hold, the names (the manager's G1). The unit's definition of each changed function is renamed
+        <name>$fnvnew, its new copy, and the hold in code.obj defines <name> at the original address: every relocation
+        that names the function binds to the hold, so every caller's bytes and every pointer slot stay the original's
+        (a REL32 to 0x008c5350 is still one). In the unit's own object, a relocation of another section to the
+        function's symbol is redirected to an external of the old name (and a weak external defaulting to it); the
+        function's own section and its associative EH sections keep reaching the new copy (its code, a catch funclet's
+        continuation address); its debug records describe the new copy. Second public names leave its section for the
+        hold (hold_rows). Run last, after every binding, the kept set, the runtime members, the data keys and the
+        generated objects, since canon() names an owner by obj.name_of(). Counts."""
+        stats = collections.Counter()
+        for h in self.holds:
+            obj, secn, si, name = h['obj'], h['section'], h['symbol'], h['name']
+            obj.rename[si] = h['target']
+            stats['changed functions renamed <name>$fnvnew (their new copy)'] += 1
+            for sec in obj.coff.sections[1:]:
+                if sec.index == secn or obj.assoc.get(sec.index) == secn or sec.index in obj.drop or \
+                        sec.index in obj.remove or sec.name.startswith('.debug$'):
+                    continue
+                for n in range(len(sec.relocs)):
+                    if n in obj.drop_rel.get(sec.index, ()):
+                        continue
+                    t, delta = obj.target(sec.index, n)
+                    if t == si:
+                        obj.redirect[(sec.index, n)] = (obj.ext(name), delta)
+                        stats["references of the unit's other sections moved to the hold"] += 1
+            for s in obj.coff.symbols.values():
+                if s.storage == WEAK_EXTERNAL and obj.weak_target(s.index) == si:
+                    obj.weak_default[s.index] = obj.ext(name)
+                    stats['weak externals defaulting to the function moved to the hold'] += 1
+            value = obj.sym(si).value
+            moved = [d for d in obj.extra_defs if d[1] == secn and d[2] == value]
+            for d in moved:
+                obj.extra_defs.remove(d)
+            stats['second public names moved to the hold'] += len(moved)
+        return stats
+
+    def interior_references(self, generated):
+        """References that would land in a hold's INT3: a live relocation outside a changed function's own sections to
+        one of its held names plus an offset other than 0, in the objects, the runtime members and the generated
+        objects (globals.obj's pointers, code.obj's islands). Under append a refusal (the manager's G1; none in
+        change 1). One line per reference found."""
+        held = {n for h in self.holds for n in h.get('names', [h['name']])}
+        own = {(h['obj'].oid, h['section']) for h in self.holds}
+        out = []
+        for obj in self.objs + self.members:
+            for sec in obj.coff.sections[1:]:
+                if sec.flags & SKIP_SECTION or sec.name.startswith('.debug$') or sec.index in obj.drop or \
+                        sec.index in obj.remove or (obj.oid, obj.assoc.get(sec.index, sec.index)) in own:
+                    continue
+                for n, (off, si, typ) in enumerate(sec.relocs):
+                    if n in obj.drop_rel.get(sec.index, ()) or typ not in (DIR32, REL32):
+                        continue
+                    t, delta = obj.target(sec.index, n)
+                    if obj.name_of(t) in held and struct.unpack_from('<i', sec.data, off)[0] + delta:
+                        out.append('%s %s +0x%x -> %s%+d' % (getattr(obj, 'label', obj.rel), sec.name, off, obj.name_of(t),
+                                                             struct.unpack_from('<i', sec.data, off)[0] + delta))
+        for path in generated:
+            with open(path, 'rb') as f:
+                c = coff_lib.CoffObject(f.read(), path)
+            for sec in c.sections[1:]:
+                for off, si, typ in sec.relocs:
+                    t = c.symbols.get(si)
+                    if t is not None and t.name in held and typ in (DIR32, REL32) and \
+                            struct.unpack_from('<i', sec.data, off)[0]:
+                        out.append('%s %s +0x%x -> %s%+d' % (os.path.basename(path), sec.name, off, t.name,
+                                                             struct.unpack_from('<i', sec.data, off)[0]))
+        return out
+
+    def appended_layout(self):
+        """Append and hold, the refusal's numbers: each group's appended pieces (code .text$~ and .text$~r, read-only
+        .idata$~, uninitialised .bss$G~) laid out in key order with their alignments from the end of the original's
+        layout of their image section (its VirtualSize in your image's section table) to the next section's page.
+        [dict(group, section, original_end, next_section, available, pieces, needed, end, fits)]."""
+        img = self.prog.img
+        secs = [(s['name'], img.base + s['rva'], s['vsize']) for s in img.sections]
+        groups = (('code', '.text', ('.text$~',)), ('read-only data', '.rdata', ('.idata$~', '.xdata$x~')),
+                  ('uninitialised data', '.data', ('.bss$G~',)))
+        pieces = collections.defaultdict(list)
+        for obj in self.objs + self.members:
+            for secn, (key, align) in obj.keys.items():
+                for g, s, prefixes in groups:
+                    if key.startswith(prefixes):
+                        pieces[g].append((key, align, len(obj.coff.sections[secn].data)))
+            for secn, rows in obj.splits.items():
+                for lo, hi, key, align in rows:
+                    if key and key.startswith('.text$~'):
+                        pieces['code'].append((key, align, hi - lo))
+        out = []
+        for g, s, prefixes in groups:
+            k = next(i for i, x in enumerate(secs) if x[0] == s)
+            end0 = secs[k][1] + secs[k][2]
+            page = secs[k + 1][1] if k + 1 < len(secs) else None
+            pos = end0
+            for key, align, n in sorted(pieces[g]):
+                pos = (pos + align - 1) & -align
+                pos += n
+            out.append(dict(group=g, section=s, original_end=hx(end0), next_section=hx(page),
+                            available=page - end0 if page else None, pieces=len(pieces[g]), needed=pos - end0,
+                            end=hx(pos), fits=page is None or pos <= page))
+        return out
+
+    def hold_records(self):
+        """The holds for tools/out/link_keys.json and link.json (addresses and names only)."""
+        return [dict(address=hx(h['address']), size=h['size'], recipe_size=h['recipe_size'], key=h['key'],
+                     align=h['align'], names=h.get('names', [h['name']]), new_copy=h['target'], new_key=h['new_key'],
+                     new_bytes=h['new_bytes'], object=h['obj'].rel) for h in self.holds]
 
     # -- the runtime's members (milestone 3, stage 3b2) ----------------------------------------------------------------
     def load_runtime_members(self, rt_dir):
@@ -4832,6 +4970,11 @@ class Linker:
             if lo <= a < hi:
                 return g
         return None
+
+    def bss_span(self):
+        """(bytes, start, end) of the original's .bss part of .data (the append policy's refusal names it)."""
+        lo, hi, g = self.writable_groups()[1]
+        return hi - lo, lo, hi
 
     @staticmethod
     def writable_data(sec):
@@ -6336,6 +6479,15 @@ class Linker:
                     # sort before every key and move them all. None in the unmodified build)
                     later = self.__dict__.setdefault('writable_later', collections.Counter())
                     part = '.bss$G' if self.is_bss(sec) else '.data$G'
+                    if part == '.data$G' and self.args.placement == 'append':
+                        # (append and hold, the manager's G1: link.exe lays every initialised contribution before the
+                        # uninitialised ones of its image section, so a new initialised piece would move all of .bss;
+                        # a refusal, with the numbers: main)
+                        self.append_refused.append('%s #%d %s: %d bytes of new initialised writable data' % (
+                            obj.rel, sec.index, sec.name, n))
+                        note('objects', kind, 'no original address: refused under append (it would move .bss)', n,
+                             **where)
+                        continue
                     later[part] += 1
                     obj.keys[sec.index] = ('%s~%05d' % (part, later[part]), self.section_alignment(sec))
                     note('objects', kind, 'no original address: keyed after every original piece (%s~)' % part, n,
@@ -6347,6 +6499,17 @@ class Linker:
                     # only the import directory, which follows them. Left in plain .rdata it would sort before G and
                     # move all of .rdata. None in the unmodified build; A3's change 1: its message)
                     later = self.__dict__.setdefault('readonly_later', collections.Counter())
+                    if self.args.placement == 'append':
+                        # (append and hold, the manager's G1: .idata$~<n> with the import sections' attributes,
+                        # 0xc0000040, joins the group link.exe merges into .rdata after the import names, at .rdata's
+                        # end; measured to move nothing, the import directory included (docs/a3_linker_pass2.md, the
+                        # section-ordering experiment). .rdata stays read-only. Under grow .xdata$x~ stays, change 1's)
+                        later['.idata$'] += 1
+                        obj.keys[sec.index] = ('.idata$~%05d' % later['.idata$'], self.section_alignment(sec))
+                        obj.flags[sec.index] = sec.flags | SCN_MEM_WRITE
+                        note('objects', kind, 'no original address: keyed after the import names (.idata$~)', n,
+                             **where)
+                        continue
                     later['.xdata$x'] += 1
                     obj.keys[sec.index] = ('.xdata$x~%05d' % later['.xdata$x'], self.section_alignment(sec))
                     note('objects', kind, 'no original address: keyed after every original piece (.xdata$x~)', n,
@@ -6483,6 +6646,12 @@ class Linker:
                     if rw:      # (a modified build's rule 5, as for the objects' writable pieces above)
                         later = self.__dict__.setdefault('writable_later', collections.Counter())
                         part = '.bss$G' if self.is_bss(sec) else '.data$G'
+                        if part == '.data$G' and self.args.placement == 'append':
+                            self.append_refused.append('%s #%d %s: %d bytes of new initialised writable data' % (
+                                obj.label, sec.index, sec.name, len(sec.data)))
+                            note('members', kind, 'no original address: refused under append (it would move .bss)',
+                                 len(sec.data), **where)
+                            continue
                         later[part] += 1
                         obj.keys[sec.index] = ('%s~%05d' % (part, later[part]), self.section_alignment(sec))
                         note('members', kind, 'no original address: keyed after every original piece (%s~)' % part,
@@ -7237,11 +7406,12 @@ def alignment_references(new, old, mapfile, changed=()):
         return struct.unpack_from('<I', img.data, img.off(va - img.base))[0]
 
     def relink_site(s):
+        """(the site in the relink, or None inside a changed function; whether a key was found for it)"""
         i = bisect.bisect_right(starts, s) - 1
         if i >= 0 and keys[i][0] <= s < keys[i][0] + keys[i][2]:
-            return None if keys[i][0] in changed else keys[i][1] + s - keys[i][0]
-        return s
-    sse, bad, moved, in_changed = 0, [], 0, 0
+            return (None if keys[i][0] in changed else keys[i][1] + s - keys[i][0]), True
+        return s, False
+    sse, bad, moved, in_changed, through_key = 0, [], 0, 0, 0
     for s in base_relocations(old):
         if not lo + 6 <= s < hi:
             continue
@@ -7259,12 +7429,13 @@ def alignment_references(new, old, mapfile, changed=()):
             t0 = u32(old, s)
             if t0 % 16:
                 continue
-            s1 = relink_site(s)
+            s1, found = relink_site(s)
             if s1 is None:
                 in_changed += 1
                 break
             sse += 1
             moved += s1 != s
+            through_key += found
             t1 = u32(new, s1)
             if t1 % 16:
                 bad.append('0x%08x: the original 0x%08x, the relink 0x%08x' % (s, t0, t1))
@@ -7287,6 +7458,7 @@ def alignment_references(new, old, mapfile, changed=()):
                 off16.append('%s%s at 0x%08x' % (m.group(4), m.group(5), r))
     return dict(ok=not bad and not off16, sse_operands=sse, sse_misaligned=len(bad), sse_examples=bad[:8],
                 sse_sites_off_their_original_address=moved, sse_sites_in_a_changed_function=in_changed,
+                sse_sites_found_through_a_key=through_key,
                 keyed_pieces=sum(keyed.values()), at_the_original_address=sum(at.values()),
                 keyed_pieces_by_section=dict(keyed), at_the_original_address_by_section=dict(at),
                 off_the_original_modulo_16=len(off16), off16_examples=off16[:8])
@@ -7556,6 +7728,13 @@ def main():
     ap.add_argument('--no-original-rtti', action='store_true',
                     help="keep the decomp's RTTI hierarchies (to measure them with tools/rtti_classes.py)")
     ap.add_argument('--no-link', action='store_true', help='plan and write the inputs, do not run link.exe')
+    ap.add_argument('--placement', choices=('append', 'grow'), default='append',
+                    help="a modified build's changed and new pieces (A3; docs/a3_linker_pass2.md). append, the default: a "
+                         "changed function's new code after every original piece of .text, its original extent held "
+                         "by a jmp to it, new pieces after every original piece of their group, so every original piece "
+                         "keeps its address (NVSE and address-hooking plugins need that); refused where the appended "
+                         "pieces pass a section's slack, or would move .bss. grow: a changed function grows in place "
+                         "and moves what follows it. The unmodified build has neither: both give the plain relink")
     ap.add_argument('--no-placeholders', dest='placeholders', action='store_false',
                     help='milestone 3, stage 3b1: leave out the INT3 placeholders keyed at the original addresses of the '
                          'code stage 3b2 provides (the runtime, import thunks, NVAPI\'s stubs, DirectInput\'s data), which '
@@ -7586,6 +7765,7 @@ def main():
         L.log('placement: %s [%.0fs]' % (result['placement'], time.time() - L.t0))
         result['placement']['changed functions'] = L.changed_functions     # (a modified build's; none in the plain)
         result['placement']['changed functions: the survey'] = L.survey_changed
+        result['placement']['policy'] = args.placement      # (the build's placement policy: append or grow)
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
@@ -7795,6 +7975,12 @@ def main():
         L.code_obj_path = os.path.join(out_dir, 'code.obj')
         result['data keys'] = dict(L.plan_data_keys())
         L.log('data keys: %s' % result['data keys'])
+        if L.append_refused:
+            raise SystemExit('link.py: --placement append refuses %d new initialised writable pieces: link.exe lays '
+                             'every initialised contribution of .data before its .bss part, so each would move all of '
+                             '.bss (%d bytes, 0x%08x..0x%08x), which plugins address by number: %s. A new image section '
+                             'after CONST is the designed rule for a later brief; --placement grow lets .bss move'
+                             % ((len(L.append_refused),) + L.bss_span() + ('; '.join(L.append_refused[:8]),)))
         # (stage 3d, gate G1: the writable contributions by group and source, and the placeholders' two counts)
         # (stage 3d, the manager's D1: no placeholder nothing kept references. tools/gen_globals.py gave every name
         # only code the recipe does not place referenced zero storage after all .bss, so that the baseline linked;
@@ -7837,6 +8023,41 @@ def main():
             raise SystemExit('link.py: globals.obj keyed asks for code islands code.obj does not hold: %s'
                              % sorted(L.islands.pending)[:5])
         result['globals']['verified_bytes_keyed'] = compared
+        # 9. append and hold (A3 pass 2, the manager's G1): code.obj once more, with the holds of the changed
+        # functions, before their names change, so that an island's reference to one names the hold; then the names
+        # (plan_holds), last, since every pass before named an owner by obj.name_of(); then the refusals' checks
+        if L.holds:
+            def fnvd(path):             # (the data names code.obj hands out: define_late_handed defined them all)
+                with open(path, 'rb') as f:
+                    c = coff_lib.CoffObject(f.read(), path)
+                return {s.name for s in c.symbols.values() if s.storage == 2 and s.section == 0
+                        and s.name.startswith('__fnvd_')}
+            before = fnvd(L.code_obj_path)
+            cstats = L.islands.emit(L.code_obj_path, getattr(L, 'init_table', None), L.thunks,
+                                    L.placeholder_spans() if args.placeholders else (), L.hold_rows())
+            result['code_islands'] = dict(cstats, refused=len(L.islands.refused), unresolved=len(L.islands.unresolved))
+            write_manifest(cstats)
+            if fnvd(L.code_obj_path) - before:
+                raise SystemExit('link.py: code.obj with the holds names data code.obj had not named: %s'
+                                 % sorted(fnvd(L.code_obj_path) - before)[:5])
+            result['holds'] = dict(L.plan_holds(), records=L.hold_records())
+            L.log('holds: %s' % result['holds'])
+            interior = L.interior_references(generated)
+            result['holds']['interior references (refused under append)'] = interior[:40]
+            if interior:
+                raise SystemExit('link.py: --placement append: %d references would land inside a held extent (a held '
+                                 'name plus an offset: the hold there is INT3): %s' % (len(interior), interior[:8]))
+        if args.placement == 'append':
+            layout = result['appended layout (append)'] = L.appended_layout()
+            L.log('appended layout: %s' % layout)
+            over = [g for g in layout if not g['fits']]
+            if over:
+                raise SystemExit('link.py: --placement append: the appended pieces do not fit: %s. Past a section\'s '
+                                 'page every later section moves by whole pages, every data address with it; refused '
+                                 '(--placement grow lets them move)' % '; '.join(
+                                     '%s (%d pieces) needs %d bytes after %s\'s last original piece at %s, %d are free '
+                                     'before %s' % (g['group'], g['pieces'], g['needed'], g['section'], g['original_end'],
+                                                    g['available'], g['next_section']) for g in over))
         with open(os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'), 'w', encoding='utf-8') as f:
             json.dump(dict(note='tools/link.py: the data islands of globals.obj as linked (addresses and names only; '
                                 'gitignored).', islands=[dict(start=hx(i['start']), end=hx(i['end']), kind=i['kind'],
@@ -7874,7 +8095,8 @@ def main():
                                         for a, al, lab, n, nm, size in sorted(L.member_key_rows)],
                            member_findings={k: v[:500] for k, v in sorted(L.member_rows.items())},
                            unkeyed=L.unkeyed_rows, splits=L.split_rows, duplicate_keys=L.key_dups,
-                           owner_rebinds=L.owner_rebind_rows()), f, indent=0)
+                           owner_rebinds=L.owner_rebind_rows(), placement=args.placement,
+                           holds=L.hold_records()), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
@@ -7972,6 +8194,7 @@ def main():
     with open(rsp, 'w', encoding='latin-1') as f:
         f.write('\n'.join(options + ['"%s"' % p for p in all_inputs]) + '\n')
     provided |= {n for o in L.objs for n, s, v in o.late_defs}     # (stage 3c1: names of owned data pieces)
+    provided |= {n for h in L.holds for n in h.get('names', ())}    # (append: the holds define the changed functions)
     predicted = L.predicted_unresolved(provided, aliases)
     result['predicted_unresolved'] = len(predicted)
     result['missing_owner_addresses'] = len(L.missing)
