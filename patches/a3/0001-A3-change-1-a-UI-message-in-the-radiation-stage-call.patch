@@ -1,0 +1,35 @@
+From 72ce19c9f84f45853841a261faeefef604800131 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Fri, 6 Nov 2026 05:25:43 -0400
+Subject: [PATCH] A3 change 1: a UI message in the radiation-stage callback
+ (0x008c5350)
+
+fnv-spellcraft's first modified build (Track A, plan item A3): one harmless call added at
+the start of the player block of OnActorValueStageChange (@fnv 0x008c5350, the RadiationRads
+change callback, Actor::HandleRadiationValueChange in actorvalue.cpp's names). The call is
+of the kind the block already makes: QueueUIMessage (0x007052f0), the same icon path, a new
+string literal and a 4-second duration. The function no longer matches the original's bytes
+by design; nothing else changes.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/ai/actor_magic.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/fallout/ai/actor_magic.cpp b/src/fallout/ai/actor_magic.cpp
+index 9fbff50..27fabc6 100644
+--- a/src/fallout/ai/actor_magic.cpp
++++ b/src/fallout/ai/actor_magic.cpp
+@@ -6159,6 +6159,7 @@ void OnActorValueStageChange(StandActorValueOwner* owner, int aiActorValue, floa
+             actor->Cast(newStage->FUN_00441110(), false);
+         if (actor == DAT_011dea3c)
+         {
++            QueueUIMessage("fnv-spellcraft A3 change 1: the modified build is running", 0, "Interface\\Icons\\Message Icons\\glow_message_vaultboy_very_happy.dds", 0, 4.0f, false);
+             char buffer[256];
+             if (delta > 0.0)
+             {
+-- 
+2.41.0.windows.1
+
