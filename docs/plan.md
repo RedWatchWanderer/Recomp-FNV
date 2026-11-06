@@ -215,6 +215,17 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       row 3) and relink. Boot.
       Everything that breaks is a hidden hardcoded assumption (raw offsets like `((int*)p)[1]`, fixed
       sizes, `unkXX` padding). Fix them unit by unit; keep each fix as a patch in `patches/`.
+- [ ] The second change: one four-byte field appended to `TESObjectREFR` (at +0x68, so its size goes from 0x68 to
+      0x6c and nothing inside it moves). The decomp fixes this layout by number, unit by unit: the pre-flight scan of
+      2026-11-06 (`docs/scout/a3_preflight_scan_answer_2026-11-06.md`) counts 26 private declarations of the class,
+      515 layouts placed by number past 0x68 in 179 files, 1,691 compile-time checks that fail until edited, 45
+      `new`s of a family object (40 by a number), 265 raw offsets on family-typed pointers, 19 save and load sites by
+      raw offset, 33 constructors and destructors placed by number: 2,232 edits in 248 files, listed by file and
+      line in `docs/scout/a3_preflight_scan_hits_2026-11-06.md` for a script to apply and a reviewer to check.
+      Apply the list, relink twice, boot, play; everything that still breaks is a rule for the rewrite. Under NVSE
+      every plugin's size assert on the class fails (expected: `docs/findings.md` section 15). The first rule is
+      already visible: one declaration per class instead of a private copy per unit (header unification, a
+      byte-preserving refactor upstream can accept) would make every later layout change cheap.
 - [ ] Add a debug build configuration (`/Od /Zi`) — the first time this engine has ever had one.
 
 ## Track B — spellcasting & spellcrafting
