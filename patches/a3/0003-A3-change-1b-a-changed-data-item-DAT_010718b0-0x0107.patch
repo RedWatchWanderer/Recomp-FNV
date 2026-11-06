@@ -1,0 +1,35 @@
+From 5ce034efa2beda0b6dc159d2616491be7b1c8be4 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Fri, 6 Nov 2026 10:10:58 -0400
+Subject: [PATCH 3/3] A3 change 1b: a changed data item, DAT_010718b0
+ (0x010718b0) 265.0 -> 266.0
+
+fnv-spellcraft's synthetic build 1b (Track A, A3 linker pass 2, Part B rule b): a harmless change
+of the same size to a data item the recipe places at an original address. DAT_010718b0 is a const
+double of the Caravan menu, which only CaravanGame's FUN_00741500 reads (an x position step); the
+Goodsprings play never opens the Caravan menu. Its 8 bytes are no longer the original's by design;
+every function still matches (63 of 63, the 16 EH tails too).
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/interface/menus/caravanmenu.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/fallout/interface/menus/caravanmenu.cpp b/src/fallout/interface/menus/caravanmenu.cpp
+index 4f23926..9a65d09 100644
+--- a/src/fallout/interface/menus/caravanmenu.cpp
++++ b/src/fallout/interface/menus/caravanmenu.cpp
+@@ -21695,7 +21695,7 @@ extern CMTime DAT_011f6394;
+ extern CMNodePtr g_011d91e4;
+ extern const double DAT_01012060 = 0.0;
+ extern const double DAT_010718b8 = 120.0;
+-extern const double DAT_010718b0 = 265.0;
++extern const double DAT_010718b0 = 266.0;
+ struct A_NodeList
+ {
+     CMAVObject** data;
+-- 
+2.41.0.windows.1
+
