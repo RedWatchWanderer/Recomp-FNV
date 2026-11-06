@@ -40,7 +40,9 @@ How a range of the original's code becomes movable:
                changed function, keyed at its original address with the plain build's alignment, a `jmp rel32` to the
                function's new copy (appended after every original piece) at its first byte and INT3 for the rest,
                under the function's public names, so that every reference that names the function reaches it where
-               the original has it and nothing after it moves.
+               the original has it and nothing after it moves. Its EH pieces' original extents (funclets and handler
+               stub; unwind map, try map, FuncInfo) are held by fill under the plain build's keys for them: INT3 for
+               code, zeros for read-only data, never a copy of the image's bytes.
 
 The objects' own .CRT$XC* entries are dropped by link.py (relocations deleted, fields zeroed: the CRT skips nulls).
 """
@@ -69,6 +71,11 @@ PLACEHOLDER_PREFIX = '?fnvph_'
 def placeholder_name(a):
     """The symbol of the placeholder at original address a (milestone 3, stage 3b1: INT3 where stage 3b2's code goes)."""
     return '%s%08x@@' % (PLACEHOLDER_PREFIX, a)
+
+
+def fill_name(a):
+    """The symbol of the fill at original address a (A3 pass 2: a changed function's EH extent held by fill)."""
+    return '?fnvfill_%08x@@' % a
 
 
 class CodeIslands:
@@ -208,14 +215,17 @@ class CodeIslands:
                 out.append([s, e, [s]])
         return out
 
-    def emit(self, path, init_table=None, thunks=(), placeholders=(), holds=()):
+    def emit(self, path, init_table=None, thunks=(), placeholders=(), holds=(), fills=()):
         """placeholders: [(start, end, what)] of code stage 3b2 provides (link.py's placeholder_spans), each written as
         INT3 of its size keyed at its original address, with one public symbol ?fnvph_<address>@@ at its start that
         the map, tools/layout_diff.py and the checks name it by: none of the image's bytes, never reached.
         holds: [(start, size, names, target, align)] of a modified build's changed functions under append-and-hold
         (link.py's plan_holds), each written as `E9 <rel32>` (a REL32 relocation to target, the new copy's name) and
         INT3 to its size, keyed at its original address and aligned as given, with the public names at its start; an
-        island's reference to one of those names binds to it here. None of the image's bytes: an address, a size."""
+        island's reference to one of those names binds to it here. None of the image's bytes: an address, a size.
+        fills: [(start, size, key, align, code)] of the original extents of a changed function's EH pieces (link.py's
+        plan_keys and plan_data_keys give the key and the alignment): INT3 in a code section, or zeros in a read-only
+        data section, with one public symbol ?fnvfill_<address>@@ at its start that the map names it by."""
         prog = self.prog
         w = CoffWriter()
         w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
@@ -237,6 +247,12 @@ class CodeIslands:
             hold_sections.append((number, target))
             stats['holds'] += 1
             stats['hold bytes'] += size
+        for s, size, key, align, code in fills:
+            number, _ = w.section(key, (CODE_FLAGS if code else CRT_FLAGS) | align_flag(align),
+                                  bytearray((b'\xcc' if code else b'\0') * size), size)
+            w.symbol(fill_name(s), 0, number, 0x20 if code else 0, 2)
+            stats['fills (%s)' % ('code' if code else 'data')] += 1
+            stats['fill bytes'] += size
         isl = self.islands()
         starts = [x[0] for x in isl]
         layout = []

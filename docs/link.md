@@ -1143,6 +1143,21 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
     It boots, plays and saves, and the call fires from the new copy: launches 134 to 136 (`docs/a3_linker_pass2.md`,
     "The runs").
 
+    **A changed function's EH and a changed data item** (pass 2, Part B: `plan_changed_eh`, `eh_tables`, `changed_data`,
+    and `tools/gen_code.py`'s fills). A changed function's own EH (the handler stub its prologue pushes, the funclets,
+    the FuncInfo and the tables it names) is found from the original's code and moves with it: the funclets and stub
+    keyed whole as `.text$~<n>`, the tables as `.idata$~<n>` (`.xdata$x~<n>` under grow). Its original extents are never
+    islands; they are held by fill under the plain build's keys, INT3 for the funclets and stub under append and zeros
+    for the tables under both policies, since grow moves code only, never data (without the tables' fill the alignment
+    gate refuses a grow build: 651 keyed pieces off their address modulo 16). Folded EH, which many functions share,
+    stays as it is. A changed initialised data item of the original's size is placed at its address, not verified,
+    under both policies, and its section keeps the plain build's shape. The plain objects still give 8dcc6278 under
+    both policies. Measured on the synthetic build 1b (`patches/a3/0002-...` and `0003-...`, the whole-image checkpoint
+    `58f61d23...`): five changed extents (two holds, the EH's two fills, the changed double), seven appended pieces,
+    nothing moved. It boots, plays, saves and loads, both calls fire from their new copies, and the double reads 266.0
+    at its address: launches 137 to 139 (`docs/a3_linker_pass2.md`, Part B, which also lists what the second change
+    still lacks).
+
 ## Measured, step by step
 
 Each row is `python tools/link.py --step <step>` on the objects built from the patched clone (the steps are

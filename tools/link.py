@@ -455,8 +455,10 @@ class Globals(Generator):
         when the next piece's address allows it. Returns [(address, 'referenced' or 'identity')]: referenced when an
         original pointer names an address inside the run."""
         L, prog = self.linker, self.prog
+        # (rule a, A3 pass 2: a changed function's original EH tables are no hole: held by fill under --placement
+        # append, not held under grow, never your image's bytes)
         spans = sorted([(s, e) for s, e in getattr(self, 'owned', ())] +
-                       [(i['start'], i['end']) for i in self.islands])
+                       [(i['start'], i['end']) for i in self.islands] + list(getattr(L, 'changed_eh_data', ())))
         starts = [s for s, e in spans]
         tried = self.__dict__.setdefault('hole_tried', set())
         out = []
@@ -856,6 +858,8 @@ class Linker:
         self.changed_at = {}             # (a modified build) (oid, section) of a changed function -> (address, size, symbol)
         self.holds = []                  # ... its held extent under --placement append (plan_keys, plan_holds)
         self.append_refused = []         # new initialised writable pieces, refused under append (plan_data_keys)
+        self.changed_eh, self.changed_eh_code, self.changed_eh_data = [], [], []    # rule a: plan_changed_eh
+        self.changed_eh_sections = set()
         self.log('%d objects loaded [%.0fs]' % (len(objs), time.time() - self.t0))
 
     # -- owners ------------------------------------------------------------------------------------------------------
@@ -2153,8 +2157,12 @@ class Linker:
         size = min(size, len(orig))
         relocated = {o - off: typ for o, si, typ in sec.relocs if off <= o < off + size}
         sites = self.prog.site_set
+        skip = getattr(self, 'changed_spans_by_sec', {}).get(id(sec), ())     # (rule b: a changed item's bytes)
         i = 0
         while i < size:
+            if skip and any(lo <= off + i < hi for lo, hi in skip):
+                i += 1
+                continue
             if i in relocated:
                 if relocated[i] != DIR32 or (a + i) not in sites:
                     return i
@@ -2173,8 +2181,12 @@ class Linker:
             return False
         relocated = {o - off: typ for o, si, typ in sec.relocs if off <= o < off + size}
         sites = self.prog.site_set
+        skip = getattr(self, 'changed_spans_by_sec', {}).get(id(sec), ())     # (rule b: a changed item's bytes)
         i = 0
         while i < size:
+            if skip and any(lo <= off + i < hi for lo, hi in skip):
+                i += 1
+                continue
             if i in relocated:
                 if relocated[i] != DIR32 or (a + i) not in sites:
                     return False
@@ -2218,6 +2230,8 @@ class Linker:
         stats = collections.Counter()
         self.changed_functions = []     # (a modified build) listed functions whose bytes are not the original's
         self.changed_at = {}
+        self.changed_data_pieces = []   # (a modified build) data items whose bytes are not the original's (rule b)
+        self.changed_spans_by_sec = {}  # ... their spans by section (id): same_structure and structure_prefix skip them
         self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
         self.data_starts = {p[0] for p in sv.data_placements()}
         self.data_cut = collections.defaultdict(list)     # (oid, section) -> [(from, to)] past the original item
@@ -2248,7 +2262,7 @@ class Linker:
                         self.changed_at[(obj.oid, d.section)] = (a, size, d.index)
                         stats["listed functions whose bytes are not the original's (changed): placed, not verified"] += 1
                         continue
-                    work.append((d.section, d.value, d.value + size, a, True))
+                    work.append((d.section, d.value, d.value + size, a, True, None))
             for s in coff.symbols.values():
                 if s.section <= 0 or s.storage not in (2, 3) or s.name == coff.sections[s.section].name:
                     continue
@@ -2265,10 +2279,10 @@ class Linker:
                         end = s.value + n
                         if n < size:
                             self.vft_cut[(obj.oid, s.section)] = end
-                    work.append((s.section, s.value, end, a, False))
+                    work.append((s.section, s.value, end, a, False, s))
             seen = set()
             while work:
-                secn, start, end, a, verified = work.pop()
+                secn, start, end, a, verified, named = work.pop()
                 if (secn, start) in seen:
                     continue
                 sec = coff.sections[secn]
@@ -2282,6 +2296,19 @@ class Linker:
                             end = start + self.item_starts[i] - a
                 if not verified:
                     verified = self.piece_matches(sec, start, end, a)
+                    if not verified and named is not None and self.changed_data(sec, named, start, a):
+                        # (rule b, A3 pass 2: a modified build's changed data item, a variable the recipe places by its
+                        # name whose bytes are not the original's, of the original item's size. It is placed at its
+                        # address, not verified, under both policies: every reference, ours and a plugin's, agrees on
+                        # where it is, and no island takes the address back with the original's bytes. Nothing is
+                        # followed from it. None in the unmodified build)
+                        seen.add((secn, start))
+                        obj.places[secn].append((start, end, a, False))
+                        self.changed_spans_by_sec.setdefault(id(sec), []).append((start, end))
+                        self.changed_data_pieces.append(dict(object=obj.rel, section=secn, symbol=named.name,
+                                                             address=hx(a), bytes=end - start, rule='same size'))
+                        stats["data items whose bytes are not the original's (changed): placed, not verified"] += 1
+                        continue
                     if not verified:
                         stats['pieces that differ'] += 1
                         continue
@@ -2319,9 +2346,9 @@ class Linker:
                                                               if x.storage != LABEL})
                         i = bisect.bisect_right(cuts, addend) - 1
                         if 0 <= i < len(cuts) - 1:
-                            work.append((t.section, cuts[i], cuts[i + 1], at + cuts[i], False))
+                            work.append((t.section, cuts[i], cuts[i + 1], at + cuts[i], False, None))
                     else:
-                        work.append((t.section, t.value, None, at, False))
+                        work.append((t.section, t.value, None, at, False, None))
             # stage 3b1: in an EH section whose verified pieces stand at one base, a piece no verified table reached
             # (the unit's FuncInfo differs, so the original's copy replaces it and points at the original's funclets)
             # is the original's piece at that base where the inventory's item starts there and the bytes match:
@@ -2349,6 +2376,34 @@ class Linker:
             for secn in obj.places:
                 obj.places[secn].sort()
         return stats
+
+    def changed_data(self, sec, s, start, a):
+        """Rule b (A3 pass 2, Part B): a modified build's changed data item is a variable the recipe places by its name
+        (s, at original address a; place_sections' name loop) in an initialised section, not an RTTI record, a vftable or
+        a literal, whose extent in its section is the original item's (to the original's next item, or short of it by
+        alignment only). Called where its bytes are not the original's. The unmodified build has none: of the objects'
+        data symbols placed by name, the variables of the original's size are all the original's (981; the 16,371
+        RTTI records that differ are option A's to replace). A changed item of another size is not told apart from the
+        decomp's own differences without the plain objects (one variable in the plain build, 68 bytes for 72): it is
+        left as it was, the rule for it designed, not built (docs/a3_linker_pass2.md)."""
+        if kind_of_section(sec) != 'data' or s.name.startswith(('??_R', '??_7')) or LITERAL.match(s.name):
+            return False
+        later = [x.value for x in sec.symbols if x.value > start and x.storage != LABEL]
+        ext = (min(later) if later else len(sec.data)) - start
+        i = bisect.bisect_right(self.item_starts, a)
+        if i >= len(self.item_starts):
+            return False
+        orig = self.item_starts[i] - a
+        return ext == orig or (ext < orig and orig - ext < 4 and a % 4 == 0)
+
+    def changed_data_records(self):
+        """The changed data items (rule b) with the data key that holds each, for tools/out/link_keys.json and link.json."""
+        rows = []
+        for d in getattr(self, 'changed_data_pieces', ()):
+            a = int(d['address'], 16)
+            key = next((k for s, e, al, k, p, kd, w in getattr(self, 'data_key_rows', ()) if s <= a < e), None)
+            rows.append(dict(d, key=key))
+        return rows
 
     def ends_inside_an_item(self, a, n):
         """True when n bytes from original address a end strictly inside the inventory's item that holds a (a piece
@@ -2432,6 +2487,104 @@ class Linker:
         count itself (undefined_symbols.Survey, with changed_function: one test, shared), so tools/undefined_symbols.py
         run on its own classifies as the link does. Returns the counts it left out; none in the unmodified build."""
         return dict(sv.changed)
+
+    def eh_tables(self, fi):
+        """([(start, end)] of the original's EH tables a FuncInfo at fi names: itself, its unwind map, its try map, each
+        try block's handler array and its IP-to-state map, merged where they touch; [the funclet addresses they name:
+        each unwind action, each catch handler]), or None when fi holds no FuncInfo (its magic)."""
+        u = self.prog.u32
+        n = {0x19930520: 28, 0x19930521: 32, 0x19930522: 36}.get(u(fi))
+        if n is None:
+            return None
+        spans, funclets = [(fi, fi + n)], []
+        states, unwind = u(fi + 4), u(fi + 8)
+        if states and unwind:
+            spans.append((unwind, unwind + 8 * states))
+            funclets += [u(unwind + 8 * k + 4) for k in range(states)]
+        tries, trymap = u(fi + 12), u(fi + 16)
+        if tries and trymap:
+            spans.append((trymap, trymap + 20 * tries))
+            for k in range(tries):
+                catches, handlers = u(trymap + 20 * k + 12), u(trymap + 20 * k + 16)
+                if catches and handlers:
+                    spans.append((handlers, handlers + 16 * catches))
+                    funclets += [u(handlers + 16 * j + 12) for j in range(catches)]
+        ips, ipmap = u(fi + 20), u(fi + 24)
+        if ips and ipmap:
+            spans.append((ipmap, ipmap + 8 * ips))
+        merged = []
+        for s, e in sorted(spans):
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        return [tuple(m) for m in merged], [f for f in funclets if f]
+
+    def plan_changed_eh(self):
+        """Rule a (A3 pass 2, Part B): a changed function's EH pieces are changed with it. Its sections' associative EH
+        sections (funclets and handler stub, its unwind map and FuncInfo) are new pieces, keyed whole after every
+        original piece (plan_keys, plan_data_keys: .text$~, and .idata$~ or .xdata$x~). The original's EH pieces of the
+        function are found from the original's own code: the handler stub its prologue pushes (a relocated dword of
+        the function naming the start of an EH item of the inventory), the FuncInfo the stub loads (its relocated
+        dword into the EH tables' group x), and from the FuncInfo the unwind map, the try map and its handler arrays
+        and the funclets they name (eh_tables; code: the inventory's EH item at each). Their extents are never islands
+        (identity_islands, Globals.hole_starts: no byte of your image is copied for a changed function's EH); they are
+        held by fill under the plain build's keys (plan_keys, plan_data_keys, code.obj's fills): under --placement
+        append all of them, under grow the tables only (grow moves code, never data: the tables after a gap would stand
+        off their original addresses modulo 16, which the alignment gate refuses). A stub or FuncInfo that another function
+        uses too is the original's folded EH (one funclet and stub at 0x00eeb0f0 and one FuncInfo at 0x0113f3b0 serve
+        209 functions): not the function's own, left as it is. Returns counts; self.changed_eh lists the rows."""
+        stats = collections.Counter()
+        self.changed_eh, self.changed_eh_code, self.changed_eh_data = [], [], []
+        self.changed_eh_sections = set()
+        if not self.changed_at:
+            return stats
+        prog, sv = self.prog, self.sv
+        uses = collections.Counter(prog.u32(p) for p in prog.sites)     # relocated dwords naming each address
+        x = next(((lo, hi) for lo, hi, g in self.data_groups() if g == 'x'), None)
+        for (oid, secn), (a, size, si) in sorted(self.changed_at.items()):
+            obj = self.objs_by_oid[oid]
+            self.changed_eh_sections |= {(oid, s) for s, parent in obj.assoc.items() if parent == secn}
+            stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) for it in [sv.scope_item(v)]
+                         if it and it[0] == v and it[2]['cls'] == 'eh'), None)
+            if stub is None:
+                stats['changed functions without EH of their own in the original'] += 1
+                continue
+            item = sv.scope_item(stub)
+            fi = next((v for v in map(prog.u32, prog.sites_in(item[0], item[1])) if x and x[0] <= v < x[1]), None)
+            row = dict(object=obj.rel, function=hx(a), stub=hx(stub), funcinfo=hx(fi) if fi else None)
+            tables = self.eh_tables(fi) if fi is not None else None
+            if uses[stub] > 1 or fi is None or uses[fi] > 1 or tables is None:
+                row['folded'] = True
+                self.changed_eh.append(row)
+                stats['changed functions whose EH is the original\'s folded EH: left as it is'] += 1
+                continue
+            data, funclets = tables
+            code = []
+            for v in sorted({stub} | set(funclets)):
+                it = sv.scope_item(v)
+                if not it or it[2]['cls'] != 'eh' or sv.region(v) != 'text':
+                    stats['EH funclets of changed functions outside the inventory\'s EH items: not held'] += 1
+                    continue
+                if code and it[0] <= code[-1][1]:
+                    code[-1][1] = max(code[-1][1], it[1])
+                else:
+                    code.append([it[0], it[1]])
+            data = [(s, e) for s, e in data if x and x[0] <= s and e <= x[1]]
+            row.update(code=[[hx(s), e - s] for s, e in code], data=[[hx(s), e - s] for s, e in data])
+            self.changed_eh.append(row)
+            self.changed_eh_code += [tuple(c) for c in code]
+            self.changed_eh_data += data
+            stats['changed functions with EH pieces of their own'] += 1
+            stats['their original EH code extents (bytes)'] += sum(e - s for s, e in code)
+            stats['their original EH data extents (bytes)'] += sum(e - s for s, e in data)
+        self.changed_eh_code.sort()
+        self.changed_eh_data.sort()
+        return stats
+
+    def in_changed_eh(self, s, e, spans):
+        """True when [s, e) lies inside one of the spans (a changed function's original EH extents)."""
+        return any(a <= s and e <= b for a, b in spans)
 
     def changed_function(self, sec, start, size, a):
         """True for a modified build's changed function (undefined_symbols.changed_function, which the survey uses too):
@@ -3362,10 +3515,16 @@ class Linker:
         def held_by_an_object(s, e):
             i = bisect.bisect_right(starts, s) - 1
             return any(held[j][0] <= s and e <= held[j][1] for j in range(max(0, i - 4), i + 1))
+        changed_eh = getattr(self, 'changed_eh_code', [])
         for s, e, it in self.sv.scope_items:
             if it['cls'] not in ('unknown', 'eh', 'initializer', 'atexit') or self.sv.region(s) != 'text':
                 continue
             if s in self.islands.items or self.inside_listed(s) or self.code_piece_owner(s) or held_by_an_object(s, e):
+                continue
+            if self.in_changed_eh(s, e, changed_eh):
+                # (rule a, A3 pass 2: a changed function's original EH pieces are changed with it, never islands; held
+                # by fill under --placement append, plan_keys)
+                out['EH pieces of changed functions: not kept for identity'] += 1
                 continue
             if self.islands.need(s, self.IDENTITY):
                 out['%s islands kept for identity' % it['cls']] += 1
@@ -3954,7 +4113,7 @@ class Linker:
         original piece keeps its address. Returns counts; self.key_rows lists every key (addresses and names only)."""
         stats = collections.Counter()
         self.key_rows, self.unkeyed_rows, self.split_rows = [], [], []
-        self.holds = []
+        self.holds, self.code_fills = [], []
         by_key = collections.defaultdict(list)
         later = 0
         keyed = []
@@ -3989,6 +4148,14 @@ class Linker:
                                            size=max(size, 5), new_key='.text$~%05d' % later, new_bytes=len(sec.data)))
                     stats['changed functions (append): appended, sections'] += 1
                     stats['changed functions (append): appended, bytes'] += len(sec.data)
+                    continue
+                if (obj.oid, sec.index) in getattr(self, 'changed_eh_sections', ()):
+                    # (rule a, A3 pass 2: a changed function's EH funclets and handler stub are changed with it, a new
+                    # piece whole, after every original piece, under both policies; plan_changed_eh)
+                    later += 1
+                    obj.keys[sec.index] = ('.text$~%05d' % later, 16)
+                    stats['EH sections of changed functions: new pieces, whole (.text$~), sections'] += 1
+                    stats['EH sections of changed functions: new pieces, whole (.text$~), bytes'] += len(sec.data)
                     continue
                 pieces = self.split_plan(obj, sec, stats) if sec.index in obj.assoc else None
                 if pieces:              # one section per piece: each live verified piece at its own address
@@ -4049,6 +4216,16 @@ class Linker:
             stats['holds (append): bytes'] += h['size']
             self.key_rows.append((a, h['align'], 'code.obj', 0, 'the hold of %s' % h['name'], h['size'],
                                   'the held extent of a changed function (append)'))
+        if self.args.placement == 'append':
+            # (rule a, A3 pass 2: a changed function's original EH funclets and handler stub, held by INT3 under the
+            # plain build's key and alignment for them, so that nothing after them moves; code.obj's fills)
+            for s, e in getattr(self, 'changed_eh_code', ()):
+                align = self.code_alignment(s) or 16
+                self.code_fills.append(dict(address=s, size=e - s, key='.text$%08x' % s, align=align))
+                stats['EH fills of changed functions (append): code, keyed at the original address'] += 1
+                stats['EH fills of changed functions (append): code, bytes'] += e - s
+                self.key_rows.append((s, align, 'code.obj', 0, 'the fill of a changed function\'s EH', e - s,
+                                      'the held extent of a changed function\'s EH (append)'))
         for base, obj, sec, kind, row in keyed:
             align = self.code_alignment(base) if 'changed' not in kind else 16
             if align is None:
@@ -4183,6 +4360,18 @@ class Linker:
                             available=page - end0 if page else None, pieces=len(pieces[g]), needed=pos - end0,
                             end=hx(pos), fits=page is None or pos <= page))
         return out
+
+    def fill_rows(self):
+        """code.obj's fills (gen_code.py's emit): [(original address, size, key, alignment, code)] of the changed
+        functions' original EH extents under --placement append (rule a)."""
+        return [(f['address'], f['size'], f['key'], f['align'], True) for f in getattr(self, 'code_fills', ())] + \
+            [(s, e - s) + self.fill_keys[s] + (False,) for s, e in getattr(self, 'changed_eh_data', ())
+             if s in getattr(self, 'fill_keys', {})]
+
+    def fill_records(self):
+        """The fills for tools/out/link_keys.json and link.json (addresses only)."""
+        return [dict(address=hx(s), size=n, key=key, align=al, kind='code (INT3)' if code else 'read-only data (zeros)')
+                for s, n, key, al, code in self.fill_rows()]
 
     def hold_records(self):
         """The holds for tools/out/link_keys.json and link.json (addresses and names only)."""
@@ -6698,6 +6887,13 @@ class Linker:
                      isl['end'] - isl['start'], base=hx(isl['start']))
                 continue
             pieces.append([isl['start'], isl['end'], 16, 'globals.obj', isl['start'], 'island'])
+        # (rule a, A3 pass 2: a changed function's original EH tables, held by zeros at the key and alignment the rule
+        # below gives them, code.obj's fills, under both policies. Grow too keeps data in place: left out, the tables
+        # after them in group x move by their size, and the alignment gate refuses a build whose keyed data moves by
+        # other than a multiple of 16; measured on the synthetic build 1b under grow without this: 651 keys off)
+        self.fill_keys = {}
+        for s, e in getattr(self, 'changed_eh_data', ()):
+            pieces.append([s, e, 4, 'fill', s, 'EH tables of a changed function (fill)'])
         # 5. what keeps link.exe's own place: the end of the CRT tables, the debug directory, the TLS directory, the
         # CodeView record, the .rtc pointers, the import directory (anchors: the keys around them are aligned to them);
         # and (stage 3d) the start of .data, an image section of its own
@@ -6732,6 +6928,8 @@ class Linker:
                 key = '%s%08x' % (prefix, start)
                 if provider == 'globals.obj':
                     self.data_island_keys[ref] = (key, al)
+                elif provider == 'fill':        # (rule a: code.obj writes it, main's step 9)
+                    self.fill_keys[ref] = (key, al)
                 elif len(ref) == 3:             # a piece of a split section (Obj.write splits, then names it)
                     obj, secn, i = ref
                     obj.splits[secn][i][2:] = [key, al]
@@ -6742,7 +6940,7 @@ class Linker:
                 stats['keyed bytes: %s' % provider] += end - start
                 stats['alignment %d' % al] += 1
                 self.data_key_rows.append((start, end, al, key, provider, kind,
-                                           ref if provider == 'globals.obj' else '%s #%d%s' % (
+                                           ref if provider in ('globals.obj', 'fill') else '%s #%d%s' % (
                                                getattr(ref[0], 'label', ref[0].rel), ref[1],
                                                ' piece %d' % ref[2] if len(ref) == 3 else '')))
             if prev_end is None or end > prev_end:
@@ -7766,6 +7964,8 @@ def main():
         result['placement']['changed functions'] = L.changed_functions     # (a modified build's; none in the plain)
         result['placement']['changed functions: the survey'] = L.survey_changed
         result['placement']['policy'] = args.placement      # (the build's placement policy: append or grow)
+        result['placement']['changed functions: their EH (rule a)'] = dict(L.plan_changed_eh(), rows=L.changed_eh)
+        result['placement']['changed data items (rule b)'] = L.changed_data_pieces
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
@@ -8026,7 +8226,7 @@ def main():
         # 9. append and hold (A3 pass 2, the manager's G1): code.obj once more, with the holds of the changed
         # functions, before their names change, so that an island's reference to one names the hold; then the names
         # (plan_holds), last, since every pass before named an owner by obj.name_of(); then the refusals' checks
-        if L.holds:
+        if L.holds or L.fill_rows():    # (rule a: under grow a changed function's EH tables have fills and no hold)
             def fnvd(path):             # (the data names code.obj hands out: define_late_handed defined them all)
                 with open(path, 'rb') as f:
                     c = coff_lib.CoffObject(f.read(), path)
@@ -8034,13 +8234,13 @@ def main():
                         and s.name.startswith('__fnvd_')}
             before = fnvd(L.code_obj_path)
             cstats = L.islands.emit(L.code_obj_path, getattr(L, 'init_table', None), L.thunks,
-                                    L.placeholder_spans() if args.placeholders else (), L.hold_rows())
+                                    L.placeholder_spans() if args.placeholders else (), L.hold_rows(), L.fill_rows())
             result['code_islands'] = dict(cstats, refused=len(L.islands.refused), unresolved=len(L.islands.unresolved))
             write_manifest(cstats)
             if fnvd(L.code_obj_path) - before:
                 raise SystemExit('link.py: code.obj with the holds names data code.obj had not named: %s'
                                  % sorted(fnvd(L.code_obj_path) - before)[:5])
-            result['holds'] = dict(L.plan_holds(), records=L.hold_records())
+            result['holds'] = dict(L.plan_holds(), records=L.hold_records(), fills=L.fill_records())
             L.log('holds: %s' % result['holds'])
             interior = L.interior_references(generated)
             result['holds']['interior references (refused under append)'] = interior[:40]
@@ -8096,7 +8296,8 @@ def main():
                            member_findings={k: v[:500] for k, v in sorted(L.member_rows.items())},
                            unkeyed=L.unkeyed_rows, splits=L.split_rows, duplicate_keys=L.key_dups,
                            owner_rebinds=L.owner_rebind_rows(), placement=args.placement,
-                           holds=L.hold_records()), f, indent=0)
+                           holds=L.hold_records(), fills=L.fill_records(), changed_eh=L.changed_eh,
+                           changed_data=L.changed_data_records()), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):

@@ -1956,7 +1956,11 @@ class Layout:
         o, n = self.orig, self.new
         rec = self.load(getattr(self.args, 'keys', None)) or {}
         hold_recs = rec.get('holds', [])
-        held = {int(h['address'], 16): h for h in hold_recs}
+        # (Part B: a changed function's EH extents held by fill, rule a; a changed data item placed at its address,
+        # rule b: changed extents too, so the original-piece counts leave them out)
+        fill_recs = rec.get('fills', [])
+        data_recs = rec.get('changed_data', [])
+        held = {int(h['address'], 16): h for h in hold_recs + fill_recs + data_recs}
         out = collections.OrderedDict(placement=rec.get('placement'))
         # 1. the original pieces
         code = collections.Counter()
@@ -1977,6 +1981,8 @@ class Layout:
             if not m:
                 continue
             a = int(m.group(2), 16)
+            if a in held or any(int(d['address'], 16) in range(a, a + max(ln, 1)) for d in data_recs):
+                continue
             dk['keys'] += 1
             if va != a:
                 moved_data.append('%s%s at %s' % (m.group(1), m.group(2), hx(va)))
@@ -2008,6 +2014,21 @@ class Layout:
             elif b and all(x in (0xcc, 0) for x in b):
                 row.update(held_by='fill', fill_bytes=len(b))
             rows.append(row)
+        for f in fill_recs:                 # (rule a: a changed function's EH extent, held by fill)
+            a, size = int(f['address'], 16), f['size']
+            b = self.image_bytes(n, a, size)
+            code = f['kind'].startswith('code')
+            g = next(((va, ln) for va, ln, name in self.groups if name == f['key']), None)
+            rows.append(dict(address=f['address'], size=size, names=['the EH of a changed function (%s)' % f['kind']],
+                             key=f['key'], key_in_the_map=[hx(g[0]), g[1]] if g else None,
+                             held_by='fill' if b and all(x == (0xcc if code else 0) for x in b) else 'NOT fill',
+                             fill_bytes=len(b)))
+        for d in data_recs:                 # (rule b: a changed data item, placed at its address, not verified)
+            a, size = int(d['address'], 16), d['bytes']
+            nb, ob = self.image_bytes(n, a, size), self.image_bytes(o, a, size)
+            rows.append(dict(address=d['address'], size=size, names=[d['symbol']], key=d.get('key'),
+                             held_by='the changed item itself, at its address (%s)' % d.get('rule', 'same size'),
+                             bytes_differing_from_the_original=sum(1 for x, y in zip(nb, ob) if x != y)))
         out['changed_extents'] = rows
         # 3. the appended pieces
         app = appended_pieces(self.groups, self.syms)
@@ -2352,7 +2373,9 @@ def summary(r):
             ': jmp %s %s, %d of %d after it INT3%s' % (c['jmp_to'], c['jmp_target_names'][:1], c['int3_after_the_jmp'],
                                                      c['of'], '' if c['jmp_reaches_the_new_copy'] else
                                                      ' (NOT the new copy)')
-            if c['held_by'] == 'stub' else '') for c in hd['changed_extents']])
+            if c['held_by'] == 'stub' else ' (%d bytes differ from the original)' % c['bytes_differing_from_the_original']
+            if 'bytes_differing_from_the_original' in c else ' under %s' % c.get('key') if c.get('key') else '')
+            for c in hd['changed_extents']])
         lines.append('  appended pieces: %s' % ['%s at %s, %d bytes (%s) %s' % (
             p['key'], p['start'], p['bytes'], p['section'], p['first_names'][:1]) for p in hd['appended']])
         mv = hd['moved']
