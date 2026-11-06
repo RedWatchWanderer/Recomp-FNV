@@ -1,0 +1,109 @@
+# A3 change 1 (docs/a3_modified_build.md): goodsprings_save.txt with a radiation stage change from the console after
+# the walk begins. 250 rads cross the first stage, so the radiation-stage callback (0x008c5350) runs its player block,
+# where the modified build queues its own message ("fnv-spellcraft A3 change 1: ...", 4 s) before the original's two
+# (the rads message and the stage's name, 2 s each). Pictures at scale 2 so that the HUD's text can be read; each
+# takes a few seconds to write, so the times are in the run's play log. The save lands in the run's save folder.
+window 120
+at 64
+shot menu
+key grave
+wait 1
+type coc Goodsprings
+key enter
+wait 26
+shot loaded
+# the boxes of the pre-order packs (items added) and of the DLCs (level cap raised), about eight: Down highlights a
+# box's OK, Enter takes it (launch 60); in play neither key does anything, so a few too many are harmless
+key down enter
+wait 1.5
+shot box1
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+shot box6
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 1.5
+key down enter
+wait 2
+shot boxes_done
+# walking and looking around: the character controller, the terrain, the actors of the town; a box that comes
+# later (Gun Runners' Arsenal's, launch 61) is taken between the segments
+hold w 6
+key down enter
+shot walk1
+# the change: 250 rads from the console; the messages show once the console is closed
+key grave
+wait 1
+type player.modav radiationrads 250
+key enter
+wait 1
+shot rads_console 2
+key grave
+wait 1
+shot rads_1 2
+wait 1
+shot rads_2 2
+wait 1
+shot rads_3 2
+wait 1
+shot rads_4 2
+mouse 900 0 30
+hold w 6
+key down enter
+shot walk2
+mouse -400 80 20
+hold a 3
+hold d 3
+key down enter
+shot walk3
+mouse 1400 0 40
+hold w 8
+key down enter
+shot walk4
+hold s 3
+mouse -900 -80 30
+hold w 7
+key down enter
+shot walk5
+mouse 700 0 25
+hold w 8
+key down enter
+shot walk6
+mouse -1200 0 40
+hold w 6
+key down enter
+shot walk7
+key down enter
+wait 1
+key down enter
+wait 2
+shot before_save
+key grave
+wait 1
+type save fnva3c1
+key enter
+waitsave fnva3c1 90
+wait 2
+shot saved
+key grave
+wait 1
+key grave
+wait 1
+type qqq
+key enter
+wait 25
