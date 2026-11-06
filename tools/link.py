@@ -2528,9 +2528,10 @@ class Linker:
         the function naming the start of an EH item of the inventory), the FuncInfo the stub loads (its relocated
         dword into the EH tables' group x), and from the FuncInfo the unwind map, the try map and its handler arrays
         and the funclets they name (eh_tables; code: the inventory's EH item at each). Their extents are never islands
-        (identity_islands, Globals.hole_starts: no byte of your image is copied for a changed function's EH); under
-        --placement append they are held by fill under the plain build's keys (plan_keys, plan_data_keys, code.obj's
-        fills), under grow not held (what follows moves, as the policy says). A stub or FuncInfo that another function
+        (identity_islands, Globals.hole_starts: no byte of your image is copied for a changed function's EH); they are
+        held by fill under the plain build's keys (plan_keys, plan_data_keys, code.obj's fills): under --placement
+        append all of them, under grow the tables only (grow moves code, never data: the tables after a gap would stand
+        off their original addresses modulo 16, which the alignment gate refuses). A stub or FuncInfo that another function
         uses too is the original's folded EH (one funclet and stub at 0x00eeb0f0 and one FuncInfo at 0x0113f3b0 serve
         209 functions): not the function's own, left as it is. Returns counts; self.changed_eh lists the rows."""
         stats = collections.Counter()
@@ -6886,12 +6887,13 @@ class Linker:
                      isl['end'] - isl['start'], base=hx(isl['start']))
                 continue
             pieces.append([isl['start'], isl['end'], 16, 'globals.obj', isl['start'], 'island'])
-        # (rule a, A3 pass 2: a changed function's original EH tables, held by zeros under --placement append at the key
-        # and alignment the rule below gives them, code.obj's fills; under grow not held, so what follows moves)
+        # (rule a, A3 pass 2: a changed function's original EH tables, held by zeros at the key and alignment the rule
+        # below gives them, code.obj's fills, under both policies. Grow too keeps data in place: left out, the tables
+        # after them in group x move by their size, and the alignment gate refuses a build whose keyed data moves by
+        # other than a multiple of 16; measured on the synthetic build 1b under grow without this: 651 keys off)
         self.fill_keys = {}
-        if self.args.placement == 'append':
-            for s, e in getattr(self, 'changed_eh_data', ()):
-                pieces.append([s, e, 4, 'fill', s, 'EH tables of a changed function (fill)'])
+        for s, e in getattr(self, 'changed_eh_data', ()):
+            pieces.append([s, e, 4, 'fill', s, 'EH tables of a changed function (fill)'])
         # 5. what keeps link.exe's own place: the end of the CRT tables, the debug directory, the TLS directory, the
         # CodeView record, the .rtc pointers, the import directory (anchors: the keys around them are aligned to them);
         # and (stage 3d) the start of .data, an image section of its own
@@ -8224,7 +8226,7 @@ def main():
         # 9. append and hold (A3 pass 2, the manager's G1): code.obj once more, with the holds of the changed
         # functions, before their names change, so that an island's reference to one names the hold; then the names
         # (plan_holds), last, since every pass before named an owner by obj.name_of(); then the refusals' checks
-        if L.holds:
+        if L.holds or L.fill_rows():    # (rule a: under grow a changed function's EH tables have fills and no hold)
             def fnvd(path):             # (the data names code.obj hands out: define_late_handed defined them all)
                 with open(path, 'rb') as f:
                     c = coff_lib.CoffObject(f.read(), path)
