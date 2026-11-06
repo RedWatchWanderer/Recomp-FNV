@@ -478,9 +478,11 @@ class Globals(Generator):
         original pointer names an address inside the run."""
         L, prog = self.linker, self.prog
         # (rule a, A3 pass 2: a changed function's original EH tables are no hole: held by fill under --placement
-        # append, not held under grow, never your image's bytes)
+        # append, not held under grow, never your image's bytes; rule 3, pass 3: nor a changed data item's original
+        # extent its fill holds)
         spans = sorted([(s, e) for s, e in getattr(self, 'owned', ())] +
-                       [(i['start'], i['end']) for i in self.islands] + list(getattr(L, 'changed_eh_data', ())))
+                       [(i['start'], i['end']) for i in self.islands] + list(getattr(L, 'changed_eh_data', ())) +
+                       L.data_fill_spans())
         starts = [s for s, e in spans]
         tried = self.__dict__.setdefault('hole_tried', set())
         out = []
@@ -777,6 +779,9 @@ class Globals(Generator):
         descriptor: Havok's class registration read its name from there (launch 20). A pointer there gets the
         original's bytes."""
         L = self.linker
+        m = L.moved_item_at(v)      # (rule 3, A3 pass 3: a changed item larger than its original extent, appended)
+        if m is not None:
+            return m
         if L.level >= 4:            # (stage 3c1: a piece an object or the runtime owns there, Linker.data_shapes)
             o = L.owned_at(v)
             if o is not None:
@@ -2329,11 +2334,12 @@ class Linker:
                 if not verified:
                     ch = self.changed_item(obj, sec, named, start, a) if named is not None else None
                     if ch is not None:
-                        # (rule b, A3 passes 2 and 3: a variable the recipe places by its name whose bytes differ
-                        # from the same unit's plain object, of the plain object's extent, is a change of the build,
-                        # judged before its bytes are compared with the original's. It is placed at its address, not
-                        # verified, under both policies. Nothing is followed from it. None in the unmodified build:
-                        # each object is its own reference)
+                        # (rules b and 3, A3 passes 2 and 3: a variable the recipe places by its name whose bytes or
+                        # extent differ from the same unit's plain object is a change of the build, judged before its
+                        # bytes are compared with the original's, since a longer item may begin with them. Of the plain
+                        # extent or shorter, it is placed at its address, not verified, under both policies; longer, it
+                        # is a new piece and its original extent is held by fill. Nothing is followed from it. None in
+                        # the unmodified build: each object is its own reference)
                         seen.add((secn, start))
                         self.place_changed_item(obj, secn, sec, named, start, end, a, ch, stats)
                         continue
@@ -2463,8 +2469,8 @@ class Linker:
         image (the decomp's own differences, gNiPoint3StartupSrc's 68 bytes for 72): it stays as the plain build has it.
         Pass 2's rule b compared the item's extent with the original's next known item in your image, which missed a
         4-byte variable whose next known neighbour is 12 bytes on (s_iLastState, 1c). None, or dict(rule: 'same size' (the
-        plain extent), ext, plain_ext, orig: the original's extent at a, the plain extent cut at your image's next known
-        item); an item of another extent is left as it was (rule 3 is designed, not built yet). None in the unmodified
+        plain extent), 'smaller' (another extent, within the original's at a), 'larger' (past it), ext, plain_ext,
+        orig: the original's extent at a, the plain extent cut at your image's next known item). None in the unmodified
         build: each object is its own reference (and --objs equal to --plain-objs skips the comparison)."""
         if getattr(self, 'plain_is_self', None) is None:
             self.plain_is_self = os.path.normcase(os.path.abspath(self.args.objs)) == \
@@ -2484,24 +2490,59 @@ class Linker:
         i = bisect.bisect_right(self.item_starts, a)
         nxt = self.item_starts[i] - a if i < len(self.item_starts) else pext
         orig = min(pext, nxt)
-        if ext != pext:
-            return None
-        return dict(rule='same size', ext=ext, plain_ext=pext, orig=orig)
+        rule = 'same size' if ext == pext else 'smaller' if ext <= orig else 'larger'
+        return dict(rule=rule, ext=ext, plain_ext=pext, orig=orig)
 
     def place_changed_item(self, obj, secn, sec, s, start, end, a, ch, stats):
-        """A changed data item of the plain extent (changed_item, rule b), placed at its address, not verified, under
-        both policies (its span is skipped by same_structure and structure_prefix, so its section keeps its plain
-        shape); plan_layout leaves it the object's (changed_item_syms). Returns nothing; rows in changed_data_pieces."""
+        """A changed data item (changed_item), placed. Of the plain extent (rule b) or within the original's (rule 3,
+        smaller): at its address, not verified, under both policies (its span is skipped by same_structure and
+        structure_prefix, so its section keeps its plain shape), the rest of a smaller item's original extent held by
+        zeros (data_fills), so that no island puts your image's bytes back. Larger (rule 3): a new piece of its kind,
+        split out of its section (new_spans: read-only .idata$~ or .xdata$x~, writable .fnvd$~, uninitialised
+        .bss$G~), its original extent held by fill under the plain key, under both policies (grow moves code only, never
+        a keyed data piece); every reference to its original extent binds to it plus the offset (moved_item_at, for
+        other objects and the generated data; its own object's reach its symbol). plan_layout leaves every changed item
+        the object's (changed_item_syms). Returns nothing; rows in changed_data_pieces."""
         ext, orig = ch['ext'], ch['orig']
         kind = 'bss' if kind_of_section(sec) == 'bss' else 'writable' if sec.flags & SCN_MEM_WRITE else 'read-only'
         self.__dict__.setdefault('changed_item_syms', set()).add((obj.oid, s.index))
         row = dict(object=obj.rel, section=secn, symbol=s.name, address=hx(a), bytes=ext, plain_bytes=ch['plain_ext'],
                    original_extent=orig, rule=ch['rule'], kind=kind)
-        span = min(ext, end - start)
-        obj.places[secn].append((start, start + span, a, False))
-        self.changed_spans_by_sec.setdefault(id(sec), []).append((start, start + span))
+        fill = None
+        if ch['rule'] == 'larger':
+            self.__dict__.setdefault('new_spans', collections.defaultdict(set))[(obj.oid, secn)].add(
+                (start, start + ext, kind))
+            self.__dict__.setdefault('moved_items', []).append(dict(obj=obj, symbol=s.index, start=a, end=a + orig))
+            row['name'] = self.owner_name(obj, s.index, a)  # (a public name: the map names its new place)
+            # (its bytes past the original's extent are its own, not a decomp table's excess: no cut, no trap)
+            cuts = self.data_cut.get((obj.oid, secn))
+            if cuts:
+                self.data_cut[(obj.oid, secn)] = [(lo, hi) for lo, hi in cuts if not start <= lo < start + ext]
+            fill = (a, orig)
+        else:
+            span = min(ext, end - start) if ch['rule'] == 'same size' else ext
+            obj.places[secn].append((start, start + span, a, False))
+            self.changed_spans_by_sec.setdefault(id(sec), []).append((start, start + span))
+            if ch['rule'] == 'smaller' and span < orig:
+                fill = (a + span, orig - span)
+        if fill:
+            self.__dict__.setdefault('data_fills', []).append(dict(address=fill[0], size=fill[1], kind=kind,
+                                                                    item=hx(a)))
+            row['fill'] = [hx(fill[0]), fill[1]]
         self.changed_data_pieces.append(row)
-        stats["data items changed by the build (rule b): %s" % ch['rule']] += 1
+        stats["data items changed by the build (rules b and 3): %s" % ch['rule']] += 1
+
+    def moved_item_at(self, v):
+        """(name, offset) of the changed data item larger than its original extent (rule 3) whose original extent holds
+        original address v, or None: every reference there binds to the item's new place."""
+        for m in getattr(self, 'moved_items', ()):
+            if m['start'] <= v < m['end']:
+                return self.owner_name(m['obj'], m['symbol'], m['start']), v - m['start']
+        return None
+
+    def data_fill_spans(self):
+        """[(start, end)] of the fills that hold changed data items' original extents (rule 3)."""
+        return [(f['address'], f['address'] + f['size']) for f in getattr(self, 'data_fills', ())]
 
     def changed_data_records(self):
         """The changed data items (rule b) with the data key that holds each, for tools/out/link_keys.json and link.json."""
@@ -4590,17 +4631,28 @@ class Linker:
             any(row[2] and row[2].startswith(prefixes) for obj in self.objs + self.members
                 for rows in obj.splits.values() for row in rows)
 
+    FILL_KINDS = {'read-only': 'rdata', 'writable': 'data', 'bss': 'bss'}    # (a data fill's kind: gen_code's)
+
     def fill_rows(self):
-        """code.obj's fills (gen_code.py's emit): [(original address, size, key, alignment, code)] of the changed
-        functions' original EH extents under --placement append (rule a)."""
-        return [(f['address'], f['size'], f['key'], f['align'], True) for f in getattr(self, 'code_fills', ())] + \
-            [(s, e - s) + self.fill_keys[s] + (False,) for s, e in getattr(self, 'changed_eh_data', ())
-             if s in getattr(self, 'fill_keys', {})]
+        """code.obj's fills (gen_code.py's emit): [(original address, size, key, alignment, kind)] of the changed
+        functions' original EH extents under --placement append (rule a: kind 'code', INT3; their tables 'rdata', zeros)
+        and (rule 3, A3 pass 3) of the original extents changed data items no longer cover, by their kind ('rdata',
+        'data' writable zeros, 'bss' uninitialised)."""
+        keys = getattr(self, 'fill_keys', {})
+        return [(f['address'], f['size'], f['key'], f['align'], 'code') for f in getattr(self, 'code_fills', ())] + \
+            [(s, e - s) + keys[s] + ('rdata',) for s, e in getattr(self, 'changed_eh_data', ()) if s in keys] + \
+            [(f['address'], f['size']) + keys[f['address']] + (self.FILL_KINDS[f['kind']],)
+             for f in getattr(self, 'data_fills', ()) if f['address'] in keys]
 
     def fill_records(self):
         """The fills for tools/out/link_keys.json and link.json (addresses only)."""
-        return [dict(address=hx(s), size=n, key=key, align=al, kind='code (INT3)' if code else 'read-only data (zeros)')
-                for s, n, key, al, code in self.fill_rows()]
+        items = {f['address']: f['item'] for f in getattr(self, 'data_fills', ())}
+        return [dict(address=hx(s), size=n, key=key, align=al,
+                     kind={'code': 'code (INT3)', 'rdata': 'read-only data (zeros)', 'data': 'writable data (zeros)',
+                           'bss': 'uninitialised data'}[kind],
+                     what='the original extent of a changed data item at %s' % items[s] if s in items else
+                     'the EH of a changed function')
+                for s, n, key, al, kind in self.fill_rows()]
 
     def hold_records(self):
         """The holds for tools/out/link_keys.json and link.json (addresses and names only)."""
@@ -7122,6 +7174,11 @@ class Linker:
         self.fill_keys = {}
         for s, e in getattr(self, 'changed_eh_data', ()):
             pieces.append([s, e, 4, 'fill', s, 'EH tables of a changed function (fill)'])
+        # (rule 3, A3 pass 3: the original extent a changed data item no longer covers, held by zeros under the plain
+        # build's key and alignment, under both policies: the rest of a smaller item, the whole of a larger one)
+        for f in getattr(self, 'data_fills', ()):
+            pieces.append([f['address'], f['address'] + f['size'], 4, 'fill', f['address'],
+                           'a changed data item\'s original extent (fill)'])
         # 5. what keeps link.exe's own place: the end of the CRT tables, the debug directory, the TLS directory, the
         # CodeView record, the .rtc pointers, the import directory (anchors: the keys around them are aligned to them);
         # and (stage 3d) the start of .data, an image section of its own
