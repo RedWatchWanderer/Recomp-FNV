@@ -241,8 +241,9 @@ Refuted:
    - two heap warnings (there is no config, so the vanilla sizes are kept), and `Failed to find any plugins!`;
    - then `OnHook` and `calling winmain`.
 9. **`nvse.log`** should show `NVSE runtime: initialize (version = 6.4.9 040020D0 ...)`, `imagebase = 00400000`,
-   `config path = C:\fnv-toolchain\link\Data\NVSE\nvse_config.ini`,
-   `plugin directory = C:\fnv-toolchain\link\Data\NVSE\Plugins\`, `max id = ...` and `init complete`.
+   `plugin directory = C:\fnv-toolchain\link\Data\NVSE\Plugins\`, `max id = ...` and `init complete`. The line
+   `config path = C:\fnv-toolchain\link\Data\NVSE\nvse_config.ini` appears in this log, in the steam loader's, or in
+   both, since both DLLs read the config.
 10. **Then the usual checks** (main menu, new game, save, load). NVSE writes into the relink's code at fixed addresses
     (the command table at row 5.11, the save hook at row 6.8), which is meaningful only because `.text` equals the
     original's. Not covered: any plugin, including JG's writes inside the A3 function (row 3).
