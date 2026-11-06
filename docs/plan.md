@@ -221,6 +221,11 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       function grew in place and 54,694 code pieces after it moved by 32 bytes, which NVSE's loader and every
       address hook would break on: the locked track needs the other policy, changed code appended after the
       original pieces with their extents held. Launches 130 to 133: the call traced, the message on the HUD.
+      That policy, append and hold, is link.py's default since 2026-11-06 (`--placement append|grow`;
+      `docs/a3_linker_pass2.md`, Part A): the changed function's name stays at its address on a generated jump
+      stub, its new code goes after every original piece, nothing else moves (the hold report: 75,880 code keys
+      and 16,230 data keys in place, the CRT's `call WinMain` intact). Launches 134 to 136: boots, the call traced
+      from the new copy, the save loads. The plain rebuild is the same under both policies.
 - [ ] The second change: one four-byte field appended to `TESObjectREFR` (at +0x68, so its size goes from 0x68 to
       0x6c and nothing inside it moves). The decomp fixes this layout by number, unit by unit: the pre-flight scan of
       2026-11-06 (`docs/scout/a3_preflight_scan_answer_2026-11-06.md`) counts 26 private declarations of the class,
