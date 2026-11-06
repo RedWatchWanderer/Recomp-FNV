@@ -802,9 +802,10 @@ class Linker:
         self.t0 = time.time()
         self.sv = sv = Survey(args.objs, args.image, args.msvc_root, log=log)
         self.prog, self.units = sv.prog, sv.units
-        self.rows = sv.classify()
         self.stats = collections.OrderedDict()
         objs = [Obj(oid, e, args.objs, self.units[e['unit']]) for oid, e in enumerate(sv.manifest)]
+        self.survey_changed = self.unsurvey_changed_functions(sv, objs)
+        self.rows = sv.classify()
         if self.level == 0:     # tools/link_check.py's configuration: one object per source
             keep = {e['object'] for e in link_objects(sv.manifest, self.units)}
             objs = [o for o in objs if o.rel in keep]
@@ -2200,9 +2201,11 @@ class Linker:
     # -- where sections are in the original ---------------------------------------------------------------------------
     def place_sections(self):
         """Each section piece whose original address is known: listed functions, placed data, and what their
-        relocations reach in the same object (EH tables, funclets, throw infos), checked byte for byte."""
+        relocations reach in the same object (EH tables, funclets, throw infos), checked byte for byte. A listed
+        function whose bytes are not the original's (a modified build's changed function) is placed, not verified."""
         prog, sv = self.prog, self.sv
         stats = collections.Counter()
+        self.changed_functions = []     # (a modified build) listed functions whose bytes are not the original's
         self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
         self.data_starts = {p[0] for p in sv.data_placements()}
         self.data_cut = collections.defaultdict(list)     # (oid, section) -> [(from, to)] past the original item
@@ -2218,8 +2221,21 @@ class Linker:
             work = []
             for name, (a, size) in obj.listed.items():
                 for d in coff.by_name.get(name, []):
-                    if d.section > 0:
-                        work.append((d.section, d.value, d.value + size, a, True))
+                    if d.section <= 0:
+                        continue
+                    if self.changed_function(coff.sections[d.section], d.value, size, a):
+                        # (the rule for a modified build, 4: a changed function is still an owner, keyed at its
+                        # original address, but its place is not verified. Past its first changed byte the original's
+                        # bytes at the same offsets are other instructions: their pointers would bind its relocations
+                        # to other targets, and plan_fields would write the original's fields into its code (A3's
+                        # change 1: 18 writes and 14 targets at no address). Its relocations bind by name, as code at
+                        # no verified place does, and no piece is placed by following its pointers)
+                        obj.places[d.section].append((d.value, d.value + size, a, False))
+                        self.changed_functions.append(dict(object=obj.rel, address=hx(a), symbol=name, recipe_size=size,
+                                                           section_bytes=len(coff.sections[d.section].data)))
+                        stats["listed functions whose bytes are not the original's (changed): placed, not verified"] += 1
+                        continue
+                    work.append((d.section, d.value, d.value + size, a, True))
             for s in coff.symbols.values():
                 if s.section <= 0 or s.storage not in (2, 3) or s.name == coff.sections[s.section].name:
                     continue
@@ -2392,6 +2408,48 @@ class Linker:
             stats['owned by an object\'s complete copy' if whole else 'owned by the original\'s copy'] += 1
         stats['of them with RTTI (a locator at slot -1)'] = len(rtti & set(self.vft_owner))
         return stats
+
+    def unsurvey_changed_functions(self, sv, objs):
+        """The rule for a modified build, 4, for the A1.4 survey: it asks of every DIR32 reference a listed function
+        makes to an undefined name whether the original relocates that site, reading the function's offsets as the
+        original's, and a name that no relocated site references is a constant, an absolute symbol (Survey, its sites
+        and classify). A changed function's offsets past its first changed byte are not the original's, so its
+        references are evidence of nothing: they are taken out of the count before the classification, as the survey
+        made it (A3's change 1: the four Settings only the changed function names would have become absolute symbols,
+        their references without a base relocation). Returns the counts taken out; none in the unmodified build."""
+        out = collections.Counter()
+        for obj in objs:
+            for fn in obj.unit['functions']:
+                cands = [s for s in obj.coff.by_name.get(fn['symbol'], []) if s.section > 0]
+                if len(cands) != 1:
+                    continue
+                s, a = cands[0], int(fn['address'], 16)
+                sec = obj.coff.sections[s.section]
+                if not self.changed_function(sec, s.value, fn['size'], a):
+                    continue
+                out['changed functions'] += 1
+                for off, si, typ in sec.relocs:
+                    t = obj.coff.symbols[si]
+                    if not s.value <= off < s.value + fn['size'] or t.storage != 2 or t.section != 0:
+                        continue
+                    if typ == REL32:
+                        sv.sites[t.name][2] -= 1
+                    elif typ == DIR32:
+                        sv.sites[t.name][0 if a - s.value + off in self.prog.site_set else 1] -= 1
+                    else:
+                        continue
+                    out['references taken out of the survey\'s count'] += 1
+        return dict(out)
+
+    def changed_function(self, sec, start, size, a):
+        """True for a modified build's changed function: a listed function whose bytes are not the original's over the
+        recipe's extent, outside its relocated fields (piece_matches), or whose section runs past the recipe's size with
+        bytes that are not the original's fill there (plan_keys' test). None in the unmodified build: 68,667 of 68,667
+        listed functions are the original's."""
+        if start + size > len(sec.data) or not self.piece_matches(sec, start, start + size, a):
+            return True
+        n = len(sec.data)
+        return start == 0 and n > size and bytes(sec.data[size:]) != self.prog.read(a + size, n - size)
 
     def piece_matches(self, sec, start, end, a):
         if end <= start or end - start > 1 << 20:
@@ -6283,6 +6341,17 @@ class Linker:
                     note('objects', kind, 'no original address: keyed after every original piece (%s~)' % part, n,
                          **where)
                     continue
+                if shape is None and self.section_address(obj, sec) is None:
+                    # (the rule for a modified build, 5: a new read-only piece, no original address, takes
+                    # .xdata$x~<n>, after every original piece of the EH tables, .rdata's last keyed group: it moves
+                    # only the import directory, which follows them. Left in plain .rdata it would sort before G and
+                    # move all of .rdata. None in the unmodified build; A3's change 1: its message)
+                    later = self.__dict__.setdefault('readonly_later', collections.Counter())
+                    later['.xdata$x'] += 1
+                    obj.keys[sec.index] = ('.xdata$x~%05d' % later['.xdata$x'], self.section_alignment(sec))
+                    note('objects', kind, 'no original address: keyed after every original piece (.xdata$x~)', n,
+                         **where)
+                    continue
                 if shape is None:
                     note('objects', kind, 'no verified item', n, **where)
                     continue
@@ -7011,11 +7080,12 @@ def stub_check(exe, image, plan):
 MAP_LINE = re.compile(r'^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$', re.I)
 
 
-def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=()):
+def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=(), changed=()):
     """What can be checked without running it: the headers and imports against the original's, the entry point,
     the TLS template against the original's (its bytes, and every name in it at the original's offset), that no
     section the kept set removed is in the image (none of its symbols in the map, from its object), and that nothing
-    reaches a placeholder (placeholder_references)."""
+    reaches a placeholder (placeholder_references). changed: the original addresses of a modified build's changed
+    functions (alignment_references)."""
     from pe_info import Image, imports, tls
     out = collections.OrderedDict()
     new, old = Image(exe), Image(original)
@@ -7064,7 +7134,7 @@ def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=()):
             out['tls'].update(names_checked=len(placed), names_at_another_offset=len(off), examples=off[:5])
     out['rva0'] = rva0_references(new, symbols)
     out['placeholders'] = placeholder_references(new, symbols, placeholders)
-    out['alignment'] = alignment_references(new, old, mapfile)
+    out['alignment'] = alignment_references(new, old, mapfile, changed)
     for d in ('LOAD_CONFIG', 'RESOURCE', 'BASERELOC', 'TLS', 'DEBUG'):
         out['directory_' + d.lower()] = bool(new.dir(d)[0])
     # A section the kept set removed (IMAGE_SCN_LNK_REMOVE, relocations deleted) must not be in the image: under
@@ -7110,6 +7180,20 @@ SSE_ALIGNED_66 = SSE_ALIGNED | {0x6f, 0x7f, 0xdb, 0xdf, 0xeb, 0xef, 0xfe, 0xfa, 
                                 0x71, 0x62, 0x6a, 0x6c, 0x6d, 0x61, 0x69, 0x60, 0x68, 0x70}
 KEYED_DATA = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+(\.rdata\$[Gr]|\.xdata\$x|\.data\$G|\.bss\$G|'
                         r'\.tls\$G)([0-9a-f]{8})\s+DATA\s*$', re.I)
+KEYED_CODE = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+\.text\$([0-9a-f]{8})\s+CODE\s*$', re.I)
+
+
+def code_keys(img, mapfile):
+    """[(original address, relink address, bytes)] of every keyed code piece (.text$<address>, by the map's section
+    lines), sorted: where each piece of the original's code stands in the relink."""
+    out = []
+    with open(mapfile, encoding='latin-1') as f:
+        for line in f:
+            m = KEYED_CODE.match(line)
+            if m and 0 < int(m.group(1), 16) <= len(img.sections):
+                r = img.base + img.sections[int(m.group(1), 16) - 1]['rva'] + int(m.group(2), 16)
+                out.append((int(m.group(4), 16), r, int(m.group(3), 16)))
+    return sorted(out)
 
 
 def base_relocations(img):
@@ -7129,23 +7213,35 @@ def base_relocations(img):
     return out
 
 
-def alignment_references(new, old, mapfile):
+def alignment_references(new, old, mapfile, changed=()):
     """Stage 3c1 (the manager's gate after launch 113, exit 3 like rva0's): the relink keeps the original's data
     alignment. Every packed SSE instruction of .text with an absolute operand (a relocated disp32, [disp32] or
     [disp32 + index * scale]) whose target is 16-byte aligned in the original addresses a 16-aligned target in the
-    relink: .text is at the original addresses in both images, so the site is the same and the relink's target is its
-    dword there (launch 113: hkRotation::set's movaps at 0x00cb2da9 and 0x00cb2dd6 and xorps at 0x00cb2dea read
-    constants of an island keyed with alignment 8 while the layout around it stood off its original addresses, and the
-    game faulted at 1.98 s). And every keyed piece of .rdata's groups (.rdata$G, .rdata$r, .xdata$x, by the map's
-    section lines) stands at its original address modulo 16, or at the original address itself; since stage 3d every
-    keyed piece of .data and .tls too (.data$G, .bss$G, .tls$G: a misaligned SSE store into writable data faults as
-    the load of launch 113 did), each by its own image section."""
+    relink: the site is the original's site in the relink, and the relink's target is its dword there (launch 113:
+    hkRotation::set's movaps at 0x00cb2da9 and 0x00cb2dd6 and xorps at 0x00cb2dea read constants of an island keyed
+    with alignment 8 while the layout around it stood off its original addresses, and the game faulted at 1.98 s). And
+    every keyed piece of .rdata's groups (.rdata$G, .rdata$r, .xdata$x, by the map's section lines) stands at its
+    original address modulo 16, or at the original address itself; since stage 3d every keyed piece of .data and .tls
+    too (.data$G, .bss$G, .tls$G: a misaligned SSE store into writable data faults as the load of launch 113 did), each
+    by its own image section. In the unmodified build .text is at the original addresses, so a site is where the
+    original has it; in a modified build the code after a changed function stands off its original address (the rule
+    for a modified build, 2), so a site is found through the code keys (its piece's relink address plus its offset in
+    the piece), and a site inside a changed function (changed: their original addresses) is not the original's
+    instruction there and is not checked."""
     text = next(s for s in old.sections if s['name'] == '.text')
     lo, hi = old.base + text['rva'], old.base + text['rva'] + text['vsize']
+    keys = code_keys(new, mapfile)
+    starts = [k[0] for k in keys]
 
     def u32(img, va):
         return struct.unpack_from('<I', img.data, img.off(va - img.base))[0]
-    sse, bad = 0, []
+
+    def relink_site(s):
+        i = bisect.bisect_right(starts, s) - 1
+        if i >= 0 and keys[i][0] <= s < keys[i][0] + keys[i][2]:
+            return None if keys[i][0] in changed else keys[i][1] + s - keys[i][0]
+        return s
+    sse, bad, moved, in_changed = 0, [], 0, 0
     for s in base_relocations(old):
         if not lo + 6 <= s < hi:
             continue
@@ -7163,8 +7259,13 @@ def alignment_references(new, old, mapfile):
             t0 = u32(old, s)
             if t0 % 16:
                 continue
+            s1 = relink_site(s)
+            if s1 is None:
+                in_changed += 1
+                break
             sse += 1
-            t1 = u32(new, s)
+            moved += s1 != s
+            t1 = u32(new, s1)
             if t1 % 16:
                 bad.append('0x%08x: the original 0x%08x, the relink 0x%08x' % (s, t0, t1))
             break
@@ -7185,6 +7286,7 @@ def alignment_references(new, old, mapfile):
             if (r - a) % 16:
                 off16.append('%s%s at 0x%08x' % (m.group(4), m.group(5), r))
     return dict(ok=not bad and not off16, sse_operands=sse, sse_misaligned=len(bad), sse_examples=bad[:8],
+                sse_sites_off_their_original_address=moved, sse_sites_in_a_changed_function=in_changed,
                 keyed_pieces=sum(keyed.values()), at_the_original_address=sum(at.values()),
                 keyed_pieces_by_section=dict(keyed), at_the_original_address_by_section=dict(at),
                 off_the_original_modulo_16=len(off16), off16_examples=off16[:8])
@@ -7482,6 +7584,8 @@ def main():
     if level >= 2:
         result['placement'] = dict(L.place_sections())
         L.log('placement: %s [%.0fs]' % (result['placement'], time.time() - L.t0))
+        result['placement']['changed functions'] = L.changed_functions     # (a modified build's; none in the plain)
+        result['placement']['changed functions: the survey'] = L.survey_changed
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
@@ -7930,7 +8034,8 @@ def main():
                 removed.append((obj.map_name, sec.name, sorted(obj.name_of(s.index) for s in sec.symbols
                                                                if s.storage in (2, 3)), kind_of_section(sec)))
             result['checks'] = check_exe(exe, os.path.join(out_dir, stem + '.map'), args.image, removed,
-                                         L.tls_names, getattr(L.islands, 'placeholders', ()))
+                                         L.tls_names, getattr(L.islands, 'placeholders', ()),
+                                         {int(c['address'], 16) for c in getattr(L, 'changed_functions', ())})
             if stub:        # (not a gate: the image runs with its PE header anywhere; the layout is what it misses)
                 result['checks']['stub'] = stub_check(exe, args.image, stub)
                 if not result['checks']['stub']['ok']:

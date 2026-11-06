@@ -1032,6 +1032,71 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
     Before milestone 3 nothing stood at its original address (`docs/milestone3_plan.md`). What the milestone leaves
     is the debt of your image's bytes in `code.obj` and `globals.obj` ("The debt"), each row a place where source
     should replace them.
+13. **The first modified build** (plan item A3, change 1: `docs/a3_modified_build.md`; `changed_function`,
+    `unsurvey_changed_functions`, `code_keys`, and rule 5's read-only branch in the data keys). One call added to
+    `OnActorValueStageChange` (0x008c5350, the radiation-stage callback, `patches/a3/`): the function is 724 bytes where
+    the recipe lists 690, and it brings a new literal. Milestone 3 let every tool take a listed function for the
+    original's bytes and every piece for its original address. This build is the first to break both, and four places
+    relied on them, each now a rule:
+    - **A changed function is placed by its address, never verified.** `place_sections` placed every listed function as
+      verified, so `intended()` bound its relocations by the original's pointers at the same offsets and `plan_fields`
+      wrote the original's fields into it. Planned without the rule, 51 of its bytes were rewritten in 18 runs, 14
+      targets pointed at no address, and the canonical name of the 0.0 double at 0x01012060 flipped, which renamed
+      references in 10 other objects. A listed function whose bytes are not the original's (over the recipe's extent,
+      outside its relocated fields, or past it where its section runs on with other than the original's fill) keeps its
+      key and stays its address's owner, but its relocations bind by name and nothing is followed from it. The plain
+      objects have none: 68,667 of 68,667 listed functions are the original's.
+    - **A changed function's references are no evidence for the survey.** The A1.4 survey counts a name as a constant
+      when no reference to it is a relocated site of the original, reading sites at the listed function's offsets. The
+      four `Setting`s only the changed function names became absolute symbols, with no base relocation. The changed
+      function's 28 references now leave the survey's count before the classification.
+    - **The alignment gate finds each SSE site through the code keys.** It read the relink's operand at the original's
+      site, and in this build every piece from 0x008c5610 on stands 32 bytes later. The site is now the original's site
+      in the relink: its keyed piece's address there plus its offset in the piece.
+    - **A new read-only piece takes `.xdata$x~<n>`**, the rule step 8 states, which `link.py` had not implemented: the
+      message would have stayed in plain `.rdata`, before G, and moved all of it.
+
+    None of the four changes the plain build: the plain objects linked with them give 8dcc6278 again, every generated
+    object byte for byte the baseline's.
+
+    **The placement, measured** on `C:\fnv-a3\link1`, `link2` and the link folder's link. All three give the
+    whole-image checkpoint `445dc114ceedd3cf7a4c213333c34fabc0f6d531520091b815b32c9e66841bf4` and five fields
+    `c781eb3cc9e4ffbed9f0751410e5912d01d917a61907ac402cb2820fb4a197c9`, with generated objects byte for byte the
+    baseline's (`tools/layout_diff.py --label a3c1`, and the maps compared by symbol and by section line):
+    - the changed function keeps its key, `.text$008c5350`, and grows in place to 0x2d4 bytes. The next key,
+      `.text$008c5610`, aligned 16, starts at 0x008c5630. So every one of the 54,694 code keys from 0x008c5610 to the
+      end of `.text` (7,110,677 bytes) stands at its original address + 32: 34 bytes of growth, less the 14 of fill the
+      original had after the function, rounded up to 16. The 21,187 keys up to it, its own among them, are at their
+      original addresses: 2 runs, 1 break;
+    - the message takes `.xdata$x~00001`, after the last EH table, at 0x0118062c. The import directory, its lookup
+      tables and names (5 contributions, 6,688 bytes) follow it at + 60; the IAT does not move;
+    - nothing else moves: 37,447 contributions stand at their original addresses, and so do every data key (`.rdata`
+      15,680, `.data` 549, `.tls` 1) and every data symbol (56,780). `.text` is 32 bytes longer and `.rdata` 60, both
+      within their raw sizes; `.reloc` is 6 bytes longer (three DIR32 more); the entry point is 0x00ecc4fb. 24 of 151
+      header fields differ: the plain relink's 20, the IMPORT directory's RVA, BASERELOC's size and the two
+      VirtualSizes;
+    - by symbol: 173,247 at their address, 108,107 at + 32, 1 at + 60 (`__NULL_IMPORT_DESCRIPTOR`), 1 new (the
+      message), none lost;
+    - the base relocations: of the original's 351,931, the 18 inside the changed function are its own. The other
+      351,913 all stand at their piece's displacement, each holding the original's target moved the same way, and the
+      relink's only other 21 are the changed function's;
+    - the function as linked: no byte written outside its relocated fields. Its 40 old relocations reach, by name, the
+      targets the plain relink's same instructions reach. The 4 new reach 4.0f at 0x0101e570 (the original's copy), the
+      block's icon path at 0x0103a830, the message at 0x0118062c and `QueueUIMessage` at 0x007052f0.
+
+    The checks that stop by design on a modified build: the checkpoint, the "at its original address" counts (listed
+    functions 21,146 of 68,657), the header fields above. The ones that pass: 0 unresolved, 0 LNK2005, 4 LNK4078 (all
+    `.fnvrm`), 0 members from your libraries, the RVA-0, placeholder, alignment (1,502 SSE operands, 1,498 found
+    through the keys) and TLS (708 bytes, 596 names) gates, the stub, the 280 imports with their hints, and
+    `check_inittab.py` (8, and 17,728).
+
+    The relink boots, plays, saves and loads, and the added call fires: launches 130 to 133, the last with the
+    debugger's trace of `QueueUIMessage` (`docs/a3_modified_build.md`, "The runs").
+
+    This placement is the policy of growing in place. What it moves, NVSE's loader addresses by number: the CRT's
+    `call WinMain`, whose rel32 the loader rewrites at 0x00ecc46b, stands at 0x00ecc48b. The other policy, appending the
+    changed code after every original piece and holding its original extent, is in `docs/a3_modified_build.md`, "The
+    placement policy".
 
 ## Measured, step by step
 
