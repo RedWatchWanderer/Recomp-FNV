@@ -1,0 +1,46 @@
+From 99fe66d9189712330f058e85dfb4ea1e0314eca9 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Fri, 6 Nov 2026 13:22:52 -0400
+Subject: [PATCH 6/7] A3 change 1c: two read-only data items of another size
+ (kStr_Speaker larger, kStr_Remapped smaller)
+
+fnv-spellcraft's synthetic build 1c (Track A, A3 linker pass 3, rule 3): two listed data items of
+bgschangeflags.cpp, both in the unit's read-only section, the names GetChangeFlagName (0x0083fef0)
+returns for two change flags, read by taking their addresses only: kStr_Speaker (@fnv 0x0107de34,
+"Speaker", 8 bytes) made larger (64 bytes), kStr_Remapped (@fnv 0x0107dedc, "Remapped", 12 bytes to
+the next item) made smaller ("Remap", 6). A size change cannot be told from the decomp's own
+differences without the plain object of the same unit: the test of that rule. The matcher reports 6
+of 6 functions (the code is unchanged).
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/misc/saveload/bgschangeflags.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/fallout/misc/saveload/bgschangeflags.cpp b/src/fallout/misc/saveload/bgschangeflags.cpp
+index 33088f9..9ef920b 100644
+--- a/src/fallout/misc/saveload/bgschangeflags.cpp
++++ b/src/fallout/misc/saveload/bgschangeflags.cpp
+@@ -172,7 +172,7 @@ static const char kStr_Added_Form[] = "Added Form";
+ static const char kStr_CHANGE_FORM_LIST_ADDED_FORM[] = "CHANGE_FORM_LIST_ADDED_FORM";
+ static const char kStr_Added_Object[] = "Added Object";
+ static const char kStr_CHANGE_LEVELED_LIST_ADDED_OBJECT[] = "CHANGE_LEVELED_LIST_ADDED_OBJECT";
+-static const char kStr_Remapped[] = "Remapped";
++static const char kStr_Remapped[] = "Remap";
+ static const char kStr_CHANGE_WATER_REMAPPED[] = "CHANGE_WATER_REMAPPED";
+ static const char kStr_Object_Value[] = "Object Value";
+ static const char kStr_CHANGE_BASE_OBJECT_VALUE[] = "CHANGE_BASE_OBJECT_VALUE";
+@@ -180,7 +180,7 @@ static const char kStr_Object_Full_Name[] = "Object Full Name";
+ static const char kStr_CHANGE_BASE_OBJECT_FULLNAME[] = "CHANGE_BASE_OBJECT_FULLNAME";
+ static const char kStr_Teaches_Skill[] = "Teaches Skill";
+ static const char kStr_CHANGE_BOOK_TEACHES_SKILL[] = "CHANGE_BOOK_TEACHES_SKILL";
+-static const char kStr_Speaker[] = "Speaker";
++static const char kStr_Speaker[] = "Speaker (fnv-spellcraft A3 change 1c: a data item made larger)";
+ static const char kStr_CHANGE_TALKING_ACTIVATOR_SPEAKER[] = "CHANGE_TALKING_ACTIVATOR_SPEAKER";
+ static const char kStr_Bad_Flag_Name[] = "Bad Flag Name";
+ 
+-- 
+2.41.0.windows.1
+

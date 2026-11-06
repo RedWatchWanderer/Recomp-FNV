@@ -1,0 +1,40 @@
+From a83af3e3e9721b307388847b8ba37d700e28693f Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Fri, 6 Nov 2026 13:22:36 -0400
+Subject: [PATCH 5/7] A3 change 1c: SaveGame (0x00847850) with a message, its
+ $SG literals renumbered
+
+fnv-spellcraft's synthetic build 1c (Track A, A3 linker pass 3, rule 1): one harmless call added at
+the start of SaveGame (@fnv 0x00847850, BGSSaveLoadGame's writer of the save file, run once per
+save), change 1's kind of call (QueueUIMessage, the recipe's DispatchMessageToSink, 0x007052f0) with
+a message of its own and 1b's icon array. This unit is compiled without string pooling, so the
+message is a $SG static no original literal of the unit matches, and the edit renumbers every later
+$SG of the file, the function's own three among them ("***Saving game: %s (%s)", the SAVELOAD
+error, "---Finished saving game: %s"), which it passes to the history logger 0x0084dff0. The test
+of a changed function's literals bound by their bytes, never by the map's names. The matcher reports
+51 of 59 functions: the two changed (0x00847590 of 1b, 0x00847850) and 6 that differ by the
+literals' names only.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/misc/saveload/bgssaveloadgame.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/fallout/misc/saveload/bgssaveloadgame.cpp b/src/fallout/misc/saveload/bgssaveloadgame.cpp
+index 9c14f65..088e6cf 100644
+--- a/src/fallout/misc/saveload/bgssaveloadgame.cpp
++++ b/src/fallout/misc/saveload/bgssaveloadgame.cpp
+@@ -2393,6 +2393,8 @@ void FUN_0084eb80(W20Buffer*, W20Form*, unsigned int);
+ // @fnv 0x00847850
+ void W20Save::FUN_00847850(W20File* file)
+ {
++    DispatchMessageToSink((int)"fnv-spellcraft A3 change 1c: SaveGame runs from its new copy", 0,
++                          (int)g_fnvA3Change1bIcon, 0, 4.0f, 0);
+     SetFlag4(true);
+     char k[260];
+     char ba[260];
+-- 
+2.41.0.windows.1
+
