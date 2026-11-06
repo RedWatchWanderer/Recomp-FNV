@@ -208,13 +208,19 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       today's records (F31)).
 
 ### A3. Make the source semantically correct, not just byte-correct
-- [ ] Boot the identical relink (sanity).
-- [ ] Make one harmless change (add a `Warning()` in `OnActorValueStageChange`, the radiation-stage callback at
+- [x] Boot the identical relink (sanity). Done: launches 124 to 129 (milestone 3's close and the kit re-trial).
+- [x] Make one harmless change (add a `Warning()` in `OnActorValueStageChange`, the radiation-stage callback at
       0x8c5350; JohnnyGuitar overwrites four operands inside it when JIP LN is loaded, so the test matrix is
       plugin-free, then xNVSE + JIP LN, then with JohnnyGuitar: `docs/scout/nvse_layout_survey_verified_2026-11-06.md`,
       row 3) and relink. Boot.
       Everything that breaks is a hidden hardcoded assumption (raw offsets like `((int*)p)[1]`, fixed
       sizes, `unkXX` padding). Fix them unit by unit; keep each fix as a patch in `patches/`.
+      Done 2026-11-06 (`docs/a3_modified_build.md`): a UI message added to the callback (`patches/a3/`, not applied by
+      the plain rebuild). The one hidden assumption was in `tools/link.py` (a changed function's relocations were
+      bound by the original's pointers; four rules, each a no-op on the plain build, whose checkpoint stays). The
+      function grew in place and 54,694 code pieces after it moved by 32 bytes, which NVSE's loader and every
+      address hook would break on: the locked track needs the other policy, changed code appended after the
+      original pieces with their extents held. Launches 130 to 133: the call traced, the message on the HUD.
 - [ ] The second change: one four-byte field appended to `TESObjectREFR` (at +0x68, so its size goes from 0x68 to
       0x6c and nothing inside it moves). The decomp fixes this layout by number, unit by unit: the pre-flight scan of
       2026-11-06 (`docs/scout/a3_preflight_scan_answer_2026-11-06.md`) counts 26 private declarations of the class,
