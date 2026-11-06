@@ -774,6 +774,20 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   everything after it, NVSE's start-up hook among it. Since `append` became the default, the command above gives
   `b72b534c62da33b9336f30645a189bec0289cfaeec3b08dc9ca9de79eec90b6d`; `445dc114...` is the same command with
   `--placement grow`, and the plain rebuild is the same under both.
+- **`link.py --appended-section` decides where a modified build's appended code goes when `.text` runs out of room**
+  (`docs/a3_linker_pass3.md`).
+  - `auto`, the default, keeps that code in `.text`'s free space while all of it fits there. Otherwise it puts all of
+    it in a new section, `.fnvx`, after the game's data, and any new writable data in `.fnvd` after it. Only the
+    resources and the relocations move, and nothing addresses those by number.
+  - `always` uses the new sections for any appended code, and `never` refuses instead.
+  - The plain rebuild has no appended code, so every value gives step 7's checkpoint.
+
+  `patches\a3\0004-...` to `0007-...` add the synthetic build 1c on top of 1b: a function with try blocks, SaveGame with
+  a new message, two strings of another size, and a variable with a new initial value. Applied after `0003-...` the same
+  way and linked with the defaults, it gives the project's checkpoint
+  `ff6c58735cbd61d2e53cf69d1417ce6b130098820ce86686a5bc96890c68d0c9` (measured from the project's own clone). Its exit
+  after loading a save crashed in two of four test runs, cause not yet known (`docs/a3_linker_pass3.md`, "Open
+  finding"). It is a test of the linker, not a build to play.
 
 ## 8. Files and where everything goes
 
