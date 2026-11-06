@@ -2017,20 +2017,31 @@ class Layout:
             elif b and all(x in (0xcc, 0) for x in b):
                 row.update(held_by='fill', fill_bytes=len(b))
             rows.append(row)
-        for f in fill_recs:                 # (rule a: a changed function's EH extent, held by fill)
+        for f in fill_recs:                 # (rule a: a changed function's EH extent, held by fill; rule 3: an item's)
             a, size = int(f['address'], 16), f['size']
             b = self.image_bytes(n, a, size)
             code = f['kind'].startswith('code')
             g = next(((va, ln) for va, ln, name in self.groups if name == f['key']), None)
-            rows.append(dict(address=f['address'], size=size, names=['the EH of a changed function (%s)' % f['kind']],
-                             key=f['key'], key_in_the_map=[hx(g[0]), g[1]] if g else None,
-                             held_by='fill' if b and all(x == (0xcc if code else 0) for x in b) else 'NOT fill',
-                             fill_bytes=len(b)))
-        for d in data_recs:                 # (rule b: a changed data item, placed at its address, not verified)
+            rows.append(dict(address=f['address'], size=size, names=['%s (%s)' % (
+                f.get('what', 'the EH of a changed function'), f['kind'])],
+                key=f['key'], key_in_the_map=[hx(g[0]), g[1]] if g else None,
+                held_by='fill' if b and all(x == (0xcc if code else 0) for x in b) else 'NOT fill',
+                fill_bytes=len(b)))
+        for d in data_recs:                 # (rules b and 3: a changed data item, placed at its address, not verified)
             a, size = int(d['address'], 16), d['bytes']
+            if d.get('rule') == 'larger':   # (rule 3, A3 pass 3: a new piece; its original extent is a fill row)
+                at = sorted(va for va, objn, st in self.by_name.get(d.get('name') or d['symbol'], ()) if va != a)
+                rows.append(dict(address=d['address'], size=d.get('original_extent'), names=[d['symbol']],
+                                 key=d.get('key'), held_by='fill: the item, %d bytes (%d in the plain object), moved to '
+                                 '%s (%s)' % (size, d.get('plain_bytes', 0), hx(at[0]) if at else None,
+                                              self.section_of(n, at[0]) if at else None),
+                                 moved_to=hx(at[0]) if at else None))
+                continue
             nb, ob = self.image_bytes(n, a, size), self.image_bytes(o, a, size)
             rows.append(dict(address=d['address'], size=size, names=[d['symbol']], key=d.get('key'),
-                             held_by='the changed item itself, at its address (%s)' % d.get('rule', 'same size'),
+                             held_by='the changed item itself, at its address (%s%s)' % (
+                                 d.get('rule', 'same size'), ', %d of the original\'s %d bytes, the rest fill' % (
+                                     size, d['original_extent']) if d.get('fill') else ''),
                              bytes_differing_from_the_original=sum(1 for x, y in zip(nb, ob) if x != y)))
         out['changed_extents'] = rows
         # 3. the appended pieces
