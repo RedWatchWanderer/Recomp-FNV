@@ -90,25 +90,49 @@ classes), row 3 = the A3 function, row 4 = questions 3 and 4 (the counts), row 5
 | 2.17 summary line 5: "Actor 0x1B1..0x1B3 as jipActorFlags1..3" | refuted | JIP `GameObjects.h:658-661`, `internal/hooks.h:1086, :1108, :1243, :1301, :1340`; SO `GameObjects.h:629-631`; Anh `GameObjects.h:728-730` | The flags are at Actor+0x105..+0x107. JIP's inline assembly tests `byte ptr [eax+0x105]`. |
 | 2.18 field counts per class, and the answer's other classes (processes, magic, script, weapon, menus) | not checked | | These lie outside the brief's eight classes. MagicCaster's slot order is checked in row 6. |
 
-## Row 3: the plugin hooks inside the A3 function (`OnActorValueStageChange`, 0x8C5350, 690 bytes, last byte 0x8C5601)
+## Row 3: the plugin hooks inside the A3 function (0x8C5350, 690 bytes, last byte 0x8C5601)
+
+The decomp names the function `OnActorValueStageChange`. It is `Actor::HandleRadiationValueChange`, the RadiationRads
+callback (row 3.9).
 
 | row | verdict | evidence | excerpt or note |
 |---|---|---|---|
 | 3.1 no plugin names 0x8C5350 itself | verified | `range_scan.py` over the nine clones | No literal 0x8C5350 appears anywhere. |
 | 3.2 the patches are "JIP LN's", in `UIMessageDurationFix::uiDefaultTimes[]`, at 0x8C54E3..0x8C5D4D inside this function | partly | JG `JG/internal/JIP/JIPFixes.cpp:476-680` (the list at :621-636) | The list and its lines are right. But the code is JohnnyGuitar's own "JIP LN fixes", the namespace is `NotifyDurationFix`, and only 4 of the 16 addresses are inside the function (3.4). |
 | 3.3 what each write does | verified | `JIPFixes.cpp:673-677`; `JIPUtils.hpp:11-13` | `SafeWrite32(uiAddress + 2, uiJIPMessageDurationAddr)`: the 4-byte memory operand two bytes into the instruction is pointed at JIP LN's float at its base + 0x6A1B4 (JIP's `s_msgDisplayTime`). The same function also writes the original 7 bytes back at 0x70535C, undoing JIP's own hook (3.7). |
-| 3.4 which addresses lie in the function | verified | `tools/out/ghidra_functions.json` and `fnv_decomp/build/units.json` (main checkout); decomp `src/fallout/ai/actor_magic.cpp:6143-6190` | Inside 0x8C5350..0x8C5601: 0x8C54E3 (+0x193), 0x8C5523 (+0x1D3), 0x8C557F (+0x22F), 0x8C55BF (+0x26F), which are the four `QueueUIMessage(buffer, 0, icon, 0, 2.0f, false)` calls. The other 12 are the same four sites (+0x161, +0x1A1, +0x1FD, +0x23D) in 0x8C5610, 0x8C5890 and 0x8C5B10, 640 bytes each, in the same unit. The instruction form is inferred from the decomp, not read from the image. |
+| 3.4 which addresses lie in the function | verified | `tools/out/ghidra_functions.json` and `fnv_decomp/build/units.json` (main checkout); decomp `src/fallout/ai/actor_magic.cpp:6143-6190` | Inside 0x8C5350..0x8C5601: 0x8C54E3 (+0x193), 0x8C5523 (+0x1D3), 0x8C557F (+0x22F), 0x8C55BF (+0x26F), which are the four `QueueUIMessage(buffer, 0, icon, 0, 2.0f, false)` calls. The other 12 are the same four sites (+0x161, +0x1A1, +0x1FD, +0x23D) in 0x8C5610, 0x8C5890 and 0x8C5B10, 640 bytes each, in the same unit. The instruction form is read from the image in row 3.8. |
 | 3.5 when it runs | verified (addition) | `JG/internal/JG/JohnnyMessageHandler.cpp:41-44`; `JG/internal/JG/JohnnyPatches.cpp:44, :169`; `JG/internal/JIP/JIPUtils.cpp:61-100` | At PostPostLoad, if `bJIPFixes` is set (default 1) and JIP LN is the build JG expects: `jip_nvse.dll` is loaded and reports version 5730, and the file `Data\NVSE\Plugins\jip_nvse.dll` has size 502,272 and JG's CRC. Otherwise every JIP fix stays off. |
 | 3.6 no other plugin hooks anything between 0x8C5350 and 0x8C5602 | verified | `range_scan.py`, all nine clones, 0x8C5350..0x8C5DFF | Only the 16 JG addresses appear. |
 | 3.7 JIP LN's own mechanism | verified (addition) | JIP `internal/patches_game.h:3952-3965, :5151`; `functions_ln/ln_fn_utility.h:403-416` | `WriteRelJump(0x70535C, QueueUIMessageHook)` inside 0x7052F0 (`QueueUIMessage`). The hook substitutes `s_msgDisplayTime` when the caller's return address is at or below 0x96A262 (`cmp dword ptr [ebp+4], 0x96A262`). Scripts set the value with `SetDefaultMessageTime`. |
+| 3.8 the instruction form at the sites (asked at G1) | verified (addition) | the owner's plain image, read with `site_form.py`; instruction boundaries from `tools/x86_len.py`, decoding each function from its entry (199 instructions in 0x8C5350, 184 in 0x8C5B10) | Each of the four sites starts a 6-byte `fld dword ptr [0x010162C0]` (the float 2.0 in `.rdata`), followed by `fstp dword ptr [esp]`, which passes the duration to `QueueUIMessage`. The 4-byte operand sits at site+2, where JG writes. The four sites of the sibling 0x8C5B10 have the same form. Only mnemonics and addresses were taken from the image. |
+| 3.9 what the function is | verified (addition) | decomp `src/fallout_shared/actorvalue.cpp:110-111, :125-129`; `fnv_decomp/build/units.json` (actorvalue.cpp's symbols map `Actor::HandleRadiationValueChange` to 0x8c5350); `src/fallout_shared/bgsradiation.cpp:27-49` | 0x8C5350 is the change callback of the **RadiationRads** actor value. The Hardcore needs are its siblings: Dehydration 0x8C5610, Hunger 0x8C5890, SleepDeprevation 0x8C5B10. The stage comes from `BGSRadiationStage::GetStageForLevel` (0x592220), which scans the radiation-stage records loaded from the game data, so the thresholds are data, not code. `docs/findings.md` §1 and `CLAUDE.md` call 0x8C5350 the Hardcore-needs pattern. |
 
-What follows for A3's first change, a `Warning()` in this function (an inference from rows 3.3 to 3.7):
-- **xNVSE alone, or JIP LN alone:** nothing inside the function is patched. JIP's rule keeps working as long as the
-  calls return below 0x96A262; a copy of the function moved above that address would quietly lose JIP's duration
-  override (a change in behaviour, not a crash).
-- **JohnnyGuitar with JIP LN 57.30 and default settings:** JG writes four bytes each at 0x8C54E5, 0x8C5525,
-  0x8C5581 and 0x8C55C1, without checking what is there. If the edit moves any of the four duration loads, those writes
-  land inside other instructions of the edited function.
+### The test matrix for the A3 brief
+
+The function runs for the player only, whenever the player's RadiationRads changes (`actor_magic.cpp:6144-6190`). It
+acts only when the value crosses a radiation-stage threshold, in either direction: then it removes the old stage's
+spell, casts the new one and queues the four messages. That needs no Hardcore mode. In play, such a change comes from:
+- gaining rads (a radiation zone, irradiated food or water) or losing them (RadAway);
+- changing the actor value from the console (`RadiationRads` is its registered name; that console line was not tested
+  here).
+
+The value has to cross the first threshold. The thresholds are in the game's radiation-stage records, which were not
+read here.
+
+1. **Plugin-free** (the relink alone, or with xNVSE and no plugins): the function is untouched. A stage change runs the
+   edited code: the `Warning()`, the spell swap and the four messages.
+2. **xNVSE + JIP LN 57.30:** still untouched. JIP's hook in `QueueUIMessage` gives the four messages its duration as
+   long as the calls return at or below 0x96A262.
+3. **xNVSE + JIP LN 57.30 + JohnnyGuitar with `bJIPFixes=1`** (the default). For JG's check to pass, `jip_nvse.dll`
+   must sit both in the executable's `Data\NVSE\Plugins\` and in the current folder's (row 3.5, and the baseline
+   section's point 2).
+   - At PostPostLoad, JG writes four bytes each at 0x8C54E5, 0x8C5525, 0x8C5581 and 0x8C55C1, without checking what is
+     there.
+   - Once `Warning()` moves the four duration loads, those writes land on shifted bytes of the edited function.
+   - Expect the failure at the first radiation-stage change after loading: the code is corrupted at load, but it runs
+     only then.
+   - The three Hardcore-needs siblings get the same writes at their own sites, which stay correct while those
+     functions do not move.
 
 ## Row 4: the counts (questions 3 and 4)
 
@@ -183,7 +207,7 @@ Our own split, pattern B:
 
 | row | verdict | evidence | excerpt or note |
 |---|---|---|---|
-| 6.1 0x008C5350: no plugin name | verified | row 3.1 | The recipe calls it `OnActorValueStageChange` (`fallout/ai/actor_magic.cpp`, 690 bytes). |
+| 6.1 0x008C5350: no plugin name | verified | row 3.1 | The recipe's unit `fallout/ai/actor_magic.cpp` calls it `OnActorValueStageChange` (690 bytes). `actorvalue.cpp`'s symbols call it `Actor::HandleRadiationValueChange` (row 3.9). |
 | 6.2 0x006490B0 is in no repository | verified | grep of the nine clones | The recipe calls it `CalcEffectCost` (`fallout_shared/magic/magicformulas.cpp`, 199 bytes). |
 | 6.3 JG's `EffectItem::GetCost` is 0x403F80 | verified | JG `JG/internal/Game/Bethesda/EffectItem.cpp:111-116` | The GECK's is 0x66D460. The recipe calls 0x403F80 `GetModifiedCost` (`fallout_shared/magic/effectitem.cpp`). |
 | 6.4 0x005E58F0: `ApplyPerkModifiers` (JIP, ShowOff), `BGSEntryPoint::HandleEntryPoint` (JG), `kAddr_ApplyPerkModifiers` (kNVSE `game_types.cpp:252`) | partly | JIP `internal/base_defs.h:354`, `internal/jip_core.h:100-111`; JG `BGSEntryPoint.inl:5-9`; SO `SHOWOFF-NVSE/internal/jip_nvse.h:22`, `StewieMagic.cpp:5` | JIP, JG and ShowOff verified. kNVSE refuted: no literal 0x5E58F0 in the clone. JIP's `patches_game.h` uses the macro at :1040, :1092 and :4040, not :2364 and :4925. The decomp has two `@fnv 0x005e58f0` definitions: `ApplyPerkModifiers` (`fallout/interface/fovatseffectmanager.cpp:32`, the recipe's) and `EntryPointFunctionDispatcher::ExecuteEntryPoint` (`fallout_shared/bgsentrypoint.cpp:19`, the name `docs/findings.md` uses). |
@@ -200,12 +224,12 @@ Our own split, pattern B:
 
 | verdict | rows |
 |---|---|
-| verified | 57 (7 of them additions; 1.10 with a nuance, 4.10 guarded) |
+| verified | 59 (9 of them additions; 1.10 with a nuance, 4.10 guarded) |
 | partly | 13 |
 | refuted | 7 |
 | not found | 1 |
 | not checked | 1 |
-| total | 79 |
+| total | 81 |
 
 Refuted:
 - 2.12 JG's offset asserts.
@@ -219,18 +243,28 @@ Refuted:
 
 ## What the baseline NVSE run needs
 
-1. **The files.** The owner supplies xNVSE's release files: `nvse_loader.exe`, `nvse_1_4.dll` and
-   `nvse_steam_loader.dll`. Nothing of them enters the repository.
-2. **Where they go.** The run's current folder, which is the game folder (the probe's working folder; the game reads
-   `Data\` from it). The loader takes everything from its current folder (rows 1.6 and 1.7).
+1. **The files, and what is there today.** The owner supplies xNVSE's release files: `nvse_loader.exe`, `nvse_1_4.dll`
+   and `nvse_steam_loader.dll`. Nothing of them enters the repository. NVSE is not installed in the game folder today:
+   a read-only listing of `E:\SteamLibrary\steamapps\common\Fallout New Vegas` on 2026-11-06 found none of the three
+   files and no `Data\NVSE` folder. So there are no plugins, and no versions to report.
+2. **The folder split, by design** (rows 1.6 and 1.7):
+   - **The executable's folder.** With `-altexe C:\fnv-toolchain\link\FalloutNV_relink.exe`, `nvse_1_4.dll` takes
+     `Data\NVSE\Plugins\` and `nvse_config.ini` from the executable's folder. Any plugin under test must therefore be
+     copied to `C:\fnv-toolchain\link\Data\NVSE\Plugins\`. JG's and NVTF's own INI files come from there too
+     (`JG/internal/JG/JohnnyPatches.cpp:163-169`; `nvtf/internal/INIUtils.cpp:9-22`).
+   - **The current folder.** `nvse_1_4.dll`, `nvse_steam_loader.dll` and the three logs belong to the current folder:
+     the game folder, where the probe sets the working directory and `SteamAppId=22380` itself.
+   - **Two things also follow the current folder.** Preload plugins (those exporting `NVSEPlugin_Preload`, such as
+     NVTF) come from `<game folder>\Data\NVSE\Plugins\`. And JohnnyGuitar's JIP LN check opens
+     `Data\NVSE\Plugins\jip_nvse.dll` relative to the current folder (`JG/internal/JIP/JIPUtils.cpp:80-84`): if the
+     file is missing there, JG logs "Failed to find JIP LN!" and its JIP fixes stay off.
 3. **The command.** From the game folder: `nvse_loader.exe -altexe C:\fnv-toolchain\link\FalloutNV_relink.exe`.
    Add `-waitforclose` so that the loader lives until the game exits. Alternatively the probe can do the loader's two
    steps itself (start suspended, `CreateRemoteThread(LoadLibraryA, "<game folder>\nvse_steam_loader.dll")`, resume)
    and stay the game's parent. Which of the two is the manager's call.
 4. **The environment.** `SteamAppId=22380` must be in the loader's environment. The loader sets Steam variables only
    for a `.bind` executable, and the game inherits the loader's environment (row 1.11).
-5. **No plugins.** The regular plugin folder would be `C:\fnv-toolchain\link\Data\NVSE\Plugins\` (the executable's
-   folder) and the preload folder `<game folder>\Data\NVSE\Plugins\`. With both absent the run is plugin-free.
+5. **No plugins.** With neither plugin folder present (point 2), the run is plugin-free.
 6. **New files in the game folder.** `nvse_loader.log`, `nvse_steam_loader.log` and `nvse.log` (row 1.8). The probe's
    guard of the game folder should expect them.
 7. **`nvse_loader.log`** should show `version = 000100040000020D`, `normal exe`, `hook call addr = 00ECC46B`,
@@ -298,10 +332,13 @@ The plugins were read, never run. The full tables, the sources and their commits
   messages (:230-302) pass engine pointers, and the Data interface hands out NVSE's internals. NVSE itself relocates
   the engine's command table by rewriting 19 instruction operands (`nvse/nvse/CommandTable.cpp:70-124, :416-418`), so
   keeping the interface on a changed engine means porting `nvse_1_4.dll`.
-- **The A3 function, 0x8C5350.** No plugin names it or hooks its entry. JohnnyGuitar, with JIP LN 57.30 and default
-  settings, overwrites the duration operand of its four `QueueUIMessage(..., 2.0f, ...)` calls at +0x195, +0x1D5,
-  +0x231 and +0x271 (`JG/internal/JIP/JIPFixes.cpp:476-680`). JIP LN alone changes the duration inside
-  `QueueUIMessage` (0x7052F0) for callers returning at or below 0x96A262 (`internal/patches_game.h:3952-3965, :5151`).
+- **The A3 function, 0x8C5350**, is `Actor::HandleRadiationValueChange`, the RadiationRads callback
+  (`fnv_decomp/src/fallout_shared/actorvalue.cpp:110-111`). The Hardcore needs are its siblings, 0x8C5610, 0x8C5890
+  and 0x8C5B10. No plugin names it or hooks its entry. JohnnyGuitar, with JIP LN 57.30 and default settings,
+  overwrites the operand of the four 6-byte `fld dword ptr [0x010162C0]` (2.0) duration loads of its
+  `QueueUIMessage` calls, at +0x195, +0x1D5, +0x231 and +0x271 (the form read from the plain image;
+  `JG/internal/JIP/JIPFixes.cpp:476-680`). JIP LN alone changes the duration inside `QueueUIMessage` (0x7052F0) for
+  callers returning at or below 0x96A262 (`internal/patches_game.h:3952-3965, :5151`).
 - **Names that differ from the decomp's.** 0x7052F0 is `QueueUIMessage` to every plugin; the recipe calls it
   `DispatchMessageToSink` (`bgssaveloadmanager.cpp`). MagicCaster slot 4, the decomp's `CastSpellAtTarget`
   (0x8157A0), casts only a disease, and only with a target (JG `TransferDisease`). Slot 3, `CastMagicItem` (0x815740),
