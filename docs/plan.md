@@ -237,12 +237,20 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       every plugin's size assert on the class fails (expected: `docs/findings.md` section 15). The first rule is
       already visible: one declaration per class instead of a private copy per unit (header unification, a
       byte-preserving refactor upstream can accept) would make every later layout change cheap.
-      What it inherits from the linker's second pass (2026-11-06, `docs/a3_linker_pass2.md`, "What the second
-      change inherits now"): append and hold, rules a to d (a changed function's EH pieces, a changed data item of
-      the original's size, the standalone survey, the hold report), proved by launches 134 to 139. Still to build
-      before it: the new image section after `CONST` (hundreds of changed copies will not fit `.text`'s 2,677 bytes
-      of slack: the link refuses, by design), a changed function's `$SG` literals bound by bytes in units without
-      string pooling, a changed data item of another size.
+      What it inherits from the linker's second pass (2026-11-06, `docs/a3_linker_pass2.md`): append and hold,
+      rules a to d (a changed function's EH pieces, a changed data item of the original's size, the standalone
+      survey, the hold report), proved by launches 134 to 139. From the third pass (2026-11-06,
+      `docs/a3_linker_pass3.md`, "What the second change inherits now"): the new image sections `.fnvx` and
+      `.fnvd` after `CONST` with the order object (`--appended-section auto|always|never`), rule 1 (a changed
+      function's `$SG` literals bound by their bytes), rule b on the plain object (`--plain-objs`), rule 3 (a data
+      item of another size), rule a with try blocks, the hold report's new rows and the probe's chains in any
+      executable section, proved by launches 140 to 150 on the synthetic build 1c. Still to build before it:
+      `.fnvr`, a read-only section for new read-only data past `.rdata`'s 4,020 bytes (hundreds of changed
+      functions' EH tables and literals will not fit: the link refuses, by design). Unmeasured: rule 3 on writable
+      and uninitialised items, an exception unwinding through a copy's try blocks in `.fnvx`. Open finding: 1c's
+      exit after a load crashed in 2 of 4 undebugged runs (launches 142 and 143), cause unknown, no edit or section
+      implicated or cleared; every load test of a modified build runs at least twice, with WER's logging on if the
+      owner allows it.
 - [ ] Add a debug build configuration (`/Od /Zi`) — the first time this engine has ever had one.
 
 ## Track B — spellcasting & spellcrafting
