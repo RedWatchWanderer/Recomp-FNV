@@ -7204,11 +7204,12 @@ def alignment_references(new, old, mapfile, changed=()):
         return struct.unpack_from('<I', img.data, img.off(va - img.base))[0]
 
     def relink_site(s):
+        """(the site in the relink, or None inside a changed function; whether a key was found for it)"""
         i = bisect.bisect_right(starts, s) - 1
         if i >= 0 and keys[i][0] <= s < keys[i][0] + keys[i][2]:
-            return None if keys[i][0] in changed else keys[i][1] + s - keys[i][0]
-        return s
-    sse, bad, moved, in_changed = 0, [], 0, 0
+            return (None if keys[i][0] in changed else keys[i][1] + s - keys[i][0]), True
+        return s, False
+    sse, bad, moved, in_changed, through_key = 0, [], 0, 0, 0
     for s in base_relocations(old):
         if not lo + 6 <= s < hi:
             continue
@@ -7226,12 +7227,13 @@ def alignment_references(new, old, mapfile, changed=()):
             t0 = u32(old, s)
             if t0 % 16:
                 continue
-            s1 = relink_site(s)
+            s1, found = relink_site(s)
             if s1 is None:
                 in_changed += 1
                 break
             sse += 1
             moved += s1 != s
+            through_key += found
             t1 = u32(new, s1)
             if t1 % 16:
                 bad.append('0x%08x: the original 0x%08x, the relink 0x%08x' % (s, t0, t1))
@@ -7254,6 +7256,7 @@ def alignment_references(new, old, mapfile, changed=()):
                 off16.append('%s%s at 0x%08x' % (m.group(4), m.group(5), r))
     return dict(ok=not bad and not off16, sse_operands=sse, sse_misaligned=len(bad), sse_examples=bad[:8],
                 sse_sites_off_their_original_address=moved, sse_sites_in_a_changed_function=in_changed,
+                sse_sites_found_through_a_key=through_key,
                 keyed_pieces=sum(keyed.values()), at_the_original_address=sum(at.values()),
                 keyed_pieces_by_section=dict(keyed), at_the_original_address_by_section=dict(at),
                 off_the_original_modulo_16=len(off16), off16_examples=off16[:8])
