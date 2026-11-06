@@ -93,9 +93,12 @@ SYM_LINE = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+(\S+)\s+([0-9a-f]{8})\
 ADDRESS_SUFFIX = re.compile(r'^(.*?\$[A-Za-z]*?)([0-9a-f]{8})$')     # .text$fnv00401460, .rdata$G00fdf1bc
 # A modified build's new pieces, keyed after every original piece of their group (docs/milestone3_plan.md, "The rule for
 # a modified build", rule 5; tools/link.py): .text$~<n> (code), .text$~r<n> (a runtime member's code the inventory does
-# not place), .xdata$x~<n> and .idata$~<n> (read-only), .data$G~<n> and .bss$G~<n> (writable). Appended pieces, with no
-# original address: not unkeyed contributions (which sort before every key and move them all)
-APPENDED_KEY = re.compile(r'^(\.text\$~r?|\.xdata\$x~|\.idata\$~|\.data\$G~|\.bss\$G~)(\d+)$')
+# not place), .xdata$x~<n> and .idata$~<n> (read-only), .data$G~<n> and .bss$G~<n> (writable), and since A3 pass 3 the
+# new image sections' .fnvx$~<n> and .fnvx$~r<n> (code past .text's slack) and .fnvd$~<n> (new initialised writable
+# data). Appended pieces, with no original address: not unkeyed contributions (which sort before every key)
+APPENDED_KEY = re.compile(r'^(\.text\$~r?|\.fnvx\$~r?|\.xdata\$x~|\.idata\$~|\.data\$G~|\.bss\$G~|\.fnvd\$~)(\d+)$')
+# A3 pass 3: the image sections a modified build may add after CONST, which the original lacks (tools/link.py)
+NEW_SECTIONS = ('.fnvx', '.fnvd')
 # The CRT's `call WinMain`, whose rel32 xNVSE's steam loader rewrites without checking the opcode (docs/findings.md,
 # section 15): a build that moves it cannot be loaded by NVSE. The hold report reads its 5 bytes in both images
 NVSE_WINMAIN_CALL = 0x00ecc46b
@@ -2054,6 +2057,28 @@ class Layout:
                              raw_size=[so['rawsize'], sn['rawsize'] if sn else None],
                              raw_pointer=[hx(so['rawptr']), hx(sn['rawptr']) if sn else None],
                              characteristics=[hx(so['characteristics']), hx(sn['characteristics']) if sn else None]))
+        # (A3 pass 3: the sections the original lacks, after CONST, and what they moved: .rsrc and .reloc by whole pages,
+        # which nothing addresses by number, found through RESOURCE and BASERELOC; every other section where it was)
+        names = {so['name'] for so in o.sections}
+        for sn in n.sections:
+            if sn['name'] not in names:
+                secs.append(dict(name=sn['name'], va=[None, hx(n.base + sn['rva'])], virtual_size=[None, sn['vsize']],
+                                 raw_size=[None, sn['rawsize']], raw_pointer=[None, hx(sn['rawptr'])],
+                                 characteristics=[None, hx(sn['characteristics'])], new=True))
+        moved_secs = {}
+        for s in secs:
+            if s.get('new') or not s['va'][1]:
+                continue
+            d = int(s['va'][1], 16) - int(s['va'][0], 16)
+            if d:
+                moved_secs[s['name']] = dict(bytes=d, pages=d / 0x1000)
+        new_names = [sn['name'] for sn in n.sections if sn['name'] not in names]
+        out['new_sections'] = dict(
+            names=new_names, number_of_sections=[o.file_header['sections'], n.file_header['sections']],
+            size_of_code=[o.optional_header['size_of_code'], n.optional_header['size_of_code']],
+            moved_sections=moved_secs, appended_section=rec.get('appended_section'),
+            only_rsrc_and_reloc_moved=set(moved_secs) <= {'.rsrc', '.reloc', '.bind'} and all(
+                float(v['pages']).is_integer() for v in moved_secs.values()))
         entry = int(n.optional_header['entry_point'], 16)
         crt = next((int(it['start'], 16) for it in self.scope['items'] if '_WinMainCRTStartup' in it.get('names', [])),
                    None)
@@ -2390,6 +2415,16 @@ def summary(r):
         lines.append('  ... raw size and raw pointer [original]: %s' % '; '.join(
             '%s %s %s [%s %s]' % (s['name'], s['raw_size'][1], s['raw_pointer'][1], s['raw_size'][0], s['raw_pointer'][0])
             for s in hd['sections']))
+        ns = hd.get('new_sections')
+        if ns:
+            ap = ns.get('appended_section') or {}
+            lines.append('  new sections (A3 pass 3): %s; NumberOfSections %s [%s]; SizeOfCode %s [%s]; sections moved: '
+                         '%s (%s); the appended code in %s (%s; --appended-section %s)' % (
+                             ns['names'] or 'none', ns['number_of_sections'][1], ns['number_of_sections'][0],
+                             ns['size_of_code'][1], ns['size_of_code'][0],
+                             {k: '%+d (%g pages)' % (v['bytes'], v['pages']) for k, v in ns['moved_sections'].items()}
+                             or 'none', 'only .rsrc and .reloc, by whole pages' if ns['only_rsrc_and_reloc_moved']
+                             else 'MORE THAN .rsrc AND .reloc', ap.get('code_in'), ap.get('why'), ap.get('option')))
         ep, nv = hd['entry_point'], hd['nvse_winmain_call']
         lines.append('  entry point %s %s (the original\'s CRT entry %s: %s); the call NVSE\'s loader rewrites, %s: %s '
                      '[%s] %s' % (ep['relink'], ep['names'][:1], ep['the_original_crt_entry'],
