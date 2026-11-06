@@ -2200,9 +2200,11 @@ class Linker:
     # -- where sections are in the original ---------------------------------------------------------------------------
     def place_sections(self):
         """Each section piece whose original address is known: listed functions, placed data, and what their
-        relocations reach in the same object (EH tables, funclets, throw infos), checked byte for byte."""
+        relocations reach in the same object (EH tables, funclets, throw infos), checked byte for byte. A listed
+        function whose bytes are not the original's (a modified build's changed function) is placed, not verified."""
         prog, sv = self.prog, self.sv
         stats = collections.Counter()
+        self.changed_functions = []     # (a modified build) listed functions whose bytes are not the original's
         self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
         self.data_starts = {p[0] for p in sv.data_placements()}
         self.data_cut = collections.defaultdict(list)     # (oid, section) -> [(from, to)] past the original item
@@ -2218,8 +2220,21 @@ class Linker:
             work = []
             for name, (a, size) in obj.listed.items():
                 for d in coff.by_name.get(name, []):
-                    if d.section > 0:
-                        work.append((d.section, d.value, d.value + size, a, True))
+                    if d.section <= 0:
+                        continue
+                    if self.changed_function(coff.sections[d.section], d.value, size, a):
+                        # (the rule for a modified build, 4: a changed function is still an owner, keyed at its
+                        # original address, but its place is not verified. Past its first changed byte the original's
+                        # bytes at the same offsets are other instructions: their pointers would bind its relocations
+                        # to other targets, and plan_fields would write the original's fields into its code (A3's
+                        # change 1: 18 writes and 14 targets at no address). Its relocations bind by name, as code at
+                        # no verified place does, and no piece is placed by following its pointers)
+                        obj.places[d.section].append((d.value, d.value + size, a, False))
+                        self.changed_functions.append(dict(object=obj.rel, address=hx(a), symbol=name, recipe_size=size,
+                                                           section_bytes=len(coff.sections[d.section].data)))
+                        stats["listed functions whose bytes are not the original's (changed): placed, not verified"] += 1
+                        continue
+                    work.append((d.section, d.value, d.value + size, a, True))
             for s in coff.symbols.values():
                 if s.section <= 0 or s.storage not in (2, 3) or s.name == coff.sections[s.section].name:
                     continue
@@ -2392,6 +2407,16 @@ class Linker:
             stats['owned by an object\'s complete copy' if whole else 'owned by the original\'s copy'] += 1
         stats['of them with RTTI (a locator at slot -1)'] = len(rtti & set(self.vft_owner))
         return stats
+
+    def changed_function(self, sec, start, size, a):
+        """True for a modified build's changed function: a listed function whose bytes are not the original's over the
+        recipe's extent, outside its relocated fields (piece_matches), or whose section runs past the recipe's size with
+        bytes that are not the original's fill there (plan_keys' test). None in the unmodified build: 68,667 of 68,667
+        listed functions are the original's."""
+        if start + size > len(sec.data) or not self.piece_matches(sec, start, start + size, a):
+            return True
+        n = len(sec.data)
+        return start == 0 and n > size and bytes(sec.data[size:]) != self.prog.read(a + size, n - size)
 
     def piece_matches(self, sec, start, end, a):
         if end <= start or end - start > 1 << 20:
@@ -7482,6 +7507,7 @@ def main():
     if level >= 2:
         result['placement'] = dict(L.place_sections())
         L.log('placement: %s [%.0fs]' % (result['placement'], time.time() - L.t0))
+        result['placement']['changed functions'] = L.changed_functions     # (a modified build's; none in the plain)
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
