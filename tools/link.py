@@ -802,9 +802,10 @@ class Linker:
         self.t0 = time.time()
         self.sv = sv = Survey(args.objs, args.image, args.msvc_root, log=log)
         self.prog, self.units = sv.prog, sv.units
-        self.rows = sv.classify()
         self.stats = collections.OrderedDict()
         objs = [Obj(oid, e, args.objs, self.units[e['unit']]) for oid, e in enumerate(sv.manifest)]
+        self.survey_changed = self.unsurvey_changed_functions(sv, objs)
+        self.rows = sv.classify()
         if self.level == 0:     # tools/link_check.py's configuration: one object per source
             keep = {e['object'] for e in link_objects(sv.manifest, self.units)}
             objs = [o for o in objs if o.rel in keep]
@@ -2407,6 +2408,38 @@ class Linker:
             stats['owned by an object\'s complete copy' if whole else 'owned by the original\'s copy'] += 1
         stats['of them with RTTI (a locator at slot -1)'] = len(rtti & set(self.vft_owner))
         return stats
+
+    def unsurvey_changed_functions(self, sv, objs):
+        """The rule for a modified build, 4, for the A1.4 survey: it asks of every DIR32 reference a listed function
+        makes to an undefined name whether the original relocates that site, reading the function's offsets as the
+        original's, and a name that no relocated site references is a constant, an absolute symbol (Survey, its sites
+        and classify). A changed function's offsets past its first changed byte are not the original's, so its
+        references are evidence of nothing: they are taken out of the count before the classification, as the survey
+        made it (A3's change 1: the four Settings only the changed function names would have become absolute symbols,
+        their references without a base relocation). Returns the counts taken out; none in the unmodified build."""
+        out = collections.Counter()
+        for obj in objs:
+            for fn in obj.unit['functions']:
+                cands = [s for s in obj.coff.by_name.get(fn['symbol'], []) if s.section > 0]
+                if len(cands) != 1:
+                    continue
+                s, a = cands[0], int(fn['address'], 16)
+                sec = obj.coff.sections[s.section]
+                if not self.changed_function(sec, s.value, fn['size'], a):
+                    continue
+                out['changed functions'] += 1
+                for off, si, typ in sec.relocs:
+                    t = obj.coff.symbols[si]
+                    if not s.value <= off < s.value + fn['size'] or t.storage != 2 or t.section != 0:
+                        continue
+                    if typ == REL32:
+                        sv.sites[t.name][2] -= 1
+                    elif typ == DIR32:
+                        sv.sites[t.name][0 if a - s.value + off in self.prog.site_set else 1] -= 1
+                    else:
+                        continue
+                    out['references taken out of the survey\'s count'] += 1
+        return dict(out)
 
     def changed_function(self, sec, start, size, a):
         """True for a modified build's changed function: a listed function whose bytes are not the original's over the
@@ -7541,6 +7574,7 @@ def main():
         result['placement'] = dict(L.place_sections())
         L.log('placement: %s [%.0fs]' % (result['placement'], time.time() - L.t0))
         result['placement']['changed functions'] = L.changed_functions     # (a modified build's; none in the plain)
+        result['placement']['changed functions: the survey'] = L.survey_changed
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
