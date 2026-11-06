@@ -1,0 +1,48 @@
+From 5f6c6e728eecf6338039fc3876eb161fc0fe241c Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Fri, 6 Nov 2026 13:22:13 -0400
+Subject: [PATCH 4/7] A3 change 1c: a changed function with try blocks
+ (0x00abca90) and new initialised writable data
+
+fnv-spellcraft's synthetic build 1c (Track A, A3 linker pass 3): Vector3Storage's insert (@fnv
+0x00abca90, VC9's vector<Vec3>::_Insert_n, two try/catch(...) blocks, four unwind states), which
+FaceGen's TRI loader (0x00ab5ec0) reaches through vertices.resize on every .tri load, so it runs
+from the new copy whenever a head loads. The edit counts the calls in a new initialised writable
+variable of its own, a selectany COMDAT (0x00100000 at link time): a new piece of initialised
+writable data, which append and hold had no place for before pass 3. No message (it runs once per
+FaceGen .tri file). The unit is compiled without string pooling, so the edit renumbers the unit's
+later $SG statics: the matcher reports 91 of 99 functions (99 of 99 before), the changed one and 7
+that differ by the literals' names only.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/staging/blk_00aa0000_od_ob1_variant.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/staging/blk_00aa0000_od_ob1_variant.cpp b/src/staging/blk_00aa0000_od_ob1_variant.cpp
+index fdfbea9..98fea05 100644
+--- a/src/staging/blk_00aa0000_od_ob1_variant.cpp
++++ b/src/staging/blk_00aa0000_od_ob1_variant.cpp
+@@ -11545,6 +11545,9 @@ void __thiscall S00abc120_cls::FUN_00abc120()
+     ((S00abc120_shell*)&DAT_011f6238)->FUN_00aa4060(p.m_v);
+ }
+ 
++// fnv-spellcraft A3 change 1c (patches/a3/0004): a counter of the calls of 0x00abca90's new copy, new initialised writable data
++extern __declspec(selectany) int g_fnvA3Change1cVec3Inserts = 0x00100000;
++
+ namespace fnv_00abca90 {
+ struct Vec3Item
+ {
+@@ -11745,6 +11748,7 @@ struct Vector3Storage
+ // @fnv 0x00abca90
+ void Vector3Storage::FUN_00abca90(int unused, Vec3Item* position, unsigned int count, const Vec3Item* value)
+ {
++    ++g_fnvA3Change1cVec3Inserts;
+     unsigned int _Capacity = first == 0 ? 0 : end - first;
+     if (count == 0)
+         ;
+-- 
+2.41.0.windows.1
+

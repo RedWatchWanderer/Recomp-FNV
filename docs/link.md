@@ -1157,6 +1157,82 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
     nothing moved. It boots, plays, saves and loads, both calls fire from their new copies, and the double reads 266.0
     at its address: launches 137 to 139 (`docs/a3_linker_pass2.md`, Part B, which also lists what the second change
     still lacks).
+15. **The new image sections, literals by bytes, data of another size** (plan item A3, pass 3:
+    `docs/a3_linker_pass3.md`; `--appended-section`, `plan_appended_section`, `key_flags`, the order object,
+    `next_new_key`, `bind_changed_literals`, `changed_item` and `place_changed_item` with `--plain-objs`, and
+    `tools/gen_code.py`'s fills by kind). Step 14 refused appended code past `.text`'s 2,677 bytes and every new
+    initialised writable item, so a build with hundreds of changed functions could not be linked. This step adds the
+    following.
+    - **Two image sections after `CONST`**, made only when a build keys a contribution into them. Both move only
+      `.rsrc` and `.reloc`, by whole pages, with the RESOURCE and BASERELOC directories that find them.
+      - **`.fnvx`** (INITIALIZED_DATA | EXECUTE | READ, 0x60000040) holds the appended code. It is executable but not
+        CNT_CODE, since link.exe lays every CNT_CODE section right after `.text`, which would move `.rdata` and every
+        data address.
+      - **`.fnvd`** (INITIALIZED_DATA | READ | WRITE, 0xC0000040) holds new initialised writable data.
+    - **Their order.** link.exe creates `.text`, `.rdata` and `.data` first, then every other image section in the
+      order the line first names it, with `.rsrc` and `.reloc` last (measured with synthetic objects). So a decomp
+      object naming `.fnvx` before `globals.obj` names `CONST` would put `.fnvx` before `.tls` and `CONST`, and move
+      them.
+      - The fix is **`order.obj`**, written in the out-dir and put first on the line when the new sections are used.
+        It names `.tls`, `CONST`, `.fnvx` and `.fnvd`, each with an empty contribution aligned 1.
+      - The order is then fixed, `.tls` and `CONST` keep their addresses and sizes, and an empty contribution alone
+        creates no section.
+    - **`--appended-section auto|always|never`.** Its code half applies under append only.
+      - `auto`, the default, keeps the appended code in `.text`'s slack while all of it fits (the section table stays
+        the plain relink's), and moves all of it to `.fnvx` when it does not, never half and half.
+      - Moving renames every key `.text$~<n>` to `.fnvx$~<n>` with the same numbers. In the object, CNT_CODE goes off
+        and INITIALIZED_DATA on. The holds stay in `.text`, and their jmp is a REL32 into `.fnvx`.
+      - `always` uses `.fnvx` whenever there is appended code.
+      - `never` keeps step 14's refusal.
+      - New initialised writable data goes to `.fnvd$~<n>` under both placements, which retires grow's `.data$G~<n>`
+        (that key moved `.bss`). It is refused under `never`.
+    - **Rule 1.** A changed function's reference to a `$SG` literal of its own object binds to the lowest original
+      address among the unit's literals with the same bytes, never by the map's name. A literal no original matches is
+      a new read-only piece.
+      - Before this rule, such a literal lost its piece, and the reference resolved to RVA 0. The RVA-0 gate refused
+        the image, under grow; under append another refusal came first.
+    - **Rule b's reference.** A named data item is a change of the build when its extent, bytes or relocations differ
+      from the same symbol (keyed by name and occurrence) in the plain object of the same unit (`--plain-objs`, default
+      `C:\fnv-toolchain\obj`: the same recipe without the patches). Differing from your image is not enough.
+      `plan_layout` leaves a changed item the object's.
+      - Step 14's test, the item's extent against your image's next known item, missed a 4-byte writable item, and
+        `plan_layout` took the item anyway.
+    - **Rule 3**, a changed item of another size.
+      - A smaller item is placed at its address, with zeros to the original's extent.
+      - A larger item becomes a new piece of its kind (`.idata$~`, `.fnvd$~` or `.bss$G~`), and its original extent is
+        held by fill under both policies. Every reference to that extent binds to the new place.
+    - **The hold report's new rows**:
+      - the sections the original lacks;
+      - `.rsrc` and `.reloc` moved by whole pages;
+      - NumberOfSections and SizeOfCode;
+      - where the appended code went;
+      - rule 3's moved items and fills.
+
+    The plain objects give 8dcc6278 under `auto`, `always`, `never` and grow. No order object is written, and every
+    generated object is the baseline's.
+
+    **The placement, measured** on the synthetic build 1c (`patches/a3/0004-...` to `0007-...`; `C:\fnv-pass3\c1` and
+    `c1b`; the whole-image checkpoint `ff6c5873...`, five fields `fb6178d3...`):
+    - **Where the new pieces went.** 4,467 bytes of appended code (four copies and three EH code pieces; 2,677 bytes
+      free in `.text`'s slack) are in `.fnvx` at 0x01274000 (VirtualSize 4,462). The new counter is in `.fnvd` at
+      0x01276000. Each hold is an `E9` to its copy.
+    - **Nothing else moved.** These keep their original addresses:
+      - the 75,874 code keys and the 16,225 data keys;
+      - every data symbol but the moved `kStr_Speaker`;
+      - the import directory, the IAT, the TLS directory and the entry point.
+
+      `.rsrc` and `.reloc` are 3 pages on. NumberOfSections is 9, and SizeOfCode is the plain relink's.
+    - **The rules, in the linked bytes**:
+      - rule 1: SaveGame's copy reaches its three literals at your image's addresses, and its new message at
+        0x011820c8;
+      - rule 3: `kStr_Speaker` is at 0x01182088, with zeros at 0x0107de34, and `kStr_Remapped` is at its address, with
+        fill;
+      - rule b: `s_iLastState` holds 5 at 0x011a081c.
+    - **The checkpoint covers the new sections**: one flipped bit in `.fnvx` or `.fnvd` changes both values.
+
+    It boots, plays, saves and loads, with every traced call coming from its copy in `.fnvx`: launches 140 to 150.
+    Its exit after a load crashed in 2 of 4 undebugged runs, cause unknown (`docs/a3_linker_pass3.md`, "Open
+    finding").
 
 ## Measured, step by step
 

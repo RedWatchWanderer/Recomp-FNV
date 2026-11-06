@@ -760,7 +760,7 @@ def call_chain(hproc, ctx, syms, text, n=24):
     chain = []
     for i in range(0, len(raw) - 3, 4):
         v = int.from_bytes(raw[i:i + 4], 'little')
-        if text[0] <= v < text[1]:
+        if any(lo <= v < hi for lo, hi in text):    # text: [(lo, hi)] of the image's executable sections
             chain.append(dict(stack='esp+0x%x' % i, address='0x%08x' % v, symbol=syms.name(v)))
             if len(chain) >= n:
                 break
@@ -791,7 +791,7 @@ def sample(hproc, pid, main_tid, syms, text, t):
 
 
 def snapshot(hproc, ctx, syms, text, dumps, chain=8):
-    """Registers, the first 12 stack dwords, what registers and arguments point at, the dumps, the call chain."""
+    """Registers, the first 32 stack dwords, what registers and arguments point at, the dumps, the call chain."""
     regs = {r: '0x%08x' % getattr(ctx, r) for r in REGISTERS}
     raw = read(hproc, ctx.Esp, 4 * 64)
     stack = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw) - 3, 4)]
@@ -810,7 +810,7 @@ def snapshot(hproc, ctx, syms, text, dumps, chain=8):
         raw = read(hproc, w, 16) if 0x10000 <= w < 0x80000000 else b''
         if raw:
             deref['esp+%x' % (4 * i)] = ['0x%08x' % int.from_bytes(raw[j:j + 4], 'little') for j in range(0, len(raw) - 3, 4)]
-    out = dict(eip=syms.name(ctx.Eip), registers=regs, stack=['0x%08x' % w for w in stack[:12]], pointed=pointed,
+    out = dict(eip=syms.name(ctx.Eip), registers=regs, stack=['0x%08x' % w for w in stack[:32]], pointed=pointed,
                caller=syms.name(stack[0]) if stack else None,
                at_ecx=['0x%08x' % int.from_bytes(this[i:i + 4], 'little') for i in range(0, len(this) - 3, 4)],
                deref=deref)
@@ -1027,6 +1027,8 @@ def main():
     if not text[0] <= int(img.optional_header['entry_point'], 16) < text[1]:
         exe = real_entry_copy(exe, img, args.entry)
         img = Image(exe)
+    code = [(img.base + s['rva'], img.base + s['rva'] + s['vsize']) for s in img.sections
+            if s['characteristics'] & 0x20000000]          # IMAGE_SCN_MEM_EXECUTE: .text, and a relink's .fnvx
     syms.lo, syms.hi = img.base, img.base + int(img.optional_header['size_of_image'], 16)
     points, unresolved = {}, {}
     for kind, specs in (('stop', BREAK_DEFAULT + args.breaks), ('trace', args.trace), ('trace-ret', args.trace_ret)):
@@ -1100,7 +1102,7 @@ def main():
                                   hwnd)
             player = game_input.Player(args.play, pi.dwProcessId, t0, game_window, shoot, run_saves)
             player.start()
-        report = run(args, exe, img, syms, text, points, unresolved, dumps, pi, t0, player, run_saves, stamp,
+        report = run(args, exe, img, syms, code, points, unresolved, dumps, pi, t0, player, run_saves, stamp,
                      overridden, game_exes, running_before)
     finally:
         if player:

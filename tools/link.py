@@ -122,6 +122,26 @@ REMOVED_VALUE = 0x7fff0000      # a removed section's symbols' value: the map li
 REMOVED_SECTION = '.fnvrm'      # a removed section's name: in no group of the image (Obj.write, stage 3c1)
 # The original's CONST section: initialised data, readable and writable, as nvapi.lib's object made it (stage 3c2)
 CONST_FLAGS = 0xC0000040        # IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
+# A3 pass 3: the two image sections a modified build adds after CONST (docs/a3_linker_pass3.md). link.exe places an image
+# section by its characteristics' class (every CNT_CODE one right after .text, moving .rdata) and orders the rest after
+# .data by their first naming on the line, .rsrc and .reloc last: .fnvx holds the appended code as executable initialised
+# data (0x60000040, the characteristics of your image's .bind), .fnvd new initialised writable data (0xC0000040); an
+# order object first on the line names .tls, CONST, .fnvx and .fnvd with empty contributions (write_order_object)
+APPENDED_CODE_SECTION, APPENDED_DATA_SECTION = '.fnvx', '.fnvd'
+ORDER_SECTIONS = (('.tls', 0xC0000040), ('CONST', CONST_FLAGS), (APPENDED_CODE_SECTION, 0x60000040),
+                  (APPENDED_DATA_SECTION, 0xC0000040))
+
+
+def key_flags(key, flags):
+    """The characteristics a piece keyed `key` needs (A3 pass 3), from its section's own: a piece of .fnvx is executable
+    initialised data (CNT_CODE off, CNT_INITIALIZED_DATA on, EXECUTE and READ kept: a CNT_CODE contribution would make
+    link.exe lay .fnvx right after .text); a new read-only piece keyed .idata$~ takes the import sections' WRITE so that it
+    joins their group (A3 pass 2); every other key keeps its section's."""
+    if key.startswith(APPENDED_CODE_SECTION + '$'):
+        return flags & ~coff_lib.IMAGE_SCN_CNT_CODE | coff_lib.IMAGE_SCN_CNT_INITIALIZED_DATA
+    if key.startswith('.idata$~'):
+        return flags | SCN_MEM_WRITE
+    return flags
 # Stage 3c2: the DLLs the game ships in its own folder, whose export name tables give the hints of their imports (the
 # other DLLs your toolchain has no import library for, d3dx9_38 and dinput8, are read in Windows' 32-bit system folder)
 GAME_DLLS = ('binkw32.dll', 'libvorbisfile.dll', 'steam_api.dll')
@@ -392,6 +412,8 @@ class Obj:
                     ed.set_flags(s, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1 | coff_lib.IMAGE_SCN_LNK_REMOVE)
                     ed.set_section_name(s, REMOVED_SECTION)
                 else:
+                    if key_flags(key, flags) != flags:      # (A3 pass 3: a piece of .fnvx, a new .idata$~ piece)
+                        ed.set_flags(s, key_flags(key, flags))
                     ed.set_section_name(s, key)
                     ed.set_alignment(s, align)
             for x in self.coff.sections[sec].symbols:
@@ -456,9 +478,11 @@ class Globals(Generator):
         original pointer names an address inside the run."""
         L, prog = self.linker, self.prog
         # (rule a, A3 pass 2: a changed function's original EH tables are no hole: held by fill under --placement
-        # append, not held under grow, never your image's bytes)
+        # append, not held under grow, never your image's bytes; rule 3, pass 3: nor a changed data item's original
+        # extent its fill holds)
         spans = sorted([(s, e) for s, e in getattr(self, 'owned', ())] +
-                       [(i['start'], i['end']) for i in self.islands] + list(getattr(L, 'changed_eh_data', ())))
+                       [(i['start'], i['end']) for i in self.islands] + list(getattr(L, 'changed_eh_data', ())) +
+                       L.data_fill_spans())
         starts = [s for s, e in spans]
         tried = self.__dict__.setdefault('hole_tried', set())
         out = []
@@ -755,6 +779,9 @@ class Globals(Generator):
         descriptor: Havok's class registration read its name from there (launch 20). A pointer there gets the
         original's bytes."""
         L = self.linker
+        m = L.moved_item_at(v)      # (rule 3, A3 pass 3: a changed item larger than its original extent, appended)
+        if m is not None:
+            return m
         if L.level >= 4:            # (stage 3c1: a piece an object or the runtime owns there, Linker.data_shapes)
             o = L.owned_at(v)
             if o is not None:
@@ -857,7 +884,7 @@ class Linker:
         self.tls_names = {}              # names that resolve into the template -> original address
         self.changed_at = {}             # (a modified build) (oid, section) of a changed function -> (address, size, symbol)
         self.holds = []                  # ... its held extent under --placement append (plan_keys, plan_holds)
-        self.append_refused = []         # new initialised writable pieces, refused under append (plan_data_keys)
+        self.writable_refused = []       # new initialised writable pieces --appended-section never refuses (plan_data_keys)
         self.changed_eh, self.changed_eh_code, self.changed_eh_data = [], [], []    # rule a: plan_changed_eh
         self.changed_eh_sections = set()
         self.log('%d objects loaded [%.0fs]' % (len(objs), time.time() - self.t0))
@@ -1914,12 +1941,19 @@ class Linker:
         a COMDAT or thread-local, or the original address is not data."""
         stats = collections.Counter()
         g = self.generator
+        # (rules b and 3, A3 pass 3: a data item the build changed stays its object's, at its address or as a new piece,
+        # never globals.obj's storage with your image's bytes: measured before, 1c's s_iLastState (5) became
+        # globals.obj's with 4, and its two strings of another size globals.obj's with the original's text)
+        changed = getattr(self, 'changed_item_syms', set())
         for name, ds in sorted(self.definitions().items()):
             if len(ds) != 1 or name in self.sv.libdefs:
                 continue
             obj, si = ds[0]
             s = obj.sym(si)
             if obj.name_of(si) != name:     # a second public name of another definition
+                continue
+            if (obj.oid, si) in changed:
+                stats['data items the build changed: left the object\'s (rules b and 3)'] += 1
                 continue
             sec = obj.coff.sections[s.section]
             kind = section_kind(sec)
@@ -1962,6 +1996,9 @@ class Linker:
         for obj in self.objs:
             for s in list(obj.coff.symbols.values()):
                 if s.storage != 3 or s.section <= 0 or s.aux or s.index in obj.undefine:
+                    continue
+                if (obj.oid, s.index) in changed:
+                    stats['static data items the build changed: left the object\'s (rules b and 3)'] += 1
                     continue
                 sec = obj.coff.sections[s.section]
                 kind = section_kind(sec)
@@ -2026,7 +2063,7 @@ class Linker:
                 s = obj.sym(si)
                 sec = obj.coff.sections[s.section]
                 if not sec.is_comdat or section_kind(sec) not in ('data', 'bss', 'rdata') or s.aux or \
-                        obj.name_of(si) != name:
+                        obj.name_of(si) != name or (obj.oid, si) in changed:
                     fits = False
                     break
                 a = self.def_address(obj, si)
@@ -2295,20 +2332,18 @@ class Linker:
                             self.data_cut[(obj.oid, secn)].append((start + self.item_starts[i] - a, end))   # pointers
                             end = start + self.item_starts[i] - a
                 if not verified:
-                    verified = self.piece_matches(sec, start, end, a)
-                    if not verified and named is not None and self.changed_data(sec, named, start, a):
-                        # (rule b, A3 pass 2: a modified build's changed data item, a variable the recipe places by its
-                        # name whose bytes are not the original's, of the original item's size. It is placed at its
-                        # address, not verified, under both policies: every reference, ours and a plugin's, agrees on
-                        # where it is, and no island takes the address back with the original's bytes. Nothing is
-                        # followed from it. None in the unmodified build)
+                    ch = self.changed_item(obj, sec, named, start, a) if named is not None else None
+                    if ch is not None:
+                        # (rules b and 3, A3 passes 2 and 3: a variable the recipe places by its name whose bytes or
+                        # extent differ from the same unit's plain object is a change of the build, judged before its
+                        # bytes are compared with the original's, since a longer item may begin with them. Of the plain
+                        # extent or shorter, it is placed at its address, not verified, under both policies; longer, it
+                        # is a new piece and its original extent is held by fill. Nothing is followed from it. None in
+                        # the unmodified build: each object is its own reference)
                         seen.add((secn, start))
-                        obj.places[secn].append((start, end, a, False))
-                        self.changed_spans_by_sec.setdefault(id(sec), []).append((start, end))
-                        self.changed_data_pieces.append(dict(object=obj.rel, section=secn, symbol=named.name,
-                                                             address=hx(a), bytes=end - start, rule='same size'))
-                        stats["data items whose bytes are not the original's (changed): placed, not verified"] += 1
+                        self.place_changed_item(obj, secn, sec, named, start, end, a, ch, stats)
                         continue
+                    verified = self.piece_matches(sec, start, end, a)
                     if not verified:
                         stats['pieces that differ'] += 1
                         continue
@@ -2377,24 +2412,137 @@ class Linker:
                 obj.places[secn].sort()
         return stats
 
-    def changed_data(self, sec, s, start, a):
-        """Rule b (A3 pass 2, Part B): a modified build's changed data item is a variable the recipe places by its name
-        (s, at original address a; place_sections' name loop) in an initialised section, not an RTTI record, a vftable or
-        a literal, whose extent in its section is the original item's (to the original's next item, or short of it by
-        alignment only). Called where its bytes are not the original's. The unmodified build has none: of the objects'
-        data symbols placed by name, the variables of the original's size are all the original's (981; the 16,371
-        RTTI records that differ are option A's to replace). A changed item of another size is not told apart from the
-        decomp's own differences without the plain objects (one variable in the plain build, 68 bytes for 72): it is
-        left as it was, the rule for it designed, not built (docs/a3_linker_pass2.md)."""
-        if kind_of_section(sec) != 'data' or s.name.startswith(('??_R', '??_7')) or LITERAL.match(s.name):
-            return False
-        later = [x.value for x in sec.symbols if x.value > start and x.storage != LABEL]
-        ext = (min(later) if later else len(sec.data)) - start
+    ANON = re.compile(r'\?A0x[0-9a-f]{8}')      # an anonymous namespace's per-compile hash in a decorated name
+
+    @staticmethod
+    def item_signature(coff, sec, value, norm):
+        """(extent, bytes or None for uninitialised data, relocations [(offset in the item, type, target name)]) of the
+        item a data symbol at `value` of `sec` starts: its extent to the section's next symbol or its end (labels
+        aside), names normalised by `norm`."""
+        later = [x.value for x in sec.symbols if x.value > value and x.storage != LABEL]
+        ext = (min(later) if later else len(sec.data)) - value
+        if kind_of_section(sec) == 'bss':       # (coff_lib gives uninitialised data zeros: no bytes to compare)
+            return ext, None, ()
+        rel = tuple(sorted((off - value, typ, norm(coff.symbols[si].name) if si in coff.symbols else '#%d' % si)
+                           for off, si, typ in sec.relocs if value <= off < value + ext))
+        return ext, bytes(sec.data[value:value + ext]), rel
+
+    @staticmethod
+    def data_symbols(coff, norm):
+        """{(normalised name, k): symbol} of an object's named data symbols, k counting the symbols of that name in the
+        symbol table's order: a unit can define two statics of one name (bartermenu.cpp's two s_szNumBartered)."""
+        out, seen = {}, collections.Counter()
+        for s in sorted(coff.symbols.values(), key=lambda x: x.index):
+            if s.section <= 0 or s.storage not in (2, 3) or s.section >= len(coff.sections):
+                continue
+            sec = coff.sections[s.section]
+            if s.name == sec.name or kind_of_section(sec) == 'code':
+                continue
+            n = norm(s.name)
+            out[(n, seen[n])] = s
+            seen[n] += 1
+        return out
+
+    def plain_index(self, obj):
+        """{(normalised name, k): item_signature} of the named data items of the plain object of obj's unit
+        (--plain-objs, the same relative path), or None where there is none; and {symbol index: (name, k)} of obj's own
+        named data symbols, to look them up. Read once per object, kept compact."""
+        cache = self.__dict__.setdefault('_plain_index', {})
+        if obj.oid not in cache:
+            path = os.path.join(self.args.plain_objs, obj.rel)
+            norm = lambda n: self.ANON.sub('?A0x', n)
+            idx = None
+            if os.path.exists(path):
+                with open(path, 'rb') as f:
+                    c = coff_lib.CoffObject(f.read(), obj.rel)
+                idx = {key: self.item_signature(c, c.sections[s.section], s.value, norm)
+                       for key, s in self.data_symbols(c, norm).items()}
+            mine = {s.index: key for key, s in self.data_symbols(obj.coff, norm).items()}
+            cache[obj.oid] = (idx, mine)
+        return cache[obj.oid]
+
+    def changed_item(self, obj, sec, s, start, a):
+        """Rules b and 3 (A3 passes 2 and 3, the manager's G1 of pass 3): a named data item (s at original address a;
+        place_sections' name loop), not an RTTI record, a vftable or a literal, is a change of the build when its bytes,
+        its relocations or its extent differ from the same symbol in the plain object of the same unit (--plain-objs: the
+        same recipe without the patches). An item equal to the plain object's is not, even where it differs from your
+        image (the decomp's own differences, gNiPoint3StartupSrc's 68 bytes for 72): it stays as the plain build has it.
+        Pass 2's rule b compared the item's extent with the original's next known item in your image, which missed a
+        4-byte variable whose next known neighbour is 12 bytes on (s_iLastState, 1c). None, or dict(rule: 'same size' (the
+        plain extent), 'smaller' (another extent, within the original's at a), 'larger' (past it), ext, plain_ext,
+        orig: the original's extent at a, the plain extent cut at your image's next known item). None in the unmodified
+        build: each object is its own reference (and --objs equal to --plain-objs skips the comparison)."""
+        if getattr(self, 'plain_is_self', None) is None:
+            self.plain_is_self = os.path.normcase(os.path.abspath(self.args.objs)) == \
+                os.path.normcase(os.path.abspath(self.args.plain_objs))
+        if self.plain_is_self or kind_of_section(sec) == 'code' or s.name.startswith(('??_R', '??_7')) or \
+                LITERAL.match(s.name):
+            return None
+        idx, keys = self.plain_index(obj)
+        norm = lambda n: self.ANON.sub('?A0x', n)
+        ref = idx.get(keys.get(s.index)) if idx else None
+        if ref is None:
+            return None
+        mine = self.item_signature(obj.coff, sec, start, norm)
+        if mine == ref:
+            return None
+        ext, pext = mine[0], ref[0]
         i = bisect.bisect_right(self.item_starts, a)
-        if i >= len(self.item_starts):
-            return False
-        orig = self.item_starts[i] - a
-        return ext == orig or (ext < orig and orig - ext < 4 and a % 4 == 0)
+        nxt = self.item_starts[i] - a if i < len(self.item_starts) else pext
+        orig = min(pext, nxt)
+        rule = 'same size' if ext == pext else 'smaller' if ext <= orig else 'larger'
+        return dict(rule=rule, ext=ext, plain_ext=pext, orig=orig)
+
+    def place_changed_item(self, obj, secn, sec, s, start, end, a, ch, stats):
+        """A changed data item (changed_item), placed. Of the plain extent (rule b) or within the original's (rule 3,
+        smaller): at its address, not verified, under both policies (its span is skipped by same_structure and
+        structure_prefix, so its section keeps its plain shape), the rest of a smaller item's original extent held by
+        zeros (data_fills), so that no island puts your image's bytes back. Larger (rule 3): a new piece of its kind,
+        split out of its section (new_spans: read-only .idata$~ or .xdata$x~, writable .fnvd$~, uninitialised
+        .bss$G~), its original extent held by fill under the plain key, under both policies (grow moves code only, never
+        a keyed data piece); every reference to its original extent binds to it plus the offset (moved_item_at, for
+        other objects and the generated data; its own object's reach its symbol). plan_layout leaves every changed item
+        the object's (changed_item_syms). Returns nothing; rows in changed_data_pieces."""
+        ext, orig = ch['ext'], ch['orig']
+        kind = 'bss' if kind_of_section(sec) == 'bss' else 'writable' if sec.flags & SCN_MEM_WRITE else 'read-only'
+        self.__dict__.setdefault('changed_item_syms', set()).add((obj.oid, s.index))
+        row = dict(object=obj.rel, section=secn, symbol=s.name, address=hx(a), bytes=ext, plain_bytes=ch['plain_ext'],
+                   original_extent=orig, rule=ch['rule'], kind=kind)
+        fill = None
+        if ch['rule'] == 'larger':
+            self.__dict__.setdefault('new_spans', collections.defaultdict(set))[(obj.oid, secn)].add(
+                (start, start + ext, kind))
+            self.__dict__.setdefault('moved_items', []).append(dict(obj=obj, symbol=s.index, start=a, end=a + orig))
+            row['name'] = self.owner_name(obj, s.index, a)  # (a public name: the map names its new place)
+            # (its bytes past the original's extent are its own, not a decomp table's excess: no cut, no trap)
+            cuts = self.data_cut.get((obj.oid, secn))
+            if cuts:
+                self.data_cut[(obj.oid, secn)] = [(lo, hi) for lo, hi in cuts if not start <= lo < start + ext]
+            fill = (a, orig)
+        else:
+            span = min(ext, end - start) if ch['rule'] == 'same size' else ext
+            obj.places[secn].append((start, start + span, a, False))
+            self.changed_spans_by_sec.setdefault(id(sec), []).append((start, start + span))
+            if ch['rule'] == 'smaller' and span < orig:
+                fill = (a + span, orig - span)
+        if fill:
+            self.__dict__.setdefault('data_fills', []).append(dict(address=fill[0], size=fill[1], kind=kind,
+                                                                    item=hx(a)))
+            row['fill'] = [hx(fill[0]), fill[1]]
+        self.changed_data_pieces.append(row)
+        stats["data items changed by the build (rules b and 3): %s" % ch['rule']] += 1
+
+    def moved_item_at(self, v):
+        """(name, offset) of the changed data item larger than its original extent (rule 3) whose original extent holds
+        original address v, or None: every reference there binds to the item's new place."""
+        for m in getattr(self, 'moved_items', ()):
+            if m['start'] <= v < m['end']:
+                return self.owner_name(m['obj'], m['symbol'], m['start']), v - m['start']
+        return None
+
+    def data_fill_spans(self):
+        """[(start, end)] of the fills that hold changed data items' original extents (rule 3)."""
+        return [(f['address'], f['address'] + f['size']) for f in getattr(self, 'data_fills', ())]
 
     def changed_data_records(self):
         """The changed data items (rule b) with the data key that holds each, for tools/out/link_keys.json and link.json."""
@@ -2817,6 +2965,7 @@ class Linker:
                         stats['of which an import called under another name'] += 1
                     self.rebound[(name, target)] += 1
         stats['of which one variable under two names'] = self.unified
+        stats.update(self.bind_changed_literals())     # (rule 1, A3 pass 3: after every verified site's literal)
         return stats
 
     def short_of_item(self, name, a):
@@ -3247,6 +3396,13 @@ class Linker:
         if t is None and obj.name_of(si) in self.literal_to_runtime.values():
             stats['literal: the runtime\'s, by name (step 1)'] += 1
             return
+        if t is not None and t.section > 0 and t.storage == 3 and t.name.startswith('$SG') and \
+                self.in_changed_code(obj, sec.index):
+            # (rule 1, A3 pass 3: a changed function's $SG literal is bound by its bytes, once every verified site has
+            # placed the literals it reads; bind_changed_literals, at the end of plan_bindings)
+            self.__dict__.setdefault('changed_literal_refs', []).append((obj, sec.index, n, si))
+            stats['literal: a changed function\'s $SG static, bound by its bytes (rule 1)'] += 1
+            return
         if typ != DIR32 or t is None or t.section <= 0 or p is None or not ok or p not in prog.site_set:
             stats['literal, site not verified'] += 1
             return
@@ -3278,6 +3434,54 @@ class Linker:
         if ((a - 4) in prog.site_set and self.sv.region(prog.u32(a - 4)) == 'rdata' and first is not None
                 and self.sv.region(first) == 'text'):
             self.fake_vftables.add(a)
+
+    def in_changed_code(self, obj, secn):
+        """True for a changed function's own section or one of its EH sections (a modified build)."""
+        return (obj.oid, secn) in self.changed_at or (obj.oid, secn) in getattr(self, 'changed_eh_sections', ())
+
+    def bind_changed_literals(self):
+        """Rule 1 (A3 pass 3): a changed function binds its string literals by their bytes, never by the map's names. A
+        unit compiled without string pooling names each literal $SG<n> from one counter of its file, so an edit renumbers
+        every later literal and the unit's map names their original addresses by the old numbers. The changed
+        function's relocation reaches its object's own static; measured before this rule (docs/a3_linker_pass3.md): a
+        literal no verified site of an unchanged function places was a dead piece of the unit's split section, and the
+        reference resolved to the image base, which the RVA-0 gate refused. Here each such literal of a changed function
+        is placed by its bytes (to the terminator): where an unchanged function's verified site placed it, as it
+        stands; else at the lowest original address among the unit's own literals (the addresses its map gives its $SG
+        names) whose bytes in your image are the same, read-only data with no pointer in it (literal_places: the
+        object's own piece is kept and keyed there); else it is a new piece, split out of its section and keyed after
+        every original piece of read-only data (new_spans, plan_data_keys). Units with string pooling name their
+        literals by their bytes (??_C@): nothing to do. None in the unmodified build. Counts."""
+        stats = collections.Counter()
+        cands = {}
+        for obj, secn, n, si in getattr(self, 'changed_literal_refs', ()):
+            t = obj.sym(si)
+            tsec = obj.coff.sections[t.section]
+            key = (obj.oid, t.section)
+            if any(v == t.value for v, a in self.literal_places.get(key, ())):
+                stats['rule 1: a changed function\'s $SG references to a literal a verified site placed'] += 1
+                continue
+            size = self.literal_bytes(tsec, t.value)
+            data = bytes(tsec.data[t.value:t.value + size])
+            if obj.oid not in cands:        # the unit's own literals: its map's $SG addresses
+                cands[obj.oid] = sorted({a for name, a in obj.umap.items() if LITERAL.match(name) and
+                                         name.startswith('$SG')})
+            at = next((a for a in cands[obj.oid] if self.sv.region(a) == 'rdata' and self.prog.read(a, size) == data
+                       and not self.prog.sites_in(a - 3, a + size)), None)
+            if at is not None:
+                self.literal_places[key].add((t.value, at))
+                stats['rule 1: a changed function\'s $SG references placed by their bytes at a literal of the unit'] += 1
+                self.__dict__.setdefault('changed_literal_rows', []).append(dict(
+                    object=obj.rel, section=t.section, symbol=t.name, bytes=size, address=hx(at), rule='by its bytes'))
+                continue
+            spans = self.__dict__.setdefault('new_spans', collections.defaultdict(set))
+            if (t.value, t.value + size) not in {(s, e) for s, e, k in spans[key]}:
+                spans[key].add((t.value, t.value + size, 'read-only'))
+                self.__dict__.setdefault('changed_literal_rows', []).append(dict(
+                    object=obj.rel, section=t.section, symbol=t.name, bytes=size, address=None,
+                    rule='no literal of the unit has its bytes: a new piece'))
+            stats['rule 1: a changed function\'s $SG references to a new literal (a new piece)'] += 1
+        return stats
 
     def literal_copy_bytes(self, name):
         """The bytes of the literal a name stands for (an object's COMDAT copy, as literal_is_original reads it, or
@@ -4331,12 +4535,16 @@ class Linker:
     def appended_layout(self):
         """Append and hold, the refusal's numbers: each group's appended pieces (code .text$~ and .text$~r, read-only
         .idata$~, uninitialised .bss$G~) laid out in key order with their alignments from the end of the original's
-        layout of their image section (its VirtualSize in your image's section table) to the next section's page.
-        [dict(group, section, original_end, next_section, available, pieces, needed, end, fits)]."""
+        layout of their image section (its VirtualSize in your image's section table) to the next section's page; and
+        (A3 pass 3) the two new image sections' groups, .fnvx$~ and .fnvd$~, laid out from their own start, with no slack
+        to pass: each takes whole pages after CONST and moves only .rsrc and .reloc, by its pages.
+        [dict(group, section, original_end, next_section, available, pieces, needed, end, fits, pages)]."""
         img = self.prog.img
         secs = [(s['name'], img.base + s['rva'], s['vsize']) for s in img.sections]
         groups = (('code', '.text', ('.text$~',)), ('read-only data', '.rdata', ('.idata$~', '.xdata$x~')),
-                  ('uninitialised data', '.data', ('.bss$G~',)))
+                  ('uninitialised data', '.data', ('.bss$G~',)),
+                  ('code (new section)', APPENDED_CODE_SECTION, (APPENDED_CODE_SECTION + '$~',)),
+                  ('initialised writable data (new section)', APPENDED_DATA_SECTION, (APPENDED_DATA_SECTION + '$~',)))
         pieces = collections.defaultdict(list)
         for obj in self.objs + self.members:
             for secn, (key, align) in obj.keys.items():
@@ -4345,33 +4553,106 @@ class Linker:
                         pieces[g].append((key, align, len(obj.coff.sections[secn].data)))
             for secn, rows in obj.splits.items():
                 for lo, hi, key, align in rows:
-                    if key and key.startswith('.text$~'):
-                        pieces['code'].append((key, align, hi - lo))
+                    for g, s, prefixes in groups:
+                        if key and key.startswith(prefixes):
+                            pieces[g].append((key, align, hi - lo))
         out = []
         for g, s, prefixes in groups:
-            k = next(i for i, x in enumerate(secs) if x[0] == s)
-            end0 = secs[k][1] + secs[k][2]
-            page = secs[k + 1][1] if k + 1 < len(secs) else None
+            k = next((i for i, x in enumerate(secs) if x[0] == s), None)
+            if k is None:               # (a new image section: no original layout, no slack)
+                end0, page = 0, None
+            else:
+                end0 = secs[k][1] + secs[k][2]
+                page = secs[k + 1][1] if k + 1 < len(secs) else None
             pos = end0
             for key, align, n in sorted(pieces[g]):
                 pos = (pos + align - 1) & -align
                 pos += n
-            out.append(dict(group=g, section=s, original_end=hx(end0), next_section=hx(page),
-                            available=page - end0 if page else None, pieces=len(pieces[g]), needed=pos - end0,
-                            end=hx(pos), fits=page is None or pos <= page))
+            row = dict(group=g, section=s, original_end=hx(end0) if k is not None else None,
+                       next_section=hx(page) if page is not None else None,
+                       available=page - end0 if page else None, pieces=len(pieces[g]), needed=pos - end0,
+                       end=hx(pos) if k is not None else None, fits=page is None or pos <= page)
+            if k is None:
+                row['pages'] = -(-(pos - end0) // 0x1000)
+            out.append(row)
         return out
 
+    def plan_appended_section(self):
+        """A3 pass 3, --appended-section (append only; docs/a3_linker_pass3.md): where a modified build's appended code
+        goes. Run after plan_keys and plan_runtime_members, when every .text$~ and .text$~r key is known: the appended
+        code is laid out against .text's slack (appended_layout); auto, the default, leaves it there while all of it fits
+        (the section table stays the plain build's) and moves all of it to .fnvx when it does not, never half and half;
+        always moves it whenever there is any; never leaves it, and the slack's refusal stands. Moving renames every key
+        .text$~<n> to .fnvx$~<n> (and .text$~r<n> to .fnvx$~r<n>), the same numbers in the same order, and makes each
+        section executable initialised data (key_flags; a split piece's in Obj.write). The holds stay in .text at the
+        original keys: their jmp is a REL32 into .fnvx. The plain build has no appended piece: nothing changes. Returns
+        the record for link.json."""
+        opt = self.args.appended_section
+        code = next(g for g in self.appended_layout() if g['group'] == 'code')
+        move = (self.args.placement == 'append' and opt != 'never' and code['pieces'] > 0 and
+                (opt == 'always' or not code['fits']))
+        if move:
+            why = '--appended-section always' if opt == 'always' else \
+                'past .text\'s slack (%d bytes needed, %d free)' % (code['needed'], code['available'])
+        elif not code['pieces']:
+            why = 'no appended code'
+        elif self.args.placement != 'append':
+            why = 'grow: in .text (the option is append-only; grow moves code)'
+        elif code['fits']:
+            why = 'within .text\'s slack'
+        else:
+            why = 'past .text\'s slack: refused (--appended-section never)'
+        rec = dict(option=opt, placement=self.args.placement, code_pieces=code['pieces'], code_bytes=code['needed'],
+                   text_slack=code['available'], code_in=APPENDED_CODE_SECTION if move else '.text', why=why)
+        if not move:
+            self.appended_section = rec
+            return rec
+        n = 0
+        for obj in self.objs + self.members:
+            for secn, (key, align) in sorted(obj.keys.items()):
+                if key.startswith('.text$~'):
+                    obj.keys[secn] = (APPENDED_CODE_SECTION + key[len('.text'):], align)
+                    obj.flags[secn] = key_flags(obj.keys[secn][0], obj.flags.get(secn, obj.coff.sections[secn].flags))
+                    n += 1
+            for secn, rows in obj.splits.items():
+                for row in rows:
+                    if row[2] and row[2].startswith('.text$~'):
+                        row[2] = APPENDED_CODE_SECTION + row[2][len('.text'):]
+                        n += 1
+        rec['pieces_moved'] = n
+        self.appended_section = rec
+        return rec
+
+    def uses_new_sections(self):
+        """True when a contribution is keyed into .fnvx or .fnvd: the link then needs the order object first on its
+        line (write_order_object)."""
+        prefixes = (APPENDED_CODE_SECTION + '$', APPENDED_DATA_SECTION + '$')
+        return any(key.startswith(prefixes) for obj in self.objs + self.members for key, align in obj.keys.values()) or \
+            any(row[2] and row[2].startswith(prefixes) for obj in self.objs + self.members
+                for rows in obj.splits.values() for row in rows)
+
+    FILL_KINDS = {'read-only': 'rdata', 'writable': 'data', 'bss': 'bss'}    # (a data fill's kind: gen_code's)
+
     def fill_rows(self):
-        """code.obj's fills (gen_code.py's emit): [(original address, size, key, alignment, code)] of the changed
-        functions' original EH extents under --placement append (rule a)."""
-        return [(f['address'], f['size'], f['key'], f['align'], True) for f in getattr(self, 'code_fills', ())] + \
-            [(s, e - s) + self.fill_keys[s] + (False,) for s, e in getattr(self, 'changed_eh_data', ())
-             if s in getattr(self, 'fill_keys', {})]
+        """code.obj's fills (gen_code.py's emit): [(original address, size, key, alignment, kind)] of the changed
+        functions' original EH extents under --placement append (rule a: kind 'code', INT3; their tables 'rdata', zeros)
+        and (rule 3, A3 pass 3) of the original extents changed data items no longer cover, by their kind ('rdata',
+        'data' writable zeros, 'bss' uninitialised)."""
+        keys = getattr(self, 'fill_keys', {})
+        return [(f['address'], f['size'], f['key'], f['align'], 'code') for f in getattr(self, 'code_fills', ())] + \
+            [(s, e - s) + keys[s] + ('rdata',) for s, e in getattr(self, 'changed_eh_data', ()) if s in keys] + \
+            [(f['address'], f['size']) + keys[f['address']] + (self.FILL_KINDS[f['kind']],)
+             for f in getattr(self, 'data_fills', ()) if f['address'] in keys]
 
     def fill_records(self):
         """The fills for tools/out/link_keys.json and link.json (addresses only)."""
-        return [dict(address=hx(s), size=n, key=key, align=al, kind='code (INT3)' if code else 'read-only data (zeros)')
-                for s, n, key, al, code in self.fill_rows()]
+        items = {f['address']: f['item'] for f in getattr(self, 'data_fills', ())}
+        return [dict(address=hx(s), size=n, key=key, align=al,
+                     kind={'code': 'code (INT3)', 'rdata': 'read-only data (zeros)', 'data': 'writable data (zeros)',
+                           'bss': 'uninitialised data'}[kind],
+                     what='the original extent of a changed data item at %s' % items[s] if s in items else
+                     'the EH of a changed function')
+                for s, n, key, al, kind in self.fill_rows()]
 
     def hold_records(self):
         """The holds for tools/out/link_keys.json and link.json (addresses and names only)."""
@@ -6662,25 +6943,28 @@ class Linker:
                 if any((sec.index, s - 4) in obj.constants for s, e, a, ok in places):
                     where['slot_minus_1'] = "the original's dword (rule 2: no RTTI in the original)"
                 shape = shapes.get((obj.oid, sec.index))
+                fresh_spans = sorted(getattr(self, 'new_spans', {}).get((obj.oid, sec.index), ()))
+                if fresh_spans:
+                    # (rules 1 and 3, A3 pass 3: a new piece inside a section of original items, a changed function's
+                    # literal no literal of the unit matches, a changed item larger than the original's: its bytes are
+                    # a row of their own, keyed after every original piece of their kind; the rest keeps its shape)
+                    if shape is None:
+                        shape = [(0, n, None)]
+                    shape = self.cut_new_spans(shape, fresh_spans)
+                if shape is not None and len(shape) == 1 and isinstance(shape[0][2], str):
+                    # (the whole section is the new piece: keyed whole, no split)
+                    key = self.next_new_key(shape[0][2], '%s #%d %s' % (obj.rel, sec.index, sec.name), n)
+                    if key:
+                        obj.keys[sec.index] = (key, self.section_alignment(sec))
+                        obj.flags[sec.index] = key_flags(key, sec.flags)
+                    note('objects', kind, 'a new piece, whole (%s)' % (key or 'refused'), n, **where)
+                    continue
                 if shape is None and rw:
                     # (the rule for a modified build, 5: a new writable piece, no original address, takes .data$G~<n>
                     # or .bss$G~<n>, after every original piece of its part; left in plain .data or .bss it would
                     # sort before every key and move them all. None in the unmodified build)
-                    later = self.__dict__.setdefault('writable_later', collections.Counter())
-                    part = '.bss$G' if self.is_bss(sec) else '.data$G'
-                    if part == '.data$G' and self.args.placement == 'append':
-                        # (append and hold, the manager's G1: link.exe lays every initialised contribution before the
-                        # uninitialised ones of its image section, so a new initialised piece would move all of .bss;
-                        # a refusal, with the numbers: main)
-                        self.append_refused.append('%s #%d %s: %d bytes of new initialised writable data' % (
-                            obj.rel, sec.index, sec.name, n))
-                        note('objects', kind, 'no original address: refused under append (it would move .bss)', n,
-                             **where)
-                        continue
-                    later[part] += 1
-                    obj.keys[sec.index] = ('%s~%05d' % (part, later[part]), self.section_alignment(sec))
-                    note('objects', kind, 'no original address: keyed after every original piece (%s~)' % part, n,
-                         **where)
+                    status = self.key_new_writable(obj, sec, obj.rel, n)
+                    note('objects', kind, status, n, **where)
                     continue
                 if shape is None and self.section_address(obj, sec) is None:
                     # (the rule for a modified build, 5: a new read-only piece, no original address, takes
@@ -6707,8 +6991,9 @@ class Linker:
                 if shape is None:
                     note('objects', kind, 'no verified item', n, **where)
                     continue
-                live = [(i, r) for i, r in enumerate(shape) if r[2] is not None]
-                if not live:            # a copy of another owner, the whole of it: it leaves (rebind_copies)
+                live = [(i, r) for i, r in enumerate(shape) if isinstance(r[2], int)]
+                fresh = [(i, r) for i, r in enumerate(shape) if isinstance(r[2], str)]     # (rules 1 and 3: new pieces)
+                if not live and not fresh:  # a copy of another owner, the whole of it: it leaves (rebind_copies)
                     obj.remove.add(sec.index)
                     if sec.relocs:
                         obj.drop.add(sec.index)
@@ -6729,12 +7014,12 @@ class Linker:
                 # name of their own, a decomp-only string after the item, are a piece of a split instead)
                 named_dead = any(lo <= x.value < hi for lo, hi, a in shape if a is None for x in sec.symbols
                                  if x.storage in (2, 3) and x.index not in obj.undefine)
-                if len(shape) == 1:
+                if len(shape) == 1 and not fresh:
                     lo, hi, a = shape[0]
                     status = 'whole'
                     pieces.append([a, a + n, own, 'objects', (obj, sec.index), kind])
                 elif len(live) == 1 and (shape[0][2] is None or shape[-1][2] is None) and len(shape) <= 3 and \
-                        not named_dead:
+                        not named_dead and not fresh:
                     i, (lo, hi, a) = live[0]
                     obj.trims[sec.index] = (lo, hi)
                     # (the relocations a trim leaves behind are deleted up front, so nothing counts them as used: the
@@ -6762,10 +7047,15 @@ class Linker:
                                                 if any(lo <= off < hi for lo, hi, a in shape if a is None)}
                     status = 'split'
                     stats['split: pieces keyed'] += len(live)
-                    stats['split: pieces dead (removed)'] += len(shape) - len(live)
+                    stats['split: pieces dead (removed)'] += len(shape) - len(live) - len(fresh)
                     stats['split: bytes dead (removed)'] += sum(hi - lo for lo, hi, a in shape if a is None)
                     for i, (lo, hi, a) in live:
                         pieces.append([a, a + hi - lo, own, 'objects', (obj, sec.index, i), kind])
+                    for i, (lo, hi, what) in fresh:     # (rules 1 and 3: after every original piece of their kind)
+                        key = self.next_new_key(what, '%s #%d %s +%d' % (obj.rel, sec.index, sec.name, lo), hi - lo)
+                        if key:
+                            obj.splits[sec.index][i][2:] = [key, own]
+                        stats['split: new pieces (rules 1 and 3), %s' % (key.split('~')[0] if key else 'refused')] += 1
                 stats['objects: sections %s' % status] += 1
                 if len(where) > 3:      # (the census lists what a trim or split took: trap referents, slot -1)
                     rows.append(dict(provider='objects', kind=kind, status=status, bytes=n, **where))
@@ -6833,18 +7123,8 @@ class Linker:
                              **where)
                         continue
                     if rw:      # (a modified build's rule 5, as for the objects' writable pieces above)
-                        later = self.__dict__.setdefault('writable_later', collections.Counter())
-                        part = '.bss$G' if self.is_bss(sec) else '.data$G'
-                        if part == '.data$G' and self.args.placement == 'append':
-                            self.append_refused.append('%s #%d %s: %d bytes of new initialised writable data' % (
-                                obj.label, sec.index, sec.name, len(sec.data)))
-                            note('members', kind, 'no original address: refused under append (it would move .bss)',
-                                 len(sec.data), **where)
-                            continue
-                        later[part] += 1
-                        obj.keys[sec.index] = ('%s~%05d' % (part, later[part]), self.section_alignment(sec))
-                        note('members', kind, 'no original address: keyed after every original piece (%s~)' % part,
-                             len(sec.data), **where)
+                        note('members', kind, self.key_new_writable(obj, sec, obj.label, len(sec.data)), len(sec.data),
+                             **where)
                         continue
                     note('members', kind, 'no original address', len(sec.data), **where)
                     continue
@@ -6894,6 +7174,11 @@ class Linker:
         self.fill_keys = {}
         for s, e in getattr(self, 'changed_eh_data', ()):
             pieces.append([s, e, 4, 'fill', s, 'EH tables of a changed function (fill)'])
+        # (rule 3, A3 pass 3: the original extent a changed data item no longer covers, held by zeros under the plain
+        # build's key and alignment, under both policies: the rest of a smaller item, the whole of a larger one)
+        for f in getattr(self, 'data_fills', ()):
+            pieces.append([f['address'], f['address'] + f['size'], 4, 'fill', f['address'],
+                           'a changed data item\'s original extent (fill)'])
         # 5. what keeps link.exe's own place: the end of the CRT tables, the debug directory, the TLS directory, the
         # CodeView record, the .rtc pointers, the import directory (anchors: the keys around them are aligned to them);
         # and (stage 3d) the start of .data, an image section of its own
@@ -6960,6 +7245,71 @@ class Linker:
         for r in holes:
             r['hole'] = [hx(x) for x in r['hole']]
         return stats
+
+    def key_new_writable(self, obj, sec, label, n):
+        """The rule for a modified build, 5, for a new writable section (no original address) of an object or a runtime
+        member: uninitialised, .bss$G~<n>, after every original piece of .bss; initialised, .fnvd$~<n> in the new data
+        section after CONST, under both policies (A3 pass 3, the manager's G1: link.exe lays every initialised
+        contribution of .data before its .bss part, so .data$G~ moved all of .bss, which plugins address by number, and
+        grow moves code only, never a keyed data piece); --appended-section never refuses it under both (main, with the
+        numbers). None in the unmodified build. Returns the census status."""
+        key = self.next_new_key('bss' if self.is_bss(sec) else 'writable', '%s #%d %s' % (label, sec.index, sec.name), n)
+        if key is None:
+            return 'no original address: refused (--appended-section never; .data$G~ would move .bss)'
+        obj.keys[sec.index] = (key, self.section_alignment(sec))
+        return 'no original address: keyed %s' % (
+            'after every original piece (.bss$G~)' if key.startswith('.bss') else
+            'in the new data section (%s$~)' % APPENDED_DATA_SECTION)
+
+    def next_new_key(self, kind, label, n):
+        """The key of a new piece of a modified build, a piece with no original address, by its kind (the rule for a
+        modified build, 5, as A3 passes 2 and 3 left it): read-only, .idata$~<n> under append (after the import names, in
+        .rdata's slack), .xdata$x~<n> under grow; uninitialised, .bss$G~<n>; initialised writable, .fnvd$~<n> under both
+        policies, or None under --appended-section never (refused, writable_refused: main gives the numbers)."""
+        if kind == 'read-only':
+            later = self.__dict__.setdefault('readonly_later', collections.Counter())
+            group = '.idata$' if self.args.placement == 'append' else '.xdata$x'
+            later[group] += 1
+            return '%s~%05d' % (group, later[group])
+        later = self.__dict__.setdefault('writable_later', collections.Counter())
+        if kind == 'bss':
+            later['.bss$G'] += 1
+            return '.bss$G~%05d' % later['.bss$G']
+        if self.args.appended_section == 'never':
+            self.writable_refused.append('%s: %d bytes of new initialised writable data' % (label, n))
+            return None
+        later[APPENDED_DATA_SECTION] += 1
+        return '%s$~%05d' % (APPENDED_DATA_SECTION, later[APPENDED_DATA_SECTION])
+
+    @staticmethod
+    def cut_new_spans(shape, spans):
+        """A section's shape [(lo, hi, address or None)] with each new span (lo, hi, kind) a row of its own, its third
+        field the kind (a string, never an address): rules 1 and 3 (A3 pass 3). A new span lies in dead rows (no
+        original address placed it); a row it overlaps is cut around it."""
+        rows = list(shape)
+        for s, e, kind in sorted(spans):
+            out = []
+            for lo, hi, a in rows:
+                if hi <= s or lo >= e or isinstance(a, str):
+                    out.append((lo, hi, a))
+                    continue
+                if a is not None:
+                    raise SystemExit('link.py: a new piece [%d, %d) overlaps a placed one [%d, %d) at %s' % (
+                        s, e, lo, hi, hx(a)))
+                if lo < s:
+                    out.append((lo, s, None))
+                out.append((max(lo, s), min(hi, e), kind))
+                if hi > e:
+                    out.append((e, hi, None))
+            rows = out
+        starts = {s for s, e, k in spans}
+        merged = []                     # (a span cut over two dead rows is one row again; two spans stay two)
+        for lo, hi, a in rows:
+            if merged and isinstance(a, str) and merged[-1][2] == a and merged[-1][1] == lo and lo not in starts:
+                merged[-1] = (merged[-1][0], hi, a)
+            else:
+                merged.append((lo, hi, a))
+        return merged
 
     def writable_section_kind(self, obj, sec):
         """What a writable data section holds, for the census (stage 3d): a type descriptor (the objects' .data
@@ -7841,6 +8191,22 @@ def write_aliases(pairs, path):
     return path
 
 
+def write_order_object(path):
+    """A3 pass 3: order.obj, first on the line of a link that keys a contribution into .fnvx or .fnvd. link.exe creates
+    .text, .rdata and .data first whatever the input order, then every other image section in the order the line first
+    names it, .rsrc and .reloc last (the section-ordering experiment, docs/a3_linker_pass3.md): CONST is first named by
+    globals.obj, after every object, so a changed object's .fnvx piece would land before .tls and CONST and move them by
+    pages. This object names .tls, CONST, .fnvx and .fnvd, in that order, with empty contributions aligned 1: measured,
+    they change no address or size, and a name with nothing else in it makes no image section. No byte, no symbol but
+    @feat.00 (counted in the Rich header's record of objects without @comp.id, as code.obj and globals.obj are)."""
+    w = CoffWriter()
+    w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
+    for name, flags in ORDER_SECTIONS:
+        w.section(name, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1, bytearray(), 0)
+    w.write(path)
+    return path
+
+
 def runtime_definitions(msvc_root):
     """{name: [(member, COMDAT selection or 0)]} for every public definition of the runtime libraries, and
     {member: names it defines}."""
@@ -7905,6 +8271,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--step', choices=STEPS, default='final')
     ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
+    ap.add_argument('--plain-objs', default=TOOLCHAIN + '/obj',
+                    help="A3 pass 3 (rules b and 3): the objects of the same recipe without a modified build's patches, the "
+                         "kit's plain obj folder, read only: a named data item whose bytes or extent differ from the "
+                         "same unit's plain object is a change of the build; one equal to it is the decomp's own "
+                         "difference, left as it is. --objs the same folder: nothing is changed (the plain build)")
     ap.add_argument('--image', default=IMAGE)
     ap.add_argument('--msvc-root', default=os.environ.get('FNV_MSVC9_ROOT', TOOLCHAIN + '/sp1'))
     ap.add_argument('--game', default=GAME, help='your game folder: the export name tables of the DLLs the game ships '
@@ -7933,6 +8304,15 @@ def main():
                          "keeps its address (NVSE and address-hooking plugins need that); refused where the appended "
                          "pieces pass a section's slack, or would move .bss. grow: a changed function grows in place "
                          "and moves what follows it. The unmodified build has neither: both give the plain relink")
+    ap.add_argument('--appended-section', choices=('auto', 'always', 'never'), default='auto',
+                    help="A3 pass 3 (docs/a3_linker_pass3.md): where a modified build's appended code goes under append, "
+                         "and whether new initialised writable data has a place under either policy. auto, the default: "
+                         ".text's slack while all of the appended code fits there, else all of it in a new image section "
+                         ".fnvx after CONST (executable initialised data), which moves only .rsrc and .reloc; new "
+                         "initialised writable data in .fnvd after it. always: .fnvx whenever there is appended code. "
+                         "never: no new image section; past the slack, and for new initialised writable data, a refusal "
+                         "with the numbers. The unmodified build has no appended piece: every value gives the plain "
+                         "relink")
     ap.add_argument('--no-placeholders', dest='placeholders', action='store_false',
                     help='milestone 3, stage 3b1: leave out the INT3 placeholders keyed at the original addresses of the '
                          'code stage 3b2 provides (the runtime, import thunks, NVAPI\'s stubs, DirectInput\'s data), which '
@@ -7975,6 +8355,7 @@ def main():
         result['fields'] = dict(L.plan_fields())
         L.log('fields: %s' % result['fields'])
         result['bindings'] = dict(L.plan_bindings())
+        result['changed literals (rule 1)'] = getattr(L, 'changed_literal_rows', [])   # (a modified build's; none plain)
         result['locators'] = dict(L.redirect_locators())
         result['locator slots'] = dict(L.bind_locator_slots())
         L.log('locator slots: %s' % result['locator slots'])
@@ -8131,6 +8512,9 @@ def main():
         L.log('runtime members kept set: %s' % result['runtime members kept set'])
         for k, rows in sorted(L.member_rows.items()):
             L.log('  %s: %d, e.g. %s' % (k, len(rows), rows[:3]))
+        # 7a. (A3 pass 3) where the appended code goes, once every .text$~ key is known: .text's slack or .fnvx
+        result['appended section'] = L.plan_appended_section()
+        L.log('appended section: %s' % result['appended section'])
         # 7b. (stage 3c1, the manager's G1 answer) the runtime members' placed read-only data owns its addresses
         # (data_shapes), and every hole of .rdata's keyed groups is held (Globals.hole_starts, the G1 rows): the
         # islands are built once more, around the members' pieces and with the holes' storage, so that nothing in
@@ -8175,12 +8559,8 @@ def main():
         L.code_obj_path = os.path.join(out_dir, 'code.obj')
         result['data keys'] = dict(L.plan_data_keys())
         L.log('data keys: %s' % result['data keys'])
-        if L.append_refused:
-            raise SystemExit('link.py: --placement append refuses %d new initialised writable pieces: link.exe lays '
-                             'every initialised contribution of .data before its .bss part, so each would move all of '
-                             '.bss (%d bytes, 0x%08x..0x%08x), which plugins address by number: %s. A new image section '
-                             'after CONST is the designed rule for a later brief; --placement grow lets .bss move'
-                             % ((len(L.append_refused),) + L.bss_span() + ('; '.join(L.append_refused[:8]),)))
+        # (A3 pass 3: a new initialised writable piece refused under --appended-section never is reported with the
+        # appended layout's refusal at step 9, so that one message gives every refusal's numbers)
         # (stage 3d, gate G1: the writable contributions by group and source, and the placeholders' two counts)
         # (stage 3d, the manager's D1: no placeholder nothing kept references. tools/gen_globals.py gave every name
         # only code the recipe does not place referenced zero storage after all .bss, so that the baseline linked;
@@ -8247,17 +8627,28 @@ def main():
             if interior:
                 raise SystemExit('link.py: --placement append: %d references would land inside a held extent (a held '
                                  'name plus an offset: the hold there is INT3): %s' % (len(interior), interior[:8]))
+        refusals = []
+        if L.writable_refused:          # (both policies: grow moves code only, never a keyed data piece)
+            refusals.append('%d new initialised writable pieces have no place under --appended-section never: link.exe '
+                            'lays every initialised contribution of .data before its .bss part, so each would move all '
+                            'of .bss (%d bytes, 0x%08x..0x%08x), which plugins address by number (%s); auto or always '
+                            'put them in %s, after CONST' % ((len(L.writable_refused),) + L.bss_span() + (
+                                '; '.join(L.writable_refused[:8]), APPENDED_DATA_SECTION)))
         if args.placement == 'append':
             layout = result['appended layout (append)'] = L.appended_layout()
             L.log('appended layout: %s' % layout)
             over = [g for g in layout if not g['fits']]
             if over:
-                raise SystemExit('link.py: --placement append: the appended pieces do not fit: %s. Past a section\'s '
-                                 'page every later section moves by whole pages, every data address with it; refused '
-                                 '(--placement grow lets them move)' % '; '.join(
-                                     '%s (%d pieces) needs %d bytes after %s\'s last original piece at %s, %d are free '
-                                     'before %s' % (g['group'], g['pieces'], g['needed'], g['section'], g['original_end'],
-                                                    g['available'], g['next_section']) for g in over))
+                refusals.append('the appended pieces do not fit: %s. Past a section\'s page every later section moves '
+                                'by whole pages, every data address with it%s' % ('; '.join(
+                                    '%s (%d pieces) needs %d bytes after %s\'s last original piece at %s, %d are free '
+                                    'before %s' % (g['group'], g['pieces'], g['needed'], g['section'], g['original_end'],
+                                                   g['available'], g['next_section']) for g in over),
+                                    '; code past .text\'s slack goes to %s under --appended-section auto or always' %
+                                    APPENDED_CODE_SECTION if any(g['group'] == 'code' for g in over) else ''))
+        if refusals:
+            raise SystemExit('link.py: --placement %s, --appended-section %s: refused. %s' % (
+                args.placement, args.appended_section, ' And '.join(refusals)))
         with open(os.path.join(ROOT, 'tools', 'out', 'link_globals_map.json'), 'w', encoding='utf-8') as f:
             json.dump(dict(note='tools/link.py: the data islands of globals.obj as linked (addresses and names only; '
                                 'gitignored).', islands=[dict(start=hx(i['start']), end=hx(i['end']), kind=i['kind'],
@@ -8297,7 +8688,9 @@ def main():
                            unkeyed=L.unkeyed_rows, splits=L.split_rows, duplicate_keys=L.key_dups,
                            owner_rebinds=L.owner_rebind_rows(), placement=args.placement,
                            holds=L.hold_records(), fills=L.fill_records(), changed_eh=L.changed_eh,
-                           changed_data=L.changed_data_records()), f, indent=0)
+                           changed_data=L.changed_data_records(),
+                           appended_section=getattr(L, 'appended_section', None),
+                           changed_literals=getattr(L, 'changed_literal_rows', [])), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
@@ -8384,6 +8777,9 @@ def main():
         options += ['/DEBUG', '/PDB:' + os.path.join(out_dir, stem + '.pdb')]
     options += ['/INCLUDE:' + n for n in includes]
     all_inputs = paths + generated + [alias_path, rsrc] + imports_obj + libs
+    if level >= 4 and L.uses_new_sections():    # (A3 pass 3: the order object first on the line; never in the plain)
+        all_inputs = [write_order_object(os.path.join(out_dir, 'order.obj'))] + all_inputs
+        result['appended section']['order object'] = 'first on the line: %s' % ', '.join(n for n, f in ORDER_SECTIONS)
     stub = None
     if level >= 4:      # stage 3e: the PE header at your image's e_lfanew, by a stub of computed length (plan_stub)
         stub = plan_stub(L.prog.img, [p for p in all_inputs if p.lower().endswith('.obj')], member_libs, out_dir)

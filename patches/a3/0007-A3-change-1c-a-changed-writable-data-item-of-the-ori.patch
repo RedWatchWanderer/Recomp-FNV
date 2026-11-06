@@ -1,0 +1,35 @@
+From e95ab30cd2fad4be5996514cdcb01a0956c3b5c2 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Fri, 6 Nov 2026 13:22:53 -0400
+Subject: [PATCH 7/7] A3 change 1c: a changed writable data item of the
+ original's size (s_iLastState, 4 -> 5)
+
+fnv-spellcraft's synthetic build 1c (Track A, A3 linker pass 3, rule b's writable case): RouletteMenu's
+s_iLastState (@fnv 0x011a081c, an initialised int of .data) from 4 to 5. Only the roulette menu reads
+and writes it (0x007bd393, 0x007bd5c3), which the Goodsprings play never opens, so the probe's dump
+reads the new value at its address all through a run. Rule b covers it by its code; pass 2 measured
+a read-only item only.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/interface/menus/roulettemenu.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/fallout/interface/menus/roulettemenu.cpp b/src/fallout/interface/menus/roulettemenu.cpp
+index a868ddf..4a4ad35 100644
+--- a/src/fallout/interface/menus/roulettemenu.cpp
++++ b/src/fallout/interface/menus/roulettemenu.cpp
+@@ -15655,7 +15655,7 @@ class RouletteMenuX
+ };
+ 
+ static float s_fSpinTime;
+-static int s_iLastState = 4;
++static int s_iLastState = 5;
+ static bool s_bValidBet;
+ 
+ // Updates the roulette menu state machine, handling spin animation, bet resolution, chip movement, and UI feedback based on m_iFadeIndex.
+-- 
+2.41.0.windows.1
+

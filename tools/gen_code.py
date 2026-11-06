@@ -58,6 +58,8 @@ from x86_len import decode_one, DecodeError
 ISLAND_ALIGN = 16
 CODE_FLAGS = 0x60000020          # CNT_CODE | MEM_EXECUTE | MEM_READ
 CRT_FLAGS = 0x40000040           # INITIALIZED_DATA | MEM_READ (+ alignment)
+# a fill's characteristics by its kind (emit's fills): those of the group its key is in, so that link.exe merges it there
+FILL_FLAGS = dict(code=CODE_FLAGS, rdata=CRT_FLAGS, data=0xC0000040, bss=0xC0000080)
 CODE_CLASSES = ('unknown', 'initializer', 'atexit', 'eh', 'third-party')
 
 
@@ -223,9 +225,11 @@ class CodeIslands:
         (link.py's plan_holds), each written as `E9 <rel32>` (a REL32 relocation to target, the new copy's name) and
         INT3 to its size, keyed at its original address and aligned as given, with the public names at its start; an
         island's reference to one of those names binds to it here. None of the image's bytes: an address, a size.
-        fills: [(start, size, key, align, code)] of the original extents of a changed function's EH pieces (link.py's
-        plan_keys and plan_data_keys give the key and the alignment): INT3 in a code section, or zeros in a read-only
-        data section, with one public symbol ?fnvfill_<address>@@ at its start that the map names it by."""
+        fills: [(start, size, key, align, kind)] of the original extents of a changed function's EH pieces and (A3 pass
+        3, rule 3) of a changed data item (link.py's plan_keys and plan_data_keys give the key and the alignment), by
+        kind: 'code' INT3 in a code section, 'rdata' zeros in a read-only data section, 'data' zeros in a writable one,
+        'bss' uninitialised (True and False stand for 'code' and 'rdata'), with one public symbol ?fnvfill_<address>@@
+        at its start that the map names it by."""
         prog = self.prog
         w = CoffWriter()
         w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
@@ -247,11 +251,12 @@ class CodeIslands:
             hold_sections.append((number, target))
             stats['holds'] += 1
             stats['hold bytes'] += size
-        for s, size, key, align, code in fills:
-            number, _ = w.section(key, (CODE_FLAGS if code else CRT_FLAGS) | align_flag(align),
-                                  bytearray((b'\xcc' if code else b'\0') * size), size)
-            w.symbol(fill_name(s), 0, number, 0x20 if code else 0, 2)
-            stats['fills (%s)' % ('code' if code else 'data')] += 1
+        for s, size, key, align, kind in fills:
+            kind = {True: 'code', False: 'rdata'}.get(kind, kind)
+            data = None if kind == 'bss' else bytearray((b'\xcc' if kind == 'code' else b'\0') * size)
+            number, _ = w.section(key, FILL_FLAGS[kind] | align_flag(align), data, size)
+            w.symbol(fill_name(s), 0, number, 0x20 if kind == 'code' else 0, 2)
+            stats['fills (%s)' % ('code' if kind == 'code' else 'data' if kind == 'rdata' else kind)] += 1
             stats['fill bytes'] += size
         isl = self.islands()
         starts = [x[0] for x in isl]
