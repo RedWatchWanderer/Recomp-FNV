@@ -1936,12 +1936,19 @@ class Linker:
         a COMDAT or thread-local, or the original address is not data."""
         stats = collections.Counter()
         g = self.generator
+        # (rules b and 3, A3 pass 3: a data item the build changed stays its object's, at its address or as a new piece,
+        # never globals.obj's storage with your image's bytes: measured before, 1c's s_iLastState (5) became
+        # globals.obj's with 4, and its two strings of another size globals.obj's with the original's text)
+        changed = getattr(self, 'changed_item_syms', set())
         for name, ds in sorted(self.definitions().items()):
             if len(ds) != 1 or name in self.sv.libdefs:
                 continue
             obj, si = ds[0]
             s = obj.sym(si)
             if obj.name_of(si) != name:     # a second public name of another definition
+                continue
+            if (obj.oid, si) in changed:
+                stats['data items the build changed: left the object\'s (rules b and 3)'] += 1
                 continue
             sec = obj.coff.sections[s.section]
             kind = section_kind(sec)
@@ -1984,6 +1991,9 @@ class Linker:
         for obj in self.objs:
             for s in list(obj.coff.symbols.values()):
                 if s.storage != 3 or s.section <= 0 or s.aux or s.index in obj.undefine:
+                    continue
+                if (obj.oid, s.index) in changed:
+                    stats['static data items the build changed: left the object\'s (rules b and 3)'] += 1
                     continue
                 sec = obj.coff.sections[s.section]
                 kind = section_kind(sec)
@@ -2048,7 +2058,7 @@ class Linker:
                 s = obj.sym(si)
                 sec = obj.coff.sections[s.section]
                 if not sec.is_comdat or section_kind(sec) not in ('data', 'bss', 'rdata') or s.aux or \
-                        obj.name_of(si) != name:
+                        obj.name_of(si) != name or (obj.oid, si) in changed:
                     fits = False
                     break
                 a = self.def_address(obj, si)
@@ -2317,20 +2327,17 @@ class Linker:
                             self.data_cut[(obj.oid, secn)].append((start + self.item_starts[i] - a, end))   # pointers
                             end = start + self.item_starts[i] - a
                 if not verified:
-                    verified = self.piece_matches(sec, start, end, a)
-                    if not verified and named is not None and self.changed_data(sec, named, start, a):
-                        # (rule b, A3 pass 2: a modified build's changed data item, a variable the recipe places by its
-                        # name whose bytes are not the original's, of the original item's size. It is placed at its
-                        # address, not verified, under both policies: every reference, ours and a plugin's, agrees on
-                        # where it is, and no island takes the address back with the original's bytes. Nothing is
-                        # followed from it. None in the unmodified build)
+                    ch = self.changed_item(obj, sec, named, start, a) if named is not None else None
+                    if ch is not None:
+                        # (rule b, A3 passes 2 and 3: a variable the recipe places by its name whose bytes differ
+                        # from the same unit's plain object, of the plain object's extent, is a change of the build,
+                        # judged before its bytes are compared with the original's. It is placed at its address, not
+                        # verified, under both policies. Nothing is followed from it. None in the unmodified build:
+                        # each object is its own reference)
                         seen.add((secn, start))
-                        obj.places[secn].append((start, end, a, False))
-                        self.changed_spans_by_sec.setdefault(id(sec), []).append((start, end))
-                        self.changed_data_pieces.append(dict(object=obj.rel, section=secn, symbol=named.name,
-                                                             address=hx(a), bytes=end - start, rule='same size'))
-                        stats["data items whose bytes are not the original's (changed): placed, not verified"] += 1
+                        self.place_changed_item(obj, secn, sec, named, start, end, a, ch, stats)
                         continue
+                    verified = self.piece_matches(sec, start, end, a)
                     if not verified:
                         stats['pieces that differ'] += 1
                         continue
@@ -2399,24 +2406,102 @@ class Linker:
                 obj.places[secn].sort()
         return stats
 
-    def changed_data(self, sec, s, start, a):
-        """Rule b (A3 pass 2, Part B): a modified build's changed data item is a variable the recipe places by its name
-        (s, at original address a; place_sections' name loop) in an initialised section, not an RTTI record, a vftable or
-        a literal, whose extent in its section is the original item's (to the original's next item, or short of it by
-        alignment only). Called where its bytes are not the original's. The unmodified build has none: of the objects'
-        data symbols placed by name, the variables of the original's size are all the original's (981; the 16,371
-        RTTI records that differ are option A's to replace). A changed item of another size is not told apart from the
-        decomp's own differences without the plain objects (one variable in the plain build, 68 bytes for 72): it is
-        left as it was, the rule for it designed, not built (docs/a3_linker_pass2.md)."""
-        if kind_of_section(sec) != 'data' or s.name.startswith(('??_R', '??_7')) or LITERAL.match(s.name):
-            return False
-        later = [x.value for x in sec.symbols if x.value > start and x.storage != LABEL]
-        ext = (min(later) if later else len(sec.data)) - start
+    ANON = re.compile(r'\?A0x[0-9a-f]{8}')      # an anonymous namespace's per-compile hash in a decorated name
+
+    @staticmethod
+    def item_signature(coff, sec, value, norm):
+        """(extent, bytes or None for uninitialised data, relocations [(offset in the item, type, target name)]) of the
+        item a data symbol at `value` of `sec` starts: its extent to the section's next symbol or its end (labels
+        aside), names normalised by `norm`."""
+        later = [x.value for x in sec.symbols if x.value > value and x.storage != LABEL]
+        ext = (min(later) if later else len(sec.data)) - value
+        if kind_of_section(sec) == 'bss':       # (coff_lib gives uninitialised data zeros: no bytes to compare)
+            return ext, None, ()
+        rel = tuple(sorted((off - value, typ, norm(coff.symbols[si].name) if si in coff.symbols else '#%d' % si)
+                           for off, si, typ in sec.relocs if value <= off < value + ext))
+        return ext, bytes(sec.data[value:value + ext]), rel
+
+    @staticmethod
+    def data_symbols(coff, norm):
+        """{(normalised name, k): symbol} of an object's named data symbols, k counting the symbols of that name in the
+        symbol table's order: a unit can define two statics of one name (bartermenu.cpp's two s_szNumBartered)."""
+        out, seen = {}, collections.Counter()
+        for s in sorted(coff.symbols.values(), key=lambda x: x.index):
+            if s.section <= 0 or s.storage not in (2, 3) or s.section >= len(coff.sections):
+                continue
+            sec = coff.sections[s.section]
+            if s.name == sec.name or kind_of_section(sec) == 'code':
+                continue
+            n = norm(s.name)
+            out[(n, seen[n])] = s
+            seen[n] += 1
+        return out
+
+    def plain_index(self, obj):
+        """{(normalised name, k): item_signature} of the named data items of the plain object of obj's unit
+        (--plain-objs, the same relative path), or None where there is none; and {symbol index: (name, k)} of obj's own
+        named data symbols, to look them up. Read once per object, kept compact."""
+        cache = self.__dict__.setdefault('_plain_index', {})
+        if obj.oid not in cache:
+            path = os.path.join(self.args.plain_objs, obj.rel)
+            norm = lambda n: self.ANON.sub('?A0x', n)
+            idx = None
+            if os.path.exists(path):
+                with open(path, 'rb') as f:
+                    c = coff_lib.CoffObject(f.read(), obj.rel)
+                idx = {key: self.item_signature(c, c.sections[s.section], s.value, norm)
+                       for key, s in self.data_symbols(c, norm).items()}
+            mine = {s.index: key for key, s in self.data_symbols(obj.coff, norm).items()}
+            cache[obj.oid] = (idx, mine)
+        return cache[obj.oid]
+
+    def changed_item(self, obj, sec, s, start, a):
+        """Rules b and 3 (A3 passes 2 and 3, the manager's G1 of pass 3): a named data item (s at original address a;
+        place_sections' name loop), not an RTTI record, a vftable or a literal, is a change of the build when its bytes,
+        its relocations or its extent differ from the same symbol in the plain object of the same unit (--plain-objs: the
+        same recipe without the patches). An item equal to the plain object's is not, even where it differs from your
+        image (the decomp's own differences, gNiPoint3StartupSrc's 68 bytes for 72): it stays as the plain build has it.
+        Pass 2's rule b compared the item's extent with the original's next known item in your image, which missed a
+        4-byte variable whose next known neighbour is 12 bytes on (s_iLastState, 1c). None, or dict(rule: 'same size' (the
+        plain extent), ext, plain_ext, orig: the original's extent at a, the plain extent cut at your image's next known
+        item); an item of another extent is left as it was (rule 3 is designed, not built yet). None in the unmodified
+        build: each object is its own reference (and --objs equal to --plain-objs skips the comparison)."""
+        if getattr(self, 'plain_is_self', None) is None:
+            self.plain_is_self = os.path.normcase(os.path.abspath(self.args.objs)) == \
+                os.path.normcase(os.path.abspath(self.args.plain_objs))
+        if self.plain_is_self or kind_of_section(sec) == 'code' or s.name.startswith(('??_R', '??_7')) or \
+                LITERAL.match(s.name):
+            return None
+        idx, keys = self.plain_index(obj)
+        norm = lambda n: self.ANON.sub('?A0x', n)
+        ref = idx.get(keys.get(s.index)) if idx else None
+        if ref is None:
+            return None
+        mine = self.item_signature(obj.coff, sec, start, norm)
+        if mine == ref:
+            return None
+        ext, pext = mine[0], ref[0]
         i = bisect.bisect_right(self.item_starts, a)
-        if i >= len(self.item_starts):
-            return False
-        orig = self.item_starts[i] - a
-        return ext == orig or (ext < orig and orig - ext < 4 and a % 4 == 0)
+        nxt = self.item_starts[i] - a if i < len(self.item_starts) else pext
+        orig = min(pext, nxt)
+        if ext != pext:
+            return None
+        return dict(rule='same size', ext=ext, plain_ext=pext, orig=orig)
+
+    def place_changed_item(self, obj, secn, sec, s, start, end, a, ch, stats):
+        """A changed data item of the plain extent (changed_item, rule b), placed at its address, not verified, under
+        both policies (its span is skipped by same_structure and structure_prefix, so its section keeps its plain
+        shape); plan_layout leaves it the object's (changed_item_syms). Returns nothing; rows in changed_data_pieces."""
+        ext, orig = ch['ext'], ch['orig']
+        kind = 'bss' if kind_of_section(sec) == 'bss' else 'writable' if sec.flags & SCN_MEM_WRITE else 'read-only'
+        self.__dict__.setdefault('changed_item_syms', set()).add((obj.oid, s.index))
+        row = dict(object=obj.rel, section=secn, symbol=s.name, address=hx(a), bytes=ext, plain_bytes=ch['plain_ext'],
+                   original_extent=orig, rule=ch['rule'], kind=kind)
+        span = min(ext, end - start)
+        obj.places[secn].append((start, start + span, a, False))
+        self.changed_spans_by_sec.setdefault(id(sec), []).append((start, start + span))
+        self.changed_data_pieces.append(row)
+        stats["data items changed by the build (rule b): %s" % ch['rule']] += 1
 
     def changed_data_records(self):
         """The changed data items (rule b) with the data key that holds each, for tools/out/link_keys.json and link.json."""
@@ -8129,6 +8214,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--step', choices=STEPS, default='final')
     ap.add_argument('--objs', default=TOOLCHAIN + '/obj')
+    ap.add_argument('--plain-objs', default=TOOLCHAIN + '/obj',
+                    help="A3 pass 3 (rules b and 3): the objects of the same recipe without a modified build's patches, the "
+                         "kit's plain obj folder, read only: a named data item whose bytes or extent differ from the "
+                         "same unit's plain object is a change of the build; one equal to it is the decomp's own "
+                         "difference, left as it is. --objs the same folder: nothing is changed (the plain build)")
     ap.add_argument('--image', default=IMAGE)
     ap.add_argument('--msvc-root', default=os.environ.get('FNV_MSVC9_ROOT', TOOLCHAIN + '/sp1'))
     ap.add_argument('--game', default=GAME, help='your game folder: the export name tables of the DLLs the game ships '
