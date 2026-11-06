@@ -2157,8 +2157,12 @@ class Linker:
         size = min(size, len(orig))
         relocated = {o - off: typ for o, si, typ in sec.relocs if off <= o < off + size}
         sites = self.prog.site_set
+        skip = getattr(self, 'changed_spans_by_sec', {}).get(id(sec), ())     # (rule b: a changed item's bytes)
         i = 0
         while i < size:
+            if skip and any(lo <= off + i < hi for lo, hi in skip):
+                i += 1
+                continue
             if i in relocated:
                 if relocated[i] != DIR32 or (a + i) not in sites:
                     return i
@@ -2177,8 +2181,12 @@ class Linker:
             return False
         relocated = {o - off: typ for o, si, typ in sec.relocs if off <= o < off + size}
         sites = self.prog.site_set
+        skip = getattr(self, 'changed_spans_by_sec', {}).get(id(sec), ())     # (rule b: a changed item's bytes)
         i = 0
         while i < size:
+            if skip and any(lo <= off + i < hi for lo, hi in skip):
+                i += 1
+                continue
             if i in relocated:
                 if relocated[i] != DIR32 or (a + i) not in sites:
                     return False
@@ -2222,6 +2230,8 @@ class Linker:
         stats = collections.Counter()
         self.changed_functions = []     # (a modified build) listed functions whose bytes are not the original's
         self.changed_at = {}
+        self.changed_data_pieces = []   # (a modified build) data items whose bytes are not the original's (rule b)
+        self.changed_spans_by_sec = {}  # ... their spans by section (id): same_structure and structure_prefix skip them
         self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
         self.data_starts = {p[0] for p in sv.data_placements()}
         self.data_cut = collections.defaultdict(list)     # (oid, section) -> [(from, to)] past the original item
@@ -2252,7 +2262,7 @@ class Linker:
                         self.changed_at[(obj.oid, d.section)] = (a, size, d.index)
                         stats["listed functions whose bytes are not the original's (changed): placed, not verified"] += 1
                         continue
-                    work.append((d.section, d.value, d.value + size, a, True))
+                    work.append((d.section, d.value, d.value + size, a, True, None))
             for s in coff.symbols.values():
                 if s.section <= 0 or s.storage not in (2, 3) or s.name == coff.sections[s.section].name:
                     continue
@@ -2269,10 +2279,10 @@ class Linker:
                         end = s.value + n
                         if n < size:
                             self.vft_cut[(obj.oid, s.section)] = end
-                    work.append((s.section, s.value, end, a, False))
+                    work.append((s.section, s.value, end, a, False, s))
             seen = set()
             while work:
-                secn, start, end, a, verified = work.pop()
+                secn, start, end, a, verified, named = work.pop()
                 if (secn, start) in seen:
                     continue
                 sec = coff.sections[secn]
@@ -2286,6 +2296,19 @@ class Linker:
                             end = start + self.item_starts[i] - a
                 if not verified:
                     verified = self.piece_matches(sec, start, end, a)
+                    if not verified and named is not None and self.changed_data(sec, named, start, a):
+                        # (rule b, A3 pass 2: a modified build's changed data item, a variable the recipe places by its
+                        # name whose bytes are not the original's, of the original item's size. It is placed at its
+                        # address, not verified, under both policies: every reference, ours and a plugin's, agrees on
+                        # where it is, and no island takes the address back with the original's bytes. Nothing is
+                        # followed from it. None in the unmodified build)
+                        seen.add((secn, start))
+                        obj.places[secn].append((start, end, a, False))
+                        self.changed_spans_by_sec.setdefault(id(sec), []).append((start, end))
+                        self.changed_data_pieces.append(dict(object=obj.rel, section=secn, symbol=named.name,
+                                                             address=hx(a), bytes=end - start, rule='same size'))
+                        stats["data items whose bytes are not the original's (changed): placed, not verified"] += 1
+                        continue
                     if not verified:
                         stats['pieces that differ'] += 1
                         continue
@@ -2323,9 +2346,9 @@ class Linker:
                                                               if x.storage != LABEL})
                         i = bisect.bisect_right(cuts, addend) - 1
                         if 0 <= i < len(cuts) - 1:
-                            work.append((t.section, cuts[i], cuts[i + 1], at + cuts[i], False))
+                            work.append((t.section, cuts[i], cuts[i + 1], at + cuts[i], False, None))
                     else:
-                        work.append((t.section, t.value, None, at, False))
+                        work.append((t.section, t.value, None, at, False, None))
             # stage 3b1: in an EH section whose verified pieces stand at one base, a piece no verified table reached
             # (the unit's FuncInfo differs, so the original's copy replaces it and points at the original's funclets)
             # is the original's piece at that base where the inventory's item starts there and the bytes match:
@@ -2353,6 +2376,34 @@ class Linker:
             for secn in obj.places:
                 obj.places[secn].sort()
         return stats
+
+    def changed_data(self, sec, s, start, a):
+        """Rule b (A3 pass 2, Part B): a modified build's changed data item is a variable the recipe places by its name
+        (s, at original address a; place_sections' name loop) in an initialised section, not an RTTI record, a vftable or
+        a literal, whose extent in its section is the original item's (to the original's next item, or short of it by
+        alignment only). Called where its bytes are not the original's. The unmodified build has none: of the objects'
+        data symbols placed by name, the variables of the original's size are all the original's (981; the 16,371
+        RTTI records that differ are option A's to replace). A changed item of another size is not told apart from the
+        decomp's own differences without the plain objects (one variable in the plain build, 68 bytes for 72): it is
+        left as it was, the rule for it designed, not built (docs/a3_linker_pass2.md)."""
+        if kind_of_section(sec) != 'data' or s.name.startswith(('??_R', '??_7')) or LITERAL.match(s.name):
+            return False
+        later = [x.value for x in sec.symbols if x.value > start and x.storage != LABEL]
+        ext = (min(later) if later else len(sec.data)) - start
+        i = bisect.bisect_right(self.item_starts, a)
+        if i >= len(self.item_starts):
+            return False
+        orig = self.item_starts[i] - a
+        return ext == orig or (ext < orig and orig - ext < 4 and a % 4 == 0)
+
+    def changed_data_records(self):
+        """The changed data items (rule b) with the data key that holds each, for tools/out/link_keys.json and link.json."""
+        rows = []
+        for d in getattr(self, 'changed_data_pieces', ()):
+            a = int(d['address'], 16)
+            key = next((k for s, e, al, k, p, kd, w in getattr(self, 'data_key_rows', ()) if s <= a < e), None)
+            rows.append(dict(d, key=key))
+        return rows
 
     def ends_inside_an_item(self, a, n):
         """True when n bytes from original address a end strictly inside the inventory's item that holds a (a piece
@@ -7912,6 +7963,7 @@ def main():
         result['placement']['changed functions: the survey'] = L.survey_changed
         result['placement']['policy'] = args.placement      # (the build's placement policy: append or grow)
         result['placement']['changed functions: their EH (rule a)'] = dict(L.plan_changed_eh(), rows=L.changed_eh)
+        result['placement']['changed data items (rule b)'] = L.changed_data_pieces
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
@@ -8242,7 +8294,8 @@ def main():
                            member_findings={k: v[:500] for k, v in sorted(L.member_rows.items())},
                            unkeyed=L.unkeyed_rows, splits=L.split_rows, duplicate_keys=L.key_dups,
                            owner_rebinds=L.owner_rebind_rows(), placement=args.placement,
-                           holds=L.hold_records(), fills=L.fill_records(), changed_eh=L.changed_eh), f, indent=0)
+                           holds=L.hold_records(), fills=L.fill_records(), changed_eh=L.changed_eh,
+                           changed_data=L.changed_data_records()), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
