@@ -1097,6 +1097,51 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
     `call WinMain`, whose rel32 the loader rewrites at 0x00ecc46b, stands at 0x00ecc48b. The other policy, appending the
     changed code after every original piece and holding its original extent, is in `docs/a3_modified_build.md`, "The
     placement policy".
+14. **The second placement policy: append and hold** (plan item A3, pass 2: `docs/a3_linker_pass2.md`; `--placement`,
+    `plan_keys`, `hold_rows`, `plan_holds`, `interior_references`, `appended_layout`, rule 5's read-only branch, and
+    `tools/gen_code.py`'s holds). Step 13's build moved every piece after the changed function, the CRT's `call WinMain`
+    among them, so NVSE's loader cannot load it. `--placement append`, now the default, moves no original piece:
+    - **a changed function's code** is keyed `.text$~<n>`, after every original piece of `.text`, aligned 16;
+    - **its original extent is held**: `code.obj` holds a piece keyed `.text$<its address>` with the plain build's
+      alignment, the recipe's size (at least 5 bytes), `E9` and a rel32 to the new copy, then INT3. The next key lands
+      where the original has it; the fill to it is link.exe's padding, as in the plain build;
+    - **the names**: the hold defines the function's name and the unit's definition becomes `<name>$fnvnew`, so every
+      relocation that names the function, every caller and every pointer slot, binds to the hold at the original
+      address with the original's bytes. The renaming is the last edit before the objects are written, after every
+      binding (an owner is named by `obj.name_of()`), and `code.obj` is written once more with the holds before it;
+    - **new pieces**: code `.text$~<n>`; read-only data `.idata$~<n>` with the import sections' attributes
+      (0xc0000040), which link.exe merges into `.rdata` after the import names, so nothing moves (under grow,
+      `.xdata$x~<n>` as in step 13, before the import directory); uninitialised data `.bss$G~<n>`; new initialised
+      writable data is refused, since link.exe lays it before `.bss` and it would move all of `.bss`;
+    - **the refusals**, before link.exe runs: the appended pieces of a group laid out in key order past the end of the
+      original's layout of their section, against the next section's page (`.text` 2,677 bytes, `.rdata` 4,020,
+      `.data` 1,380, read from your image's section table); a reference to a changed function's name plus an offset
+      other than 0 (it would land in the hold's INT3), in the objects, the members and the generated objects; a changed
+      function too short for the jmp before the next original piece.
+
+    `--placement grow` is step 13's placement. The policies differ only in changed and new pieces, so the plain objects
+    give 8dcc6278 under both, every generated object byte for byte the baseline's.
+
+    **The placement, measured** on change 1 (`C:\fnv-a3\a3c1h` and `a3c1h2`, the whole-image checkpoint `b72b534c...`,
+    five fields `2551e4e5...`; the generated objects the baseline's but `code.obj`):
+    - the hold at 0x008c5350, 690 bytes, `E9 3B 92 71 00` and 685 bytes of INT3: the jmp reaches the new copy,
+      `.text$~00001` at 0x00fde590 (724 bytes, `...$fnvnew`); the message is `.idata$~00001` at 0x0118204c, after the
+      import names, in `.rdata`'s slack;
+    - nothing moves: the 75,880 other code keys stand at their original addresses with their bytes raw, and so do the
+      16,173 data keys with bytes (the 57 `.bss` keys at their addresses), every data symbol, the import directory,
+      its lookup tables and names (6,688 of 6,688 bytes), the IAT, the entry point 0x00ecc4db and the CRT's
+      `call WinMain` at 0x00ecc46b (`E8 E0 E3 99 FF`); by symbol, 281,314 at their address, none moved;
+    - `.text` is 729 bytes longer (12,441,700) and `.rdata` 58 (1,716,358), each within its page; `.text`'s raw end is
+      passed, so the sections after it move by 0x400 in the file, at the same addresses. 31 of 151 header fields
+      differ: the plain relink's 20, SizeOfCode, BASERELOC's size, `.text`'s VirtualSize and raw size, `.rdata`'s
+      VirtualSize and the six raw pointers;
+    - the base relocations: 351,913 at the original's sites; the 18 inside the held function left with it, and the
+      only other 21 are the new copy's;
+    - the checks pass as in step 13, the alignment gate with 1,502 of 1,502 SSE operands found through a key and 0 off
+      their original address (step 13's build: 1,498).
+
+    It boots, plays and saves, and the call fires from the new copy: launches 134 to 136 (`docs/a3_linker_pass2.md`,
+    "The runs").
 
 ## Measured, step by step
 
