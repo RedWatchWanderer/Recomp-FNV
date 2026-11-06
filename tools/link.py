@@ -6341,6 +6341,17 @@ class Linker:
                     note('objects', kind, 'no original address: keyed after every original piece (%s~)' % part, n,
                          **where)
                     continue
+                if shape is None and self.section_address(obj, sec) is None:
+                    # (the rule for a modified build, 5: a new read-only piece, no original address, takes
+                    # .xdata$x~<n>, after every original piece of the EH tables, .rdata's last keyed group: it moves
+                    # only the import directory, which follows them. Left in plain .rdata it would sort before G and
+                    # move all of .rdata. None in the unmodified build; A3's change 1: its message)
+                    later = self.__dict__.setdefault('readonly_later', collections.Counter())
+                    later['.xdata$x'] += 1
+                    obj.keys[sec.index] = ('.xdata$x~%05d' % later['.xdata$x'], self.section_alignment(sec))
+                    note('objects', kind, 'no original address: keyed after every original piece (.xdata$x~)', n,
+                         **where)
+                    continue
                 if shape is None:
                     note('objects', kind, 'no verified item', n, **where)
                     continue
