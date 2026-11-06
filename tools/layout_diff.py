@@ -96,6 +96,9 @@ ADDRESS_SUFFIX = re.compile(r'^(.*?\$[A-Za-z]*?)([0-9a-f]{8})$')     # .text$fnv
 # not place), .xdata$x~<n> and .idata$~<n> (read-only), .data$G~<n> and .bss$G~<n> (writable). Appended pieces, with no
 # original address: not unkeyed contributions (which sort before every key and move them all)
 APPENDED_KEY = re.compile(r'^(\.text\$~r?|\.xdata\$x~|\.idata\$~|\.data\$G~|\.bss\$G~)(\d+)$')
+# The CRT's `call WinMain`, whose rel32 xNVSE's steam loader rewrites without checking the opcode (docs/findings.md,
+# section 15): a build that moves it cannot be loaded by NVSE. The hold report reads its 5 bytes in both images
+NVSE_WINMAIN_CALL = 0x00ecc46b
 GENERATED = re.compile(r'^_fnv_(code|data)_([0-9a-f]{8})$')
 HEADER_FIELDS = ('linker_version', 'size_of_code', 'size_of_initialized_data', 'size_of_uninitialized_data',
                  'entry_point', 'base_of_code', 'base_of_data', 'image_base', 'section_alignment', 'file_alignment',
@@ -1026,9 +1029,10 @@ class Layout:
     # -- functions --------------------------------------------------------------------------------------------------
     def find(self, name, objname, address, other_objects=False):
         """The relink's address of a listed function's own symbol in its unit's object (link.py renames a second
-        unit's function of the same name <name>$fnv<address>); with other_objects, of the name in any object (a
-        COMDAT link.exe kept from another object that defines the same name)."""
-        for n in (name, '%s$fnv%08x' % (name, address)):
+        unit's function of the same name <name>$fnv<address>, and a changed function under --placement append
+        <name>$fnvnew, its new copy, whose old name the hold at the original address takes); with other_objects, of
+        the name in any object (a COMDAT link.exe kept from another object that defines the same name)."""
+        for n in (name, '%s$fnv%08x' % (name, address), name + '$fnvnew'):
             for va, obj, static in self.by_name.get(n, ()):
                 if obj.lower() == objname or (other_objects and not static):
                     return va
@@ -1932,6 +1936,114 @@ class Layout:
                                raw_equal=so['rawsize'] == sn['rawsize'], virtual_equal=so['vsize'] == sn['vsize']),
                     tls=at('.tls'), const=at('CONST'))
 
+    # -- the hold report (A3 pass 2) ------------------------------------------------------------------------------
+    KEY_ANY_DATA = re.compile(r'^(\.rdata\$G|\.rdata\$r|\.xdata\$x|\.data\$G|\.bss\$G|\.tls\$G)([0-9a-f]{8})$')
+
+    def holds(self, fn, data):
+        """A modified build's hold report (docs/a3_linker_pass2.md), from the map, link.py's record of the keys
+        (link_keys.json: the placement policy and the holds) and the two images:
+          1. the original pieces at their address with their bytes: code keys (.text$<address>, the holds apart) and
+             data keys (.rdata$G, .rdata$r, .xdata$x, .data$G, .bss$G, .tls$G) at their original address, and of them
+             those whose raw bytes over the key's span equal the original's (a .bss key has no bytes: its address is
+             its measure); the listed functions and the data symbols at their original address (functions(), data());
+          2. the changed extents: each hold's address, size and names, and what holds it, read back from the relink:
+             a stub (E9, its target named from the map, the rest INT3) or fill;
+          3. the appended pieces: every tilde key (APPENDED_KEY) with its address, bytes, first names, image section;
+          4. what moved: original pieces off their address (keys, listed functions but the changed ones, data
+             symbols), and the data directories that differ from the original's;
+          5. the section table against the original's (VA and VirtualSize; raw size and raw pointer apart: the file
+             layout may move where no address does), the entry point, and the 5 bytes at NVSE_WINMAIN_CALL."""
+        o, n = self.orig, self.new
+        rec = self.load(getattr(self.args, 'keys', None)) or {}
+        hold_recs = rec.get('holds', [])
+        held = {int(h['address'], 16): h for h in hold_recs}
+        out = collections.OrderedDict(placement=rec.get('placement'))
+        # 1. the original pieces
+        code = collections.Counter()
+        moved_code = []
+        for a, va, ln in self.key_index():
+            if a in held:
+                continue
+            code['keys'] += 1
+            if va != a:
+                moved_code.append('%s at %s' % (hx(a), hx(va)))
+                continue
+            code['at their address'] += 1
+            code['with their bytes'] += self.image_bytes(o, a, ln) == self.image_bytes(n, va, ln)
+        dk = collections.Counter()
+        moved_data = []
+        for va, ln, name in self.groups:
+            m = self.KEY_ANY_DATA.match(name)
+            if not m:
+                continue
+            a = int(m.group(2), 16)
+            dk['keys'] += 1
+            if va != a:
+                moved_data.append('%s%s at %s' % (m.group(1), m.group(2), hx(va)))
+                continue
+            dk['at their address'] += 1
+            if m.group(1) == '.bss$G':
+                dk['.bss keys (no bytes)'] += 1
+            elif self.image_bytes(o, a, ln) == self.image_bytes(n, va, ln):
+                dk['with their bytes'] += 1
+        changed_vas = {va for va, objn, st in (x for h in hold_recs for x in self.by_name.get(h['new_copy'], ()))}
+        syms = {sec: dict(listed=d['listed'], at_their_address=d['at_original_address'])
+                for sec, d in data.items() if isinstance(d, dict) and 'listed' in d}
+        out['original_pieces'] = dict(code_keys=dict(code), data_keys=dict(dk), listed_functions=dict(
+            listed=fn['listed'], at_their_address=fn['at_original_address'],
+            changed=len(hold_recs)), data_symbols=syms)
+        # 2. the changed extents
+        rows = []
+        for h in hold_recs:
+            a, size = int(h['address'], 16), h['size']
+            b = self.image_bytes(n, a, size)
+            row = dict(address=h['address'], size=size, names=h['names'], key=h['key'], held_by='?')
+            g = next(((va, ln) for va, ln, name in self.groups if name == h['key']), None)
+            row['key_in_the_map'] = [hx(g[0]), g[1]] if g else None
+            if len(b) == size and b[:1] == b'\xe9':
+                t = (a + 5 + struct.unpack_from('<i', b, 1)[0]) & 0xffffffff
+                row.update(held_by='stub', jmp_to=hx(t), jmp_target_names=[x for x, objn in self.at.get(t, [])][:3],
+                           int3_after_the_jmp=sum(1 for x in b[5:] if x == 0xcc), of=size - 5,
+                           jmp_reaches_the_new_copy=t in changed_vas)
+            elif b and all(x in (0xcc, 0) for x in b):
+                row.update(held_by='fill', fill_bytes=len(b))
+            rows.append(row)
+        out['changed_extents'] = rows
+        # 3. the appended pieces
+        app = appended_pieces(self.groups, self.syms)
+        for p in app:
+            p['section'] = self.section_of(n, int(p['start'], 16))
+        out['appended'] = app
+        # 4. what moved
+        dirs = [dict(name=dn, original=[hx(o.base + ra) if ra and dn != 'SECURITY' else ra, rs],
+                     relink=[hx(n.base + na) if na and dn != 'SECURITY' else na, ns])
+                for (dn, ra, rs), (_, na, ns) in zip(o.directories, n.directories) if (ra, rs) != (na, ns)]
+        out['moved'] = dict(code_keys=len(moved_code), code_key_examples=moved_code[:8], data_keys=len(moved_data),
+                            data_key_examples=moved_data[:8],
+                            listed_functions_but_the_changed=fn['listed'] - fn['at_original_address'] - len(
+                                [v for v in changed_vas if v is not None]),
+                            data_symbols={sec: d['listed'] - d['at_their_address'] for sec, d in syms.items()},
+                            directories_that_differ=dirs)
+        # 5. the section table, the entry point, the call NVSE's loader rewrites
+        secs = []
+        for so in o.sections:
+            sn = next((s for s in n.sections if s['name'] == so['name']), None)
+            secs.append(dict(name=so['name'], va=[hx(o.base + so['rva']), hx(n.base + sn['rva']) if sn else None],
+                             virtual_size=[so['vsize'], sn['vsize'] if sn else None],
+                             raw_size=[so['rawsize'], sn['rawsize'] if sn else None],
+                             raw_pointer=[hx(so['rawptr']), hx(sn['rawptr']) if sn else None],
+                             characteristics=[hx(so['characteristics']), hx(sn['characteristics']) if sn else None]))
+        entry = int(n.optional_header['entry_point'], 16)
+        crt = next((int(it['start'], 16) for it in self.scope['items'] if '_WinMainCRTStartup' in it.get('names', [])),
+                   None)
+        call = [self.image_bytes(img, NVSE_WINMAIN_CALL, 5).hex() for img in (o, n)]
+        out['sections'] = secs
+        out['entry_point'] = dict(relink=hx(entry) if entry else None, names=[x for x, objn in self.at.get(entry, [])][:3],
+                                  the_original_crt_entry=hx(crt), equal=entry == crt)
+        out['nvse_winmain_call'] = dict(address=hx(NVSE_WINMAIN_CALL), original=call[0], relink=call[1],
+                                        equal=call[0] == call[1])
+        return out
+
     # -- fill -------------------------------------------------------------------------------------------------------
     def fill(self, pieces):
         merged = []
@@ -2036,6 +2148,7 @@ class Layout:
             g['end'] = max(g['end'], va + n)
             g['sections'] += 1
             g['bytes'] += n
+        fn, data = self.functions(bounds), self.data()     # (before code_attribution: functions sets listed_vas)
         out = collections.OrderedDict(
             label=self.args.label, relink=self.args.relink, headers=self.headers(), sections=self.sections(),
             file=self.file(),
@@ -2045,10 +2158,11 @@ class Layout:
                                      bytes=v['bytes']) for k, v in groups.items()],
                         original_text=[dict(name=n, start=hx(lo), end=hx(hi), bytes=hi - lo) for n, lo, hi in bounds],
                         original_anchors_outside_their_group=stray),
-            functions=self.functions(bounds), eh=self.eh(), code=self.code_attribution(), islands=self.islands_measure(),
+            functions=fn, eh=self.eh(), code=self.code_attribution(), islands=self.islands_measure(),
             keys=self.keys(pieces),
             runtime=self.runtime(),
-            data=self.data(), data_groups=self.data_groups(), writable=self.writable_parts(), fill=self.fill(pieces),
+            data=data, data_groups=self.data_groups(), writable=self.writable_parts(), holds=self.holds(fn, data),
+            fill=self.fill(pieces),
             relocations=self.relocations(),
             imports=self.imports(),
             resources=self.resources(),
@@ -2220,6 +2334,44 @@ def summary(r):
             dict(wr['keys_by_displacement']), ['%s at %s, %d bytes %s' % (p['key'], p['start'], p['bytes'],
                                                                           p['first_names'][:1])
                                                for p in wr['appended']]))
+    hd = r.get('holds')
+    if hd and (hd.get('placement') or hd['changed_extents'] or hd['appended']):
+        op = hd['original_pieces']
+        ck, dk, lf = op['code_keys'], op['data_keys'], op['listed_functions']
+        lines.append('hold report (placement %s): original pieces at their address with their bytes: code keys %d of %d '
+                     'at their address, %d with their bytes raw; data keys %d of %d, %d with their bytes raw (+%d .bss '
+                     'keys: no bytes); listed functions %d of %d at their address (%d changed); data symbols at their '
+                     'address %s' % (hd.get('placement'), ck.get('at their address', 0), ck.get('keys', 0),
+                                     ck.get('with their bytes', 0), dk.get('at their address', 0), dk.get('keys', 0),
+                                     dk.get('with their bytes', 0), dk.get('.bss keys (no bytes)', 0),
+                                     lf['at_their_address'], lf['listed'], lf['changed'],
+                                     {s: '%d of %d' % (d['at_their_address'], d['listed'])
+                                      for s, d in op['data_symbols'].items()}))
+        lines.append('  changed extents: %s' % ['%s %d bytes %s, held by %s%s' % (
+            c['address'], c['size'], c['names'][:1], c['held_by'],
+            ': jmp %s %s, %d of %d after it INT3%s' % (c['jmp_to'], c['jmp_target_names'][:1], c['int3_after_the_jmp'],
+                                                     c['of'], '' if c['jmp_reaches_the_new_copy'] else
+                                                     ' (NOT the new copy)')
+            if c['held_by'] == 'stub' else '') for c in hd['changed_extents']])
+        lines.append('  appended pieces: %s' % ['%s at %s, %d bytes (%s) %s' % (
+            p['key'], p['start'], p['bytes'], p['section'], p['first_names'][:1]) for p in hd['appended']])
+        mv = hd['moved']
+        lines.append('  moved: code keys %d, data keys %d, listed functions but the changed %d, data symbols %s; '
+                     'directories that differ: %s' % (
+                         mv['code_keys'], mv['data_keys'], mv['listed_functions_but_the_changed'], mv['data_symbols'],
+                         ['%s %s [%s]' % (d['name'], d['relink'], d['original']) for d in mv['directories_that_differ']]))
+        lines.append('  section table, VA, VirtualSize and characteristics [original]: %s' % '; '.join(
+            '%s %s %s %s [%s %s %s]' % (s['name'], s['va'][1], s['virtual_size'][1], s['characteristics'][1], s['va'][0],
+                                        s['virtual_size'][0], s['characteristics'][0])
+            for s in hd['sections']))
+        lines.append('  ... raw size and raw pointer [original]: %s' % '; '.join(
+            '%s %s %s [%s %s]' % (s['name'], s['raw_size'][1], s['raw_pointer'][1], s['raw_size'][0], s['raw_pointer'][0])
+            for s in hd['sections']))
+        ep, nv = hd['entry_point'], hd['nvse_winmain_call']
+        lines.append('  entry point %s %s (the original\'s CRT entry %s: %s); the call NVSE\'s loader rewrites, %s: %s '
+                     '[%s] %s' % (ep['relink'], ep['names'][:1], ep['the_original_crt_entry'],
+                                  'equal' if ep['equal'] else 'DIFFERS', nv['address'], nv['relink'], nv['original'],
+                                  'equal' if nv['equal'] else 'DIFFERS'))
     fl = r['fill']
     lines.append('fill: %d bytes between pieces of the original .text (inventory INT3 fill %d): %s; %d holes, %d bytes'
                  % (fl['fill_bytes'], fl['inventory_int3_fill'], fl['by_class'], fl['holes'], fl['hole_bytes']))
