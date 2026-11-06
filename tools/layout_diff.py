@@ -58,6 +58,11 @@ original address. A run is a maximal stretch of consecutive functions with one d
 the longest subsequence whose relink addresses rise (functions already in the original's relative order; n - LIS is
 the fewest that must move). Inversions count the pairs in the opposite order (0 when the order is the original's).
 
+A modified build (docs/a3_modified_build.md): its new pieces are keyed after every original piece of their group
+(.text$~<n>, .text$~r<n>, .xdata$x~<n>, .idata$~<n>, .data$G~<n>, .bss$G~<n>) and are listed as appended pieces, never
+as unkeyed contributions; and every measure that counts pieces at their original address also counts them by
+displacement (by_displacement), since a piece that grows moves the run after it by one displacement.
+
 usage: python tools/layout_diff.py [--relink C:/fnv-toolchain/link/FalloutNV_relink.exe] [--map <relink>.map]
            [--image <plain exe>] [--islands tools/out/code_islands.json] [--globals-map tools/out/link_globals_map.json]
            [--places tools/out/link_places.json | none] [--objs C:/fnv-toolchain/obj] [--out tools/out/layout_diff.json]
@@ -86,6 +91,11 @@ RELINK = TOOLCHAIN + '/link/FalloutNV_relink.exe'
 GROUP_LINE = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+(\S+)\s+(CODE|DATA)\s*$', re.I)
 SYM_LINE = re.compile(r'^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+(\S+)\s+([0-9a-f]{8})\s+(f\s+)?(i\s+)?(\S+)\s*$', re.I)
 ADDRESS_SUFFIX = re.compile(r'^(.*?\$[A-Za-z]*?)([0-9a-f]{8})$')     # .text$fnv00401460, .rdata$G00fdf1bc
+# A modified build's new pieces, keyed after every original piece of their group (docs/milestone3_plan.md, "The rule for
+# a modified build", rule 5; tools/link.py): .text$~<n> (code), .text$~r<n> (a runtime member's code the inventory does
+# not place), .xdata$x~<n> and .idata$~<n> (read-only), .data$G~<n> and .bss$G~<n> (writable). Appended pieces, with no
+# original address: not unkeyed contributions (which sort before every key and move them all)
+APPENDED_KEY = re.compile(r'^(\.text\$~r?|\.xdata\$x~|\.idata\$~|\.data\$G~|\.bss\$G~)(\d+)$')
 GENERATED = re.compile(r'^_fnv_(code|data)_([0-9a-f]{8})$')
 HEADER_FIELDS = ('linker_version', 'size_of_code', 'size_of_initialized_data', 'size_of_uninitialized_data',
                  'entry_point', 'base_of_code', 'base_of_data', 'image_base', 'section_alignment', 'file_alignment',
@@ -118,9 +128,29 @@ def hx(v):
 
 
 def family(name):
-    """A section group's family: .text$fnv00401460 -> .text$fnv (one row for all the islands)."""
-    m = ADDRESS_SUFFIX.match(name)
+    """A section group's family: .text$fnv00401460 -> .text$fnv (one row for all the islands); a modified build's
+    appended pieces .text$~00001 -> .text$~."""
+    m = ADDRESS_SUFFIX.match(name) or APPENDED_KEY.match(name)
     return m.group(1) if m else name
+
+
+def by_displacement(deltas, limit=8):
+    """{'0': n, '+32': n, ...}: how many pieces stand at each displacement from their original address, the most
+    common first. A modified build moves a run of pieces by one displacement (the rule for a modified build, 2): in
+    place up to that displacement, counted apart from the pieces off their address alone."""
+    c = collections.Counter(deltas)
+    return collections.OrderedDict(('0' if d == 0 else '%+d' % d, n) for d, n in c.most_common(limit))
+
+
+def appended_pieces(groups, syms, lo=None, hi=None):
+    """[dict(key, start, bytes, first_names)] of the map's appended pieces (APPENDED_KEY), in [lo, hi) when given."""
+    out = []
+    for va, ln, name in sorted(groups):
+        if not APPENDED_KEY.match(name) or (lo is not None and not lo <= va < hi):
+            continue
+        out.append(dict(key=name, start=hx(va), bytes=ln,
+                        first_names=['%s (%s)' % (nm, obj) for nm, v, obj, static, fn in syms if va <= v < va + max(ln, 1)][:3]))
+    return out
 
 
 # -- inputs -----------------------------------------------------------------------------------------------------------
@@ -518,6 +548,7 @@ def order_measures(rows, label_of, between):
             break
     return dict(listed=len(rows), placed=len(placed), not_placed=len(rows) - len(placed), at_original_address=at,
                 at_original_bytes=sum(n for a, r, n, _ in placed if a == r), displacement=dict(sorted(deltas.items())),
+                by_displacement=by_displacement(r - a for a, r, n, _ in placed),
                 runs=len(runs), runs_of_2_or_more=sum(1 for x in runs if x['n'] > 1),
                 longest_runs=[dict(start=hx(x['start']), end=hx(x['end']), functions=x['n'], bytes=x['bytes'],
                                    delta=x['delta'], first=x['first']) for x in longest],
@@ -1200,12 +1231,16 @@ class Layout:
         longest = sorted(runs, key=lambda r: -(r['end'] - r['start']))[:6]
         held_starts = {s for s, e in held}
         real = [(a, va, n) for a, va, n in rows if a not in held_starts]
+        text_hi = text_lo + self.new.sections[0]['vsize']
         return dict(keys=len(real), placeholders=len(held), placeholder_bytes=sum(e - s for s, e in held),
                     placeholders_at_original_plus_k=sum(1 for a, va, n in rows if a in held_starts and va - a == k),
                     k=k, k_hex=hx(k), k_by_the_first_key=k_first, plain_text_bytes=plain[0][1] if plain else 0,
                     plain_text_start=hx(plain[0][0]) if plain else None, text_start=hx(text_lo),
                     at_original_plus_k=sum(1 for a, va, n in real if va - a == k),
                     at_original_plus_k_bytes=sum(n for a, va, n in real if va - a == k),
+                    # (a modified build: keys in place up to their run's displacement, and the appended pieces)
+                    by_displacement_minus_k=by_displacement(va - a - k for a, va, n in real),
+                    appended=appended_pieces(self.groups, self.syms, text_lo, text_hi),
                     runs=len(runs), breaks=sum(breaks.values()), breaks_by_cause=dict(breaks.most_common()),
                     shift_by_cause=dict(shift), examples=dict(examples),
                     longest_runs=[dict(start=hx(r['start']), end=hx(r['end']), keys=r['last'] - r['first'] + 1,
@@ -1718,7 +1753,8 @@ class Layout:
         groups = sorted((va, ln, name) for va, ln, name in self.groups if lo_r <= va < hi_r or (va == hi_r and not ln))
         keys = sorted((int(m.group(2), 16), va, ln, m.group(1)) for va, ln, name in groups
                       for m in [self.KEY_DATA.match(name)] if m)
-        unkeyed = [(va, ln, name) for va, ln, name in groups if not self.KEY_DATA.match(name)]
+        unkeyed = [(va, ln, name) for va, ln, name in groups if not self.KEY_DATA.match(name)
+                   and not APPENDED_KEY.match(name)]
 
         def directory(img, d):
             rva, size = img.dir(d)
@@ -1779,6 +1815,8 @@ class Layout:
                                              if va <= v < va + ln][:4]))
         return dict(groups=out, keys=len(keys), keys_at_original_address=sum(1 for a, va, ln, p in keys if a == va),
                     keys_at_original_address_bytes=sum(ln for a, va, ln, p in keys if a == va),
+                    keys_by_displacement=by_displacement(va - a for a, va, ln, p in keys),
+                    appended=appended_pieces(groups, self.syms),
                     unkeyed_contributions=[c for c in contrib if not c['linkers_own_group']],
                     linkers_own_groups=[c for c in contrib if c['linkers_own_group']],
                     census=rec.get('stats'))
@@ -1858,7 +1896,8 @@ class Layout:
         groups = sorted((va, ln, name) for va, ln, name in self.groups if nlo <= va < nhi or (va == nhi and not ln))
         keys = sorted((int(m.group(2), 16), va, ln, m.group(1)) for va, ln, name in groups
                       for m in [self.KEY_WRITABLE.match(name)] if m)
-        unkeyed = [(va, ln, name) for va, ln, name in groups if not self.KEY_WRITABLE.match(name)]
+        unkeyed = [(va, ln, name) for va, ln, name in groups if not self.KEY_WRITABLE.match(name)
+                   and not APPENDED_KEY.match(name)]
         parts = []
         for part, plo, phi, prefix in (('D', lo, raw_end, '.data$G'), ('B', raw_end, end, '.bss$G')):
             ks = [(a, va, ln) for a, va, ln, p in keys if p == prefix]
@@ -1887,7 +1926,8 @@ class Layout:
             t = next((x for x in o.sections if x['name'] == name), None)
             return dict(relink=hx(n.base + s['rva']) if s else None, original=hx(o.base + t['rva']) if t else None,
                         in_place=bool(s and t and s['rva'] == t['rva']))
-        return dict(parts=parts, unkeyed_contributions=contrib,
+        return dict(parts=parts, unkeyed_contributions=contrib, appended=appended_pieces(groups, self.syms),
+                    keys_by_displacement=by_displacement(va - a for a, va, ln, p in keys),
                     sizes=dict(raw=[so['rawsize'], sn['rawsize']], virtual=[so['vsize'], sn['vsize']],
                                raw_equal=so['rawsize'] == sn['rawsize'], virtual_equal=so['vsize'] == sn['vsize']),
                     tls=at('.tls'), const=at('CONST'))
@@ -2056,6 +2096,7 @@ def summary(r):
                      fn['runs_of_2_or_more'], fn['longest_runs'][0]['functions'] if fn['longest_runs'] else 0,
                      fn['longest_runs'][0]['bytes'] if fn['longest_runs'] else 0, fn['lis'], fn['must_move'],
                      fn['inversions'], fn['inversion_share']))
+    lines.append('  by displacement (in place up to a run\'s displacement): %s' % dict(fn['by_displacement']))
     if fn['first_break']:
         b = fn['first_break']
         lines.append('  first function not in place: %s %s (relink %s), %d in place before it; the relink has there: %s'
@@ -2072,13 +2113,15 @@ def summary(r):
     lines.append('relink code by what the map names (bytes): %s' % r['code']['totals'])
     e = r['eh']
     lines.append('EH of listed functions: %d parents (%s), %d at the original address, %d at it + K; %d runs, LIS %d, '
-                 'inversions %d' % (e['listed'], e['parents'], e['at_original_address'], e.get('at_original_plus_k', 0),
-                                    e['runs'], e['lis'], e['inversions']))
+                 'inversions %d; by displacement %s' % (e['listed'], e['parents'], e['at_original_address'],
+                                                       e.get('at_original_plus_k', 0), e['runs'], e['lis'],
+                                                       e['inversions'], dict(e['by_displacement'])))
     lines.append('listed functions at the original address + K: %d' % fn.get('at_original_plus_k', 0))
     i = r['islands']
     if i:
-        lines.append('code islands: %d, %d placed, %d at the original address, %d at it + K' % (
-            i['listed'], i['placed'], i['at_original_address'], i.get('at_original_plus_k', 0)))
+        lines.append('code islands: %d, %d placed, %d at the original address, %d at it + K; by displacement %s' % (
+            i['listed'], i['placed'], i['at_original_address'], i.get('at_original_plus_k', 0),
+            dict(i['by_displacement'])))
     kz = r.get('keys')
     if kz:
         sc = kz['shifted_code']
@@ -2088,6 +2131,10 @@ def summary(r):
                                                      kz['plain_text_start'], kz['k_by_the_first_key'],
                                                      kz['at_original_plus_k'], kz['at_original_plus_k_bytes'],
                                                      kz['runs'], kz['breaks'], kz['breaks_by_cause']))
+        lines.append('  by displacement - K: %s; appended pieces (a modified build\'s, after every key): %s' % (
+            dict(kz['by_displacement_minus_k']), ['%s at %s, %d bytes %s' % (p['key'], p['start'], p['bytes'],
+                                                                             p['first_names'][:1])
+                                                  for p in kz['appended']]))
         lines.append('  placeholders (code.obj, INT3 where the original has stage 3b2\'s code): %d, %d bytes, %d at the '
                      'original address + K' % (kz['placeholders'], kz['placeholder_bytes'],
                                                kz['placeholders_at_original_plus_k']))
@@ -2126,15 +2173,18 @@ def summary(r):
     for sec, d in r['data'].items():
         if isinstance(d, dict) and 'listed' in d:
             lines.append('data %-7s %6d addresses with a known name, %6d at the original address, %5d runs, LIS %d, '
-                         'inversions %d' % (sec, d['listed'], d['at_original_address'], d['runs'], d['lis'],
-                                            d['inversions']))
+                         'inversions %d; by displacement %s' % (sec, d['listed'], d['at_original_address'], d['runs'],
+                                                               d['lis'], d['inversions'], dict(d['by_displacement'])))
             lines.append('  breaks by provider: %s' % d['breaks_by_provider']['by_cause'])
     lines.append('kept data symbols (relink section, provider, original address known): %s'
                  % r['data']['kept_data_symbols'])
     dg = r.get('data_groups')
     if dg:
-        lines.append('data keys: %d (.rdata$G, .rdata$r, .xdata$x), %d at the original address (%d bytes)' % (
-            dg['keys'], dg['keys_at_original_address'], dg['keys_at_original_address_bytes']))
+        lines.append('data keys: %d (.rdata$G, .rdata$r, .xdata$x), %d at the original address (%d bytes); by '
+                     'displacement %s; appended pieces (a modified build\'s): %s' % (
+                         dg['keys'], dg['keys_at_original_address'], dg['keys_at_original_address_bytes'],
+                         dict(dg['keys_by_displacement']), ['%s at %s, %d bytes %s' % (
+                             p['key'], p['start'], p['bytes'], p['first_names'][:1]) for p in dg['appended']]))
         for g in dg['groups']:
             lines.append('  %-16s original %s..%s, relink starts at %s%s%s%s' % (
                 g['group'], g['original'][0], g['original'][1], g['relink_start'],
@@ -2166,6 +2216,10 @@ def summary(r):
         lines.append('  unkeyed contributions: %s' % ['%s %d bytes %s%s' % (
             c['group'], c['bytes'], c['by_provider'], ', %d <common> names' % c['common_names'] if c['common_names']
             else '') for c in wr['unkeyed_contributions']])
+        lines.append('  keys by displacement %s; appended pieces (a modified build\'s): %s' % (
+            dict(wr['keys_by_displacement']), ['%s at %s, %d bytes %s' % (p['key'], p['start'], p['bytes'],
+                                                                          p['first_names'][:1])
+                                               for p in wr['appended']]))
     fl = r['fill']
     lines.append('fill: %d bytes between pieces of the original .text (inventory INT3 fill %d): %s; %d holes, %d bytes'
                  % (fl['fill_bytes'], fl['inventory_int3_fill'], fl['by_class'], fl['holes'], fl['hole_bytes']))
