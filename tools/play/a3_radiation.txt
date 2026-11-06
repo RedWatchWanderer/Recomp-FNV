@@ -46,7 +46,9 @@ shot boxes_done
 hold w 6
 key down enter
 shot walk1
-# the change: 250 rads from the console; the messages show once the console is closed
+# the change: 250 rads from the console. As the console closes, the first radiation poisoning raises the game's own
+# tutorial box ("Radiation", modal), and the HUD plays its queued messages only once the box's OK is taken (launch 131:
+# the box stood in front of every picture): Down highlights the OK, Enter takes it, as for the DLC boxes
 key grave
 wait 1
 type player.modav radiationrads 250
@@ -54,13 +56,16 @@ key enter
 wait 1
 shot rads_console 2
 key grave
+wait 1.5
+shot rads_box 2
+key down enter
 wait 1
 shot rads_1 2
-wait 1
+wait 0.5
 shot rads_2 2
-wait 1
+wait 0.5
 shot rads_3 2
-wait 1
+wait 0.5
 shot rads_4 2
 mouse 900 0 30
 hold w 6
