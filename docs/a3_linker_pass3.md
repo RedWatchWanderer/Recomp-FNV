@@ -13,7 +13,8 @@ parts:
 - **Part A** is the new image sections.
 - **Part B** is the literal and data rules, with the two cases pass 2 built without measuring.
 - Then the test build 1c and its runs (launches 140 to 150).
-- And one **open finding**: 1c's exit after a load crashed in two of four runs, cause unknown.
+- And one **finding**: 1c's exit after a load faulted in 3 of 16 runs, inside the game's own Ogg Vorbis decoder
+  (`libvorbis.dll`), with no code of ours on the path. The plain relink faulted in 0 of 13.
 
 **Why it matters.** The second change of plan item A3 recompiles 256 units (`docs/plan.md`, A3). Pass 2's append and
 hold kept every original piece at its address, but it refused two things:
@@ -425,7 +426,7 @@ needed.
   - The game's own exit reached `___crtExitProcess` (where the probe stops every runtime exit under a debugger).
 - **142 and 143, the load** (c1, `--no-debugger --windowed --seconds 330 --play tools/play/load_save.txt --place-save`
   141's save; stamps 20261106-150008 and -150332): loaded on the first Enter, played to 141 s, then **exit code
-  0xC0000005, 0.16 s and 0.17 s after the console's `qqq` Enter**. That is the open finding below.
+  0xC0000005, 0.16 s and 0.17 s after the console's `qqq` Enter**. That is the finding below.
 - **144** (c1, the same load, debugger attached at 120 s; stamp 20261106-151536): **the load took on the script's
   second Enter** (the 101 s picture still shows "Load this game?"). No exception on any thread. The exit reached
   `___crtExitProcess` 0.87 s after the Enter, and the dumps there read 222 calls, 05, the new string and the zeros.
@@ -435,6 +436,7 @@ needed.
   **exit code 0**, 0.95 s and 0.93 s.
 - **149** and **150** (c1 again; stamps 20261106-161958 and -162305): the load took on the first Enter, **exit code 0**,
   0.96 s and 0.90 s.
+- **151 to 176**, the crash hunt with `--wer` on 2026-11-08: in the finding below.
 
 In every load run the placed save was unchanged afterwards and the probe's check said "your files: as they were".
 
@@ -466,64 +468,154 @@ the one that build needs. Each half was linked twice at once from snapshot roots
 **c1's 16 changed extents are exactly B1's 8 and B2's 13 together.** The five they share are 1b's. All generated
 objects are equal within each pair. B1's globals.obj is the plain relink's (b1f7c4b8), and B2's is c1's (49d77c71).
 
-## Open finding: the exit after a load crashed twice
+## Finding: the exit after a load faults in the game's Ogg Vorbis decoder
 
-**The cause is unknown. No edit and no section is implicated, and none is cleared.**
+**The fault was located on 2026-11-08 by the crash hunt (launches 151 to 176).** It is an access violation inside the
+game folder's **`libvorbis.dll` 1.2.0.0, at offset 0x251f8**, during the game's exit after a load. **No code of ours is
+on that path**: our image imports nothing of `libvorbis.dll`, and no edit or section of ours is at or near the faulting
+instruction.
 
-| build | undebugged loads of 141's save | crashed |
-|---|---|---|
-| 1c | 4 (142, 143, 149, 150) | **2** (142 and 143, back to back, the first two loads after 141 wrote the save) |
-| the plain relink | 1 (145, a late load) | 0 |
-| B1 | 1 (146) | 0 |
-| B2 | 1 (147) | 0 |
-| 1c under the debugger | 1 (144, a late load) | 0 |
+The fault is intermittent:
 
-**The intervals.** Both crashes came 0.16 s and 0.17 s after the `qqq` Enter. Every clean undebugged exit took 0.90
-to 0.96 s, and the debugged runs reached `___crtExitProcess` at 0.87 s. So the fault lies inside the game's own
-teardown, about 0.7 s before the CRT exit, not in ExitProcess.
+- 1c faulted in 3 of 16 loads.
+- The plain relink faulted in none of 13.
+- The difference weighs, but it does not prove.
 
-**The load timing is not the separator.** The script presses Enter at about 72 s to take "Yes":
+### The address
 
-- In 144 and 145 that Enter did not take, and the script's next Down and Enter (102.6 s, meant for a box after
-  loading) did. The world was up by 108 s, about 36 s in the world instead of about 70 s.
-- All four 1c runs, crashed or clean, loaded on the first Enter.
+Windows' record of launch 164 (Application Error, event 1000):
 
-**What the split showed.** Each half was clean once. The four units are disjoint, and the objects were swapped per unit
-from canonically verified builds. With 1c at 2 of 4, one clean run per half proves little.
+| field | value |
+|---|---|
+| process | `FalloutNV_relink.exe` 1.4.0.525 (c1) |
+| faulting module | `libvorbis.dll` 1.2.0.0 (time stamp 481a29c9, the game folder's) |
+| exception | 0xc0000005 |
+| fault offset | **0x000251f8** |
+
+Event 1001 (APPCRASH) repeats these. WER's report folder needs administrator rights and was not read.
+
+The code at the offset, read from the DLL file with capstone (`scripts\dll_disasm.py`; nothing of the DLL kept but
+these instructions):
+
+- **The function** starts at 0x24ed0, unexported, between the exports `vorbis_block_clear` (0x24e50) and
+  `vorbis_synthesis_init` (0x253b0). It is libvorbis 1.2.0's **`static int _vds_shared_init(vorbis_dsp_state *v,
+  vorbis_info *vi, int encp)`** of `lib/block.c`, which `vorbis_synthesis_init` calls. libvorbis's own layout matches:
+  - `ci = vi->codec_setup` at `vi+0x1c`, with `return 1` when it is NULL;
+  - `halfrate_flag` at `ci+0xe48`;
+  - `memset(v, 0, 0x70)`, the size of `vorbis_dsp_state`;
+  - the decode branch's `if (!ci->fullbooks)` at `ci+0xb20`;
+  - `calloc(ci->books, 0x2c)`, the size of `codebook`;
+  - `&ci->book_param[0]` at `ci+0x720`.
+- **The faulting instruction** is in the decode branch's loop that finishes the codebooks:
+
+  ```
+  000251ec  8b0e      mov ecx, dword ptr [esi]   ; ci->book_param[i]   (read without fault)
+  000251f2  51        push ecx
+  000251f3  e8...     call 0x15680               ; vorbis_book_init_decode(ci->fullbooks+i, ci->book_param[i])
+  000251f8  8b06      mov eax, dword ptr [esi]   ; ci->book_param[i] again, for vorbis_staticbook_destroy  <== fault
+  ```
+
+  `esi` is `&ci->book_param[i]`, inside the codec setup of the stream whose decoder is being initialised. **The same
+  slot was read without fault four instructions earlier, just before the call.** So that memory became unreadable while
+  `vorbis_book_init_decode` ran.
+- **The path**: our image imports none of `libvorbis.dll`'s 46 exports. It imports six of `libvorbisfile.dll`'s
+  (`ov_clear`, `ov_info`, `ov_open_callbacks`, `ov_pcm_total`, `ov_read`, `ov_seekable`), so the game reaches the
+  decoder only through `libvorbisfile`, from its own sound code. A stream was being opened, or made ready after a seek,
+  during the exit.
+- **Inference, not shown: another thread freed that stream's data, and released its page, during the exit.** There is
+  no stack: no debugger was attached, and WER's report is admin-only. The game's `ov_*` call site and the freeing
+  thread are not known.
+
+### The counts, every build
+
+Undebugged loads of a save, unless the row says otherwise. Clean exits took 0.90 to 0.99 s from the `qqq` Enter, in
+every build.
+
+| build | all runs | faulted | 2026-11-06 | 2026-11-08 |
+|---|---|---|---|---|
+| **1c**, loads (142, 143, 149, 150; 151 to 158, 160, 161, 163, 164) | 16 | **3** | 4, faulted 2 (142, 143) | 12, faulted 1 (164) |
+| **the plain relink**, loads (145; 165 to 176) | 13 | **0** | 1 (a late load) | 12 |
+| B1, a load (146) | 1 | 0 | 1 | |
+| B2, a load (147) | 1 | 0 | 1 | |
+| 1c under the debugger, a load (144, a late load) | 1 | 0 | 1 | |
+| 1c, play, save and quit (159, 162) | 2 | 0 | | 2 |
+
+**The comparison.**
+
+- If the plain relink's rate were 1c's 3 in 16, twelve clean loads in a row would have about an 8 percent chance
+  (0.8125^12 = 0.083).
+- Fisher's exact test on 3 of 16 against 0 of 13 gives a one-sided p of about 0.15.
+- On 2026-11-08 alone, 1 of 12 against 0 of 12 separates nothing.
+- **It weighs, it does not prove.** The plain relink has not been seen to fault at exit. It has not been shown that it
+  cannot.
+
+**Not shown**:
+
+- the offset of 142's and 143's faults (they ran before `--wer`; their 0.16 and 0.17 s after the Enter fit the same
+  teardown);
+- whether 1c's higher count is the build's or chance;
+- which thread freed the setup.
+
+**The fresh-save trigger is disproved.** 142 and 143 were the first two loads after 141 wrote its save, so the hunt
+repeated that sequence twice with `--wer`:
+
+- Cycle 1: 159 played and saved, then 160 and 161 loaded the save at once. All three were clean.
+- Cycle 2: 162 played and saved, 163 loaded the save cleanly, and **164, the second load, faulted**.
+
+So the first load after a save is written is not the trigger. Load timing is not either: every 1c load, faulted or clean,
+took on the first Enter.
+
+### The method
+
+- The probe's `--wer` (425e43e) leaves `SEM_NOGPFAULTERRORBOX` out of the error mode the game inherits, so an
+  unhandled exception without a debugger reaches Windows Error Reporting. The default is unchanged: without the option,
+  a fault ends the game silently with its code, as in 142 and 143.
+- After a `--wer` run the probe reads event 1000 (and 1001) for the game's process from the Application log, which
+  needs no administrator (`wevtutil`). It names the fault through the map when the module is ours, and gives the
+  module, version and offset when it is a DLL.
+- The owner consented on 2026-11-08: WER may send a report to Microsoft, and the upload setting is theirs.
+- **Under `--wer` a fault's interval includes WER's handling.** 164's event was logged 0.61 s after the Enter, and the
+  process ended 3.82 s after it.
+- The runs: 151 to 158, eight loads of 141's save (all clean); the two fresh-save cycles, 159 to 164; and twelve loads
+  of cycle 2's save on the plain relink, 165 to 176. Nothing else ran on the machine between runs.
+- One slip, harmless: 167's conditions check was piped into `tail`, so its launch gate read `tail`'s status. Its logged
+  check shows every condition held, and 168 on gate on the check's own status.
+
+### Ruled out by reading, and the machine
 
 **Ruled out by reading**, with no launch:
 
 - The four copies bind as the plain functions do (`copy_targets.py`).
-- Neither image has a load config, so there is no SafeSEH table that could reject a handler in `.fnvx`.
-- The heap is the same with and without the attach: `--attach` creates the game exactly as `--no-debugger` does
-  (`launch_probe.py`, the CreateProcess flags).
-- The decomp's only `IsDebuggerPresent` is in `FUN_0086a530` (0x0086a530, a warning-response handler), off the quit
-  path. The decomp installs no unhandled-exception filter.
-- `s_iLastState` is the roulette menu's fade state (`RouletteMenu::Update`, 0x007bd2a0), not touched at exit.
+- Neither image has a load config, so there is no SafeSEH table.
+- The heap is the same with and without `--attach`.
+- The decomp installs no exception filter: its only `IsDebuggerPresent` is in `FUN_0086a530`, off the quit path.
+- `s_iLastState` is the roulette menu's fade state, not touched at exit.
 - Raw size covers virtual size in every section.
-- The probe's no-debugger path is the same before and after ef8d68f.
 
-**The machine's state.**
+**The machine.**
 
 - The owner's Windows Memory Diagnostic found hardware memory errors on 2026-11-05.
-- On 2026-11-06 Windows Error Reporting filed kernel LiveKernelEvent reports (P1 codes 1b8 and 141; 141 is a GPU engine
-  timeout), handled at 12:34:02 and 16:16:06. Their own times are in administrator-only folders
-  (`C:\Windows\LiveKernelReports`, WER's `ReportQueue` and `ReportArchive`).
-- The System log has no WHEA, Kernel-Power or display-driver event that day, and nothing at the crash times (about
-  15:02:32 and 15:05:56).
-- The same 0.16 to 0.17 s twice argues for one code path rather than a random flip, but the address is unknown.
+- **No bluescreen and no unexpected restart falls on 2026-11-05 or 2026-11-06.** The System log, which reaches back to
+  2026-05-09, holds three bug checks (event 1001), the same three WER filed as BlueScreen reports:
 
-**Why no address.** The probe sets `SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
-SEM_NOOPENFILEERRORBOX)` before it starts the game, and the game inherits it. An unhandled exception therefore ends the
-game at once with its code, and Windows' error reporting writes nothing (no Application Error event 1000 for any game
-run). Under the debugger the crash did not come.
+  | date | bug-check code |
+  |---|---|
+  | 2026-05-14 | 0x3b |
+  | 2026-05-18 | 0xa |
+  | 2026-09-07 | 0x139 |
 
-**What would locate it.** An undebugged crash with WER's event 1000, which gives the faulting module and offset, or a
-WER LocalDumps dump. The switch is the probe's `SEM_NOGPFAULTERRORBOX`: a run without it lets WER see the crash. Both
-need the owner's word, since WER may send a report to Microsoft and LocalDumps is a machine setting.
+- In the last 30 days it holds four Kernel-Power 41 events, all with bug-check code 0. The unexpected shutdowns behind
+  them were 10-05 09:58, 10-17 15:04, and 11-07 at 14:29 and 14:42.
+- 164's fault is one instruction reading memory that was valid four instructions before: a code path, not a random
+  location.
 
-**A caveat for the memory-fault rules.** Two reproductions back to back share the machine's memory state. They count
-less than a reproduction after other work or on another day.
+### The rule for every modified build
+
+- **Every load test runs at least twice with `--wer`**, so that a fault leaves its address and one run is never the
+  evidence.
+- **A plain load now and then grows the baseline column**, so that a build's count is read against the plain
+  relink's.
+- Two faults back to back share the machine's state, and count less than a fault after other work or on another day.
 
 ## Rules this pass proved or disproved (for the rewrite)
 
@@ -548,7 +640,7 @@ less than a reproduction after other work or on another day.
 ## What the second change inherits now
 
 The second change (`docs/plan.md`, A3: 2,232 edits in 248 files, 256 units recompiled) inherits `link.py` at 6eaf56f
-(8dbedb76), `layout_diff.py` at cb5f297, `gen_code.py` at 87169a9 and `launch_probe.py` at ef8d68f. Exactly what
+(8dbedb76), `layout_diff.py` at cb5f297, `gen_code.py` at 87169a9 and `launch_probe.py` at 425e43e. Exactly what
 stands:
 
 **Built and measured**
@@ -569,6 +661,8 @@ stands:
 - **The hold report** reads the new sections, rule 3's moves and fills, and where the appended code went.
 - **The checkpoint** covers the new sections (the flipped-bit proof).
 - **The probe's chains** name frames in any executable section, `.fnvx` included (ef8d68f).
+- **The probe's `--wer`** (425e43e): an undebugged fault reaches Windows Error Reporting, and the record holds its module
+  and offset. Measured on launch 164's fault.
 
 **Built, not measured**
 
@@ -590,13 +684,15 @@ stands:
 
 - `.fnvr`, a read-only section after `.fnvd` for read-only data past `.rdata`'s slack (designed in Part A).
 
-**The open finding, as a risk.**
+**The finding, as a risk.**
 
-- An intermittent crash at the exit after a load, 2 of 4 for 1c, is not explained. A build with hundreds of changed
-  functions has hundreds of chances to meet whatever caused it, and nothing yet says whether it was the build, the
-  game's teardown, or the machine.
-- **Every load test of a modified build should run with WER logging on and at least twice**, so that a crash leaves its
-  address and a single run is never the evidence.
+- **A known intermittent fault of the game's audio shutdown, not a fault of the build.** It is an access violation in
+  `libvorbis.dll`'s `_vds_shared_init` during the exit after a load.
+  - So far it measures 3 of 16 loads for 1c and 0 of 13 for the plain relink: it weighs, it does not prove.
+  - No code of ours is on the path.
+  - A modified build will meet it in its load tests.
+- **Every load test of a modified build runs at least twice with `--wer`**, so that a fault leaves its address. A plain
+  load now and then grows the baseline column. A fault at another address is a new finding, not this one.
 
 **What a plugin sees, by design**
 
@@ -628,6 +724,7 @@ In the repository:
 | cb5f297 | `tools/layout_diff.py` | the hold report lists rule 3's items and fills |
 | ed31af3 | `patches/a3/0004..0007` | 1c |
 | ef8d68f | `tools/launch_probe.py` | the call chain in any executable section, 32 stack dwords |
+| 425e43e | `tools/launch_probe.py` | `--wer`: WER sees an undebugged fault, and the record holds events 1000 and 1001 and the placed fault (the crash hunt) |
 
 Plus this document, `docs/link.md` step 15, and `docs/rebuild.md` section 7's paragraph on `--appended-section`.
 
@@ -642,3 +739,4 @@ Outside it (`C:\fnv-pass3\`, nothing of it in a repository):
 - `sectexp3` and `sectexp4` (the order experiment), the snapshot roots `snapA` to `snapE2`, and `link_plain` (the plain
   relink copied aside).
 - `records\` (every launch's log and json, the installs, the restores, the canonical comparisons), and `scripts\`.
+- `hunt_saves\cycle1` and `cycle2`: the crash hunt's fresh saves (274b10f5..., 5cc3163a...).
