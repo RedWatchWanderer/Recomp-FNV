@@ -44,6 +44,14 @@ whether the process is alive at the end, its exit code, and the class and title 
 the game with keys and mouse moves to its window and takes pictures of it, in either mode (tools/game_input.py has the
 steps; a key is sent only while the game's window is the foreground window).
 
+Windows Error Reporting. The error mode the game inherits keeps crash dialogs from stopping a run, so without a
+debugger an unhandled exception ends the game at once with its code and Windows records nothing. --wer leaves
+SEM_NOGPFAULTERRORBOX out of that mode for one run (the default is unchanged): WER then sees a crash, logs it (the
+Application log's events 1000 and 1001) and may send a report to Microsoft, which is the owner's setting, so --wer is
+for runs the owner has agreed to. After such a run the probe reads those events for the game's process, the text of
+the user-level Report.wer (never a dump file: a dump holds the game's memory and stays where WER put it) and whether
+WerFault.exe still runs (left alone), and names the fault's address through the map.
+
 Your files. The game writes your settings (Documents\\My Games\\FalloutNV\\*.ini, RendererInfo.txt), its saves, and can
 start other programs (its launcher); a relink with a bug could write anything there. So every run backs up that folder
 and %LOCALAPPDATA%\\FalloutNV (plugins.txt) to --backup-dir/<time>/ (by default under C:/fnv-toolchain/link/prefs_backup),
@@ -69,8 +77,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -943,6 +953,137 @@ class Point:
         self.spec, self.kind, self.limit, self.hits, self.saved = spec, kind, limit, 0, None
 
 
+WER_APP_ERROR = ('AppName', 'AppVersion', 'AppTimeStamp', 'ModuleName', 'ModuleVersion', 'ModuleTimeStamp',
+                 'ExceptionCode', 'FaultingOffset', 'ProcessId', 'ProcessCreationTime', 'AppPath', 'ModulePath',
+                 'IntegratorReportId', 'PackageFullName', 'PackageRelativeAppId')   # event 1000's data, in order
+EVENT_NS = '{http://schemas.microsoft.com/win/2004/08/events/event}'
+
+
+def wer_events(since, pid=None, apps=()):
+    """What Windows logged of a crash (--wer): the Application log's event 1000 ("Application Error": the faulting
+    application and module, their versions and time stamps, the exception code, the fault offset, the process id) and
+    event 1001 ("Windows Error Reporting": the bucket's P1 to P10 and where the report went), written since `since` (a
+    time.time()), read with wevtutil, which needs no administrator. pid keeps only the event 1000s of that process,
+    apps (lower-case exe names) only the events that name one of them. Data only: [dict], or [dict(error=...)]."""
+    stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(since)) + '.000Z'
+    query = "*[System[(EventID=1000 or EventID=1001) and TimeCreated[@SystemTime>='%s']]]" % stamp
+    try:
+        r = subprocess.run(['wevtutil', 'qe', 'Application', '/q:' + query, '/f:RenderedXml'],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return [dict(error='wevtutil: %s' % e)]
+    if r.returncode:
+        return [dict(error='wevtutil exit %d: %s' % (r.returncode, r.stderr.decode('utf-8', 'replace').strip()[:300]))]
+    out = []
+    for ev in ET.fromstring('<Events>%s</Events>' % r.stdout.decode('utf-8', 'replace')):
+        system, data = ev.find(EVENT_NS + 'System'), ev.find(EVENT_NS + 'EventData')
+        values = [(d.get('Name'), d.text or '') for d in (list(data) if data is not None else [])]
+        e = dict(id=int(system.findtext(EVENT_NS + 'EventID')), provider=system.find(EVENT_NS + 'Provider').get('Name'),
+                 time=system.find(EVENT_NS + 'TimeCreated').get('SystemTime'),
+                 record=system.findtext(EVENT_NS + 'EventRecordID'),
+                 message=(ev.findtext(EVENT_NS + 'RenderingInfo/' + EVENT_NS + 'Message') or '').strip())
+        if (e['id'], e['provider']) not in ((1000, 'Application Error'), (1001, 'Windows Error Reporting')):
+            continue
+        if apps and not any(a in (e['message'] + ' ' + ' '.join(v for _, v in values)).lower() for a in apps):
+            continue
+        if e['id'] == 1000:
+            e['data'] = {n or (WER_APP_ERROR[i] if i < len(WER_APP_ERROR) else 'Data%d' % i): v
+                         for i, (n, v) in enumerate(values)}
+            try:
+                if pid is not None and int(e['data'].get('ProcessId', ''), 16) != pid:
+                    continue
+            except ValueError:
+                continue
+        else:
+            e['data'] = [v for _, v in values]
+            e['signature'] = dict(re.findall(r'(?m)^\s*(P\d+):[ \t]*(.*?)\s*$', e['message']))
+            m = re.search(r'These files may be available here:\s*(\S[^\r\n]*)', e['message'])
+            e['report_folder'] = m.group(1).strip() if m else None
+        out.append(e)
+    return out
+
+
+def wer_reports(since, apps):
+    """The user-level WER report folders (%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue and ReportArchive)
+    made since `since` that name one of apps: each folder's files (names and sizes) and its Report.wer's text, which
+    repeats the fault and lists the loaded modules. Never any other file's bytes: a dump holds the game's memory."""
+    out = []
+    base = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Microsoft', 'Windows', 'WER')
+    for kind in ('ReportQueue', 'ReportArchive'):
+        folder = os.path.join(base, kind)
+        if not os.path.isdir(folder):
+            continue
+        try:
+            names = os.listdir(folder)
+        except OSError as e:
+            out.append(dict(folder=folder, error=str(e)))
+            continue
+        for n in names:
+            p = os.path.join(folder, n)
+            try:
+                if not os.path.isdir(p) or os.path.getmtime(p) < since - 5:
+                    continue
+                files = sorted([f, os.path.getsize(os.path.join(p, f))] for f in os.listdir(p))
+                text = ''
+                if os.path.isfile(os.path.join(p, 'Report.wer')):
+                    with open(os.path.join(p, 'Report.wer'), 'rb') as f:
+                        raw = f.read(1 << 20)
+                    text = raw.decode('utf-16' if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8', 'replace')
+            except OSError as e:
+                out.append(dict(folder=p, error=str(e)))
+                continue
+            if apps and not any(a in (n + ' ' + text).lower() for a in apps):
+                continue
+            out.append(dict(folder=p, files=files, report_wer=text))
+    return out
+
+
+def wer_faults(events, exe, img, syms):
+    """Each event 1000's fault, placed. In the image the probe ran (by its module name): the link-time address, the
+    image base plus the fault offset (a relink has no DYNAMIC_BASE; with it the offset still counts from the module's
+    base), named through the map, and its section. In a DLL: its name, version and offset only."""
+    out, me = [], os.path.basename(exe).lower()
+    for e in events:
+        d = e.get('data') if e.get('id') == 1000 else None
+        if not d:
+            continue
+        f = dict(time=e.get('time'), process_id=d.get('ProcessId'), module=d.get('ModuleName', ''),
+                 module_version=d.get('ModuleVersion'), module_time_stamp=d.get('ModuleTimeStamp'),
+                 exception_code=d.get('ExceptionCode'), offset=d.get('FaultingOffset', ''))
+        try:
+            o = int(f['offset'], 16)
+        except ValueError:
+            o = None
+        if f['module'].lower() == me and o is not None:
+            a = img.base + o
+            f.update(address='0x%08x' % a, symbol=syms.name(a), section=next(
+                (s['name'] for s in img.sections if img.base + s['rva'] <= a < img.base + s['rva'] + max(s['vsize'], 1)),
+                None))
+        out.append(f)
+    return out
+
+
+def wer_record(exe, img, syms, pid, since, outcome, mode):
+    """--wer, after the run: what Windows recorded of the game's process (wer_events; after anything but a clean exit
+    polled for up to 60 s, since WerFault.exe handles a report in the background), each fault placed (wer_faults), the
+    user-level reports (wer_reports), and whether WerFault.exe still runs at the end (left alone)."""
+    apps = (os.path.basename(exe).lower(),)
+    outcome = outcome or {}
+    clean = outcome.get('kind') == 'process exited' and int(outcome.get('exit_code') or '0x1', 16) == 0
+    t = time.time()
+    while True:
+        events = wer_events(since, pid, apps)
+        if clean or any(e.get('id') == 1000 for e in events) or time.time() - t > 60:
+            break
+        time.sleep(2)
+    return dict(error_mode='0x%04x' % mode, process_id=pid, since=time.strftime('%Y-%m-%d %H:%M:%S',
+                                                                                 time.localtime(since)),
+                waited=round(time.time() - t, 1), image_base='0x%08x' % img.base,
+                dynamic_base=bool(int(img.optional_header['dll_characteristics_raw'], 16) & 0x40),
+                events=events, faults=wer_faults(events, exe, img, syms), reports=wer_reports(since, apps),
+                werfault_at_end=sorted('%d %s' % kv for kv in processes({'werfault.exe', 'werfaultsecure.exe'}).items()))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--exe', default=TOOLCHAIN + '/link/FalloutNV_relink.exe')
@@ -988,6 +1129,13 @@ def main():
     ap.add_argument('--sample', type=float, action='append', default=[], metavar='SECONDS',
                     help='this many seconds into the run, stop every thread for a moment and record where it is (a '
                          'hang); works without the debugger')
+    ap.add_argument('--wer', action='store_true',
+                    help="let Windows Error Reporting see a crash: SEM_NOGPFAULTERRORBOX is left out of the error mode "
+                         "the game inherits for this run, so an unhandled exception without a debugger reaches WER, "
+                         "which logs it and may send a report to Microsoft (the owner's setting: only with the owner's "
+                         "word), instead of ending the game silently with its code. After the run the probe reads the "
+                         "Application log's events 1000 and 1001 for the game's process and the user-level Report.wer "
+                         "into the record, and names the fault's address through the map. Without it nothing changes")
     args = ap.parse_args()
     if args.no_debugger and (args.breaks or args.trace or args.trace_ret or args.dump or args.watch or args.watch_arm):
         ap.error('--no-debugger arms nothing: --break, --trace, --trace-ret, --dump, --watch and --watch-arm need the '
@@ -1079,7 +1227,8 @@ def main():
         overridden = override_settings(prefs, overrides) if prefs else {}
         game_exes = {n.lower() for n in os.listdir(args.game) if n.lower().endswith('.exe')}
         running_before = set(processes(game_exes))
-        k32.SetErrorMode(0x0001 | 0x0002 | 0x8000)       # no critical-error, GP-fault or open-file dialogs (inherited)
+        mode = 0x0001 | 0x8000 | (0 if args.wer else 0x0002)   # no critical-error, open-file or (but under --wer)
+        k32.SetErrorMode(mode)                                  # GP-fault dialogs; the game inherits it
         env = dict(os.environ, SteamAppId='22380', SteamGameId='22380')
         if args.no_debug_heap:
             env['_NO_DEBUG_HEAP'] = '1'
@@ -1118,6 +1267,8 @@ def main():
         if made_saves and not os.listdir(run_saves):
             os.rmdir(run_saves)
     report.update(your_files=restored, backup=owner.backup)
+    if args.wer:
+        report.update(wer=wer_record(exe, img, syms, pi.dwProcessId, t0 - 2, report.get('outcome'), mode))
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=1)
@@ -1413,6 +1564,22 @@ def summary(report, out):
     print('%d exceptions, %d records, %d DLLs, %d debug strings; wrote %s' % (
         len(report['exceptions']), len(report['records']), len(report['dlls']), len(report['debug_strings']), out))
     print('game programs the run started, closed: %s' % (', '.join(report['started_and_closed']) or 'none'))
+    w = report.get('wer')
+    if w:
+        print('wer: error mode %s; %d events for process %d (waited %.1f s); WerFault.exe at the end: %s' % (
+            w['error_mode'], len(w['events']), w['process_id'], w['waited'], ', '.join(w['werfault_at_end']) or 'none'))
+        for f in w['faults']:
+            print('  fault: %s %s, exception %s at offset %s%s' % (
+                f['module'], f.get('module_version'), f.get('exception_code'), f['offset'],
+                ' = %s %s (%s)' % (f['address'], f.get('symbol'), f.get('section')) if f.get('address') else ''))
+        for e in w['events']:
+            if e.get('error'):
+                print('  events: %s' % e['error'])
+            elif e.get('id') == 1001:
+                print('  event 1001: %s; report %s' % (', '.join('%s=%s' % kv for kv in sorted(
+                    e['signature'].items(), key=lambda kv: int(kv[0][1:])))[:300], e.get('report_folder')))
+        for r in w['reports']:
+            print('  report folder: %s (%s)' % (r['folder'], r.get('error') or ', '.join(n for n, _ in r['files'])))
 
 
 if __name__ == '__main__':
