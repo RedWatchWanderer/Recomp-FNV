@@ -785,9 +785,10 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   `patches\a3\0004-...` to `0007-...` add the synthetic build 1c on top of 1b: a function with try blocks, SaveGame with
   a new message, two strings of another size, and a variable with a new initial value. Applied after `0003-...` the same
   way and linked with the defaults, it gives the project's checkpoint
-  `ff6c58735cbd61d2e53cf69d1417ce6b130098820ce86686a5bc96890c68d0c9` (measured from the project's own clone). Its exit
-  after loading a save crashed in two of four test runs, cause not yet known (`docs/a3_linker_pass3.md`, "Open
-  finding"). It is a test of the linker, not a build to play.
+  `ff6c58735cbd61d2e53cf69d1417ce6b130098820ce86686a5bc96890c68d0c9` (measured from the project's own clone). Now and
+  then its exit after loading a save faults inside the game's own Ogg Vorbis decoder (`libvorbis.dll`) during the audio
+  shutdown. That happened in 3 of 16 test loads, against 0 of 13 for the plain rebuild, with none of our code on the
+  path (`docs/a3_linker_pass3.md`, "Finding"). It is a test of the linker, not a build to play.
 
 ## 8. Files and where everything goes
 
