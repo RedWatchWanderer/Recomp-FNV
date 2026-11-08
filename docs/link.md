@@ -1233,8 +1233,9 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
     - **The checkpoint covers the new sections**: one flipped bit in `.fnvx` or `.fnvd` changes both values.
 
     It boots, plays, saves and loads, with every traced call coming from its copy in `.fnvx`: launches 140 to 150.
-    Its exit after a load crashed in 2 of 4 undebugged runs, cause unknown (`docs/a3_linker_pass3.md`, "Open
-    finding").
+    Now and then its exit after a load faults inside the game's own Ogg Vorbis decoder (`libvorbis.dll`) during the
+    audio shutdown: 3 of 16 loads for 1c and 0 of 13 for the plain relink, with none of our code on the path
+    (`docs/a3_linker_pass3.md`, "Finding").
 
 ## Measured, step by step
 
