@@ -247,10 +247,11 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       executable section, proved by launches 140 to 150 on the synthetic build 1c. Still to build before it:
       `.fnvr`, a read-only section for new read-only data past `.rdata`'s 4,020 bytes (hundreds of changed
       functions' EH tables and literals will not fit: the link refuses, by design). Unmeasured: rule 3 on writable
-      and uninitialised items, an exception unwinding through a copy's try blocks in `.fnvx`. Open finding: 1c's
-      exit after a load crashed in 2 of 4 undebugged runs (launches 142 and 143), cause unknown, no edit or section
-      implicated or cleared; every load test of a modified build runs at least twice, with WER's logging on if the
-      owner allows it.
+      and uninitialised items, an exception unwinding through a copy's try blocks in `.fnvx`. Finding: 1c's exit
+      after a load faults now and then inside the game's own Ogg Vorbis decoder (`libvorbis.dll`, `_vds_shared_init`)
+      during the audio shutdown, 3 of 16 loads against the plain relink's 0 of 13 (launches 142 to 176), with none of
+      our code on the path (`docs/a3_linker_pass3.md`, "Finding"); every load test of a modified build runs at least
+      twice with the probe's `--wer`, and a plain load now and then grows the baseline.
 - [ ] Add a debug build configuration (`/Od /Zi`) — the first time this engine has ever had one.
 
 ## Track B — spellcasting & spellcrafting
