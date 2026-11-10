@@ -3757,6 +3757,17 @@ class Linker:
                         stats['references of changed pieces: %s' % kind] += 1
                         continue
                     self.binding_expect.append((obj, s, n, off, typ, target, tname))
+                    tsym = obj.sym(tsi0)
+                    if typ == DIR32 and LITERAL.match(tname) and tsym is not None and tsym.section > 0 and \
+                            self.literal_is_original(obj, tsym, target):
+                        # (a literal of its object: kept where the plain piece's site reads it, as bind_literal keeps
+                        # a verified site's: its piece keyed at that original address; by name it had no place, and
+                        # in plain .rdata, before every key, it moved all of .rdata: full 1d's seven constants)
+                        self.literal_places[(obj.oid, tsym.section)].add((tsym.value, target))
+                        self.__dict__.setdefault('literal_sites', []).append((obj.name_of(tsi0), obj, s, n, target))
+                        stats['references of changed pieces: as the plain site (a literal of its own, kept at its '
+                              'original address)'] += 1
+                        continue
                     c = self.canon(target, code_only=typ == REL32 and sec.is_code, dry=True)
                     if self.resolves_to(obj, tsi, delta, target) or c == (obj.name_of(tsi), delta):
                         stats['references of changed pieces: as the plain site (already)'] += 1
