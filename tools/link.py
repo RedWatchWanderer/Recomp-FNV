@@ -9485,7 +9485,11 @@ def main():
                            holds=L.hold_records(), fills=L.fill_records(), changed_eh=L.changed_eh,
                            changed_data=L.changed_data_records(),
                            appended_section=getattr(L, 'appended_section', None),
-                           changed_literals=getattr(L, 'changed_literal_rows', [])), f, indent=0)
+                           changed_literals=getattr(L, 'changed_literal_rows', []),
+                           in_place=list(L.in_place.values()), copies=getattr(L, 'copy_rows', []),
+                           copies_refused=getattr(L, 'copies_refused', []),
+                           bindings=result.get('bindings as the plain piece'),
+                           appended_data=getattr(L, 'appended_data', None)), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
@@ -9686,6 +9690,13 @@ def main():
                         exe, os.path.join(out_dir, stem + '.map'))
                     L.log('binding drift: %d references checked, %d drift, %d not found' % (
                         drift['checked'], len(drift['drift']), drift['not_found']))
+                    keys_path = os.path.join(ROOT, 'tools', 'out', 'link_keys.json')
+                    if os.path.exists(keys_path):     # (the gate's result for the hold report, after the link)
+                        with open(keys_path, encoding='utf-8') as f:
+                            keys_rec = json.load(f)
+                        keys_rec['binding_gate'] = dict(drift, drift=drift['drift'][:400])
+                        with open(keys_path, 'w', encoding='utf-8') as f:
+                            json.dump(keys_rec, f, indent=0)
                     if not drift['ok']:
                         gate_failed = True
                         L.log('link.py: GATE FAILED: binding drift (a changed piece\'s reference its plain piece shares '
