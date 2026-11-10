@@ -326,12 +326,15 @@ class CoffEdit:
         values rebased. Each new section gets a section symbol (static, aux record: length, relocations, the old
         section's COMDAT number and selection, so an associative piece stays associative to the same parent). A
         relocation anywhere through the old section's symbol (symbol + offset in the field) follows the piece the
-        offset falls in. The caller makes sure no branch without a relocation crosses a cut."""
+        offset falls in. The caller makes sure no branch without a relocation crosses a cut. A3 pass 4: a section of
+        uninitialised data has no raw data (its size in SizeOfRawData, PointerToRawData 0): its pieces are extents
+        of it, with no raw pointer either, no bytes and no relocations to carve; symbols move as for any split."""
         cuts = sorted(set(cuts))
         h = self.section_header(sec)
         size, raw = struct.unpack_from('<II', self.data, h + 16)
         flags, = struct.unpack_from('<I', self.data, h + 36)
-        if not cuts or cuts[0] <= 0 or cuts[-1] >= size or not raw:
+        uninitialised = bool(flags & 0x80)      # IMAGE_SCN_CNT_UNINITIALIZED_DATA
+        if not cuts or cuts[0] <= 0 or cuts[-1] >= size or not (raw or uninitialised):
             raise ValueError('%s: cannot split section %d (%d bytes) at %s' % (self.name, sec, size, cuts))
         old_si = self.section_symbol.get(sec)
         if old_si is None:
@@ -354,7 +357,8 @@ class CoffEdit:
                     struct.pack_into('<I', self.data, hs + field, v + shift)
         self.symptr += shift
         struct.pack_into('<I', self.data, 8, self.symptr)
-        raw += shift
+        if raw:
+            raw += shift
         first = self.nsections + 1
         self.nsections += k
         struct.pack_into('<H', self.data, 2, self.nsections)
@@ -383,8 +387,8 @@ class CoffEdit:
             s = first + i - 1
             hs = self.section_header(s)
             mine = [(off - lo, si, typ) for off, si, typ in entries if lo <= off < hi]
-            struct.pack_into('<8sIIIIIIHHI', self.data, hs, name_field, 0, 0, hi - lo, raw + lo, 0, 0, 0, 0,
-                             flags & ~NRELOC_OVFL)
+            struct.pack_into('<8sIIIIIIHHI', self.data, hs, name_field, 0, 0, hi - lo, raw + lo if raw else 0, 0, 0,
+                             0, 0, flags & ~NRELOC_OVFL)
             if mine:                    # its own table, before the symbol table (as add_relocations writes)
                 table = (struct.pack('<IIH', len(mine) + 1, 0, 0) if len(mine) > 0xffff else b'') + \
                     b''.join(struct.pack('<IIH', *e) for e in mine)

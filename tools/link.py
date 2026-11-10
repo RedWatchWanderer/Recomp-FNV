@@ -102,7 +102,7 @@ from gen_rsrc import write_rsrc, fill_slack                                     
 from link_check import make_import_libs, parse, run_tool                                # noqa: E402
 from out_of_scope import hx                                                             # noqa: E402
 from pe_info import tls as tls_directory                                                # noqa: E402
-from x86_len import decode, DecodeError, PREFIXES                                       # noqa: E402
+from x86_len import decode, decode_fields, DecodeError, PREFIXES                        # noqa: E402
 from undefined_symbols import (Survey, TOOLCHAIN, IMAGE, RUNTIME_LIBS, DATA_REGIONS, link_objects,   # noqa: E402
                                section_kind, changed_function, piece_matches)
 
@@ -128,8 +128,22 @@ CONST_FLAGS = 0xC0000040        # IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM
 # data (0x60000040, the characteristics of your image's .bind), .fnvd new initialised writable data (0xC0000040); an
 # order object first on the line names .tls, CONST, .fnvx and .fnvd with empty contributions (write_order_object)
 APPENDED_CODE_SECTION, APPENDED_DATA_SECTION = '.fnvx', '.fnvd'
+# A3 pass 4: the binding rule rebinds a changed piece's references as its plain piece binds them (bind_as_plain); False
+# only in a measuring copy, to count the drift without rebinding
+BINDING_RULE = True
 ORDER_SECTIONS = (('.tls', 0xC0000040), ('CONST', CONST_FLAGS), (APPENDED_CODE_SECTION, 0x60000040),
                   (APPENDED_DATA_SECTION, 0xC0000040))
+# A3 pass 4 (docs/a3_linker_pass4.md, Part A): new read-only data past .rdata's slack goes to .fnvr (initialised data,
+# read only), which the order object names after .fnvd when a build uses it; uninitialised data past .data's slack
+# goes to .fnvu, merged into .fnvd on the line (/MERGE): an image section of uninitialised data only is laid right after
+# .text, before .rdata, whatever the order object says (measured with synthetic objects), so it cannot be a section of
+# its own; merged under a name that sorts after .fnvd it lies at .fnvd's tail, past its raw data, no file bytes. The
+# merge costs one LNK4254, accepted by its exact text
+READONLY_SECTION, READONLY_FLAGS = '.fnvr', 0x40000040
+UNINIT_SECTION = '.fnvu'
+MERGE_UNINIT = '/MERGE:%s=%s' % (UNINIT_SECTION, APPENDED_DATA_SECTION)
+LNK4254_UNINIT = "section '%s' (C0000080) merged into '%s' (C0000040) with different attributes" % (
+    UNINIT_SECTION, APPENDED_DATA_SECTION)
 
 
 def key_flags(key, flags):
@@ -141,6 +155,8 @@ def key_flags(key, flags):
         return flags & ~coff_lib.IMAGE_SCN_CNT_CODE | coff_lib.IMAGE_SCN_CNT_INITIALIZED_DATA
     if key.startswith('.idata$~'):
         return flags | SCN_MEM_WRITE
+    if key.startswith(READONLY_SECTION + '$'):     # (A3 pass 4: .fnvr is read only, never the import group's WRITE)
+        return flags & ~SCN_MEM_WRITE
     return flags
 # Stage 3c2: the DLLs the game ships in its own folder, whose export name tables give the hints of their imports (the
 # other DLLs your toolchain has no import library for, d3dx9_38 and dinput8, are read in Windows' 32-bit system folder)
@@ -2267,6 +2283,9 @@ class Linker:
         stats = collections.Counter()
         self.changed_functions = []     # (a modified build) listed functions whose bytes are not the original's
         self.changed_at = {}
+        self.in_place = {}              # (A3 pass 4, Part B) (oid, section) -> the shape test's row: changed in place
+        self.in_place_declined = []     # ... the in-place functions whose EH takes an unmeasured branch: appended instead
+        self.in_place_eh_places = set()  # ... (oid, section, start, end) of their EH code pieces of the original's shape
         self.changed_data_pieces = []   # (a modified build) data items whose bytes are not the original's (rule b)
         self.changed_spans_by_sec = {}  # ... their spans by section (id): same_structure and structure_prefix skip them
         self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
@@ -2298,6 +2317,16 @@ class Linker:
                                                            section_bytes=len(coff.sections[d.section].data)))
                         self.changed_at[(obj.oid, d.section)] = (a, size, d.index)
                         stats["listed functions whose bytes are not the original's (changed): placed, not verified"] += 1
+                        # (A3 pass 4, Part B: of the original's shape, it stays at its address: no hold, nothing
+                        # appended; still not verified, its references bound as its plain piece binds them, by name
+                        # where the edit made them: bind_as_plain)
+                        shape = self.shape_test(coff.sections[d.section], d.value, size, a) \
+                            if self.args.in_place == 'auto' else None
+                        if shape is not None:
+                            self.in_place[(obj.oid, d.section)] = dict(shape, object=obj.rel, address=hx(a),
+                                                                       symbol=name, size=size)
+                            self.changed_functions[-1]['in_place'] = True
+                            stats["... of them of the original's shape: in place (Part B)"] += 1
                         continue
                     work.append((d.section, d.value, d.value + size, a, True, None))
             for s in coff.symbols.values():
@@ -2681,7 +2710,9 @@ class Linker:
         append all of them, under grow the tables only (grow moves code, never data: the tables after a gap would stand
         off their original addresses modulo 16, which the alignment gate refuses). A stub or FuncInfo that another function
         uses too is the original's folded EH (one funclet and stub at 0x00eeb0f0 and one FuncInfo at 0x0113f3b0 serve
-        209 functions): not the function's own, left as it is. Returns counts; self.changed_eh lists the rows."""
+        209 functions): not the function's own, left as it is. A3 pass 4 (K1): the recipe's EH tails of the function
+        (`eh_tails` with it as parent) are its own EH code as the inventory's EH items are, held whole. Returns counts;
+        self.changed_eh lists the rows."""
         stats = collections.Counter()
         self.changed_eh, self.changed_eh_code, self.changed_eh_data = [], [], []
         self.changed_eh_sections = set()
@@ -2690,16 +2721,86 @@ class Linker:
         prog, sv = self.prog, self.sv
         uses = collections.Counter(prog.u32(p) for p in prog.sites)     # relocated dwords naming each address
         x = next(((lo, hi) for lo, hi, g in self.data_groups() if g == 'x'), None)
+        # (A3 pass 4, K1: a function's EH code the recipe lists as its EH tail, `eh_tails` with the function as parent,
+        # is its own EH, as an EH item of the inventory is: 13 of S1's changed functions have nothing else. Unheld, the
+        # original's tables there became an island of globals.obj whose pointers asked for the tail's funclets as code
+        # islands after the islands' last close: gen_code's KeyError, and the image's bytes back at those addresses)
+        tails = collections.defaultdict(list)
+        for u in self.units:
+            for t in u.get('eh_tails', []):
+                s = int(t['address'], 16)
+                tails[int(t['parent'], 16)].append((s, s + t['size']))
+
+        def eh_code(v, own):
+            """The original's EH code extent that holds v: an EH item of the inventory starting at v, or one of the
+            function's own recipe tails holding v (whole); None when neither does."""
+            it = sv.scope_item(v)
+            if it and it[0] == v and it[2]['cls'] == 'eh':
+                return it[0], it[1]
+            return next(((s, e) for s, e in own if s <= v < e), None)
         for (oid, secn), (a, size, si) in sorted(self.changed_at.items()):
             obj = self.objs_by_oid[oid]
+            if (oid, secn) in self.in_place:
+                # (A3 pass 4, Part B: an in-place function's own EH stays at its address when every piece of it is
+                # placed there, verified or a code piece of the original's shape. On the original's folded EH (a shared
+                # stub) it keeps that EH, its push bound as its plain site (bind_as_plain), its own EH sections dead as
+                # in the plain build, only when its edited EH is the original's: prove_eh on the edited object, as K6
+                # proves the plain one. Any other case is declined (the manager's G2 answer (a): no unmeasured branch):
+                # the function leaves the in-place set and is placed as any changed function, below)
+                stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) if eh_code(v, tails.get(a, []))),
+                            None)
+                declined = None
+                if stub is not None and uses[stub] > 1:
+                    proved, bad = self.prove_eh(obj.coff, secn, a)
+                    if not bad:
+                        self.in_place[(oid, secn)]['eh'] = "folded: the original's shared EH at %s, the push bound as " \
+                                                           "its plain site; its edited EH the original's (%d pieces)" % (
+                                                               hx(stub), len(proved))
+                        stats['in-place functions on the folded EH (its edited EH the original\'s)'] += 1
+                        continue
+                    declined = "on the original's folded EH, its edited EH not the original's: %s" % ('; '.join(
+                        '%s: %s' % b for b in bad[:2]))
+                else:
+                    pieces, reached = self.place_in_place_eh(obj, secn, a)
+                    if not reached:
+                        declined = 'an EH piece neither verified nor of the original\'s shape'
+                    elif any(how == "a table of its plain piece's size" for s, lo, hi, pa, ok, how in pieces):
+                        declined = 'an EH table not verified (of its plain piece\'s size: a branch no build measured)'
+                if declined:
+                    row = self.in_place.pop((oid, secn))
+                    self.in_place_declined.append(dict(object=row['object'], address=row['address'],
+                                                       symbol=row['symbol'], why=declined))
+                    for cf in self.changed_functions:
+                        if cf['object'] == obj.rel and cf['address'] == hx(a):
+                            cf.pop('in_place', None)
+                    stats['in place declined (its EH takes a branch no build measured): appended as any changed '
+                          'function'] += 1
+                else:
+                    self.in_place[(oid, secn)]['eh'] = 'none of its own' if not pieces else \
+                        'in place: %s' % dict(collections.Counter(how for s, lo, hi, pa, ok, how in pieces))
+                    for s, lo, hi, pa, ok, how in pieces:
+                        obj.places[s].append((lo, hi, pa, ok))
+                        obj.places[s].sort()
+                        if not ok and obj.coff.sections[s].is_code:     # (a code piece of the original's shape: placed
+                            self.in_place_eh_places.add((obj.oid, s, lo, hi))   # at its address, split_plan keys it)
+                        if not ok and not obj.coff.sections[s].is_code:     # (a table placed by its size: as rule
+                            self.changed_spans_by_sec.setdefault(id(obj.coff.sections[s]), []).append((lo, hi))  # b's)
+                        if obj.coff.sections[s].is_code:    # (its code owns the address, as a verified place does in
+                            at_start = [x for x in obj.coff.sections[s].symbols if x.value == lo and x.storage in (2, 3)]
+                            if at_start:                    # place_sections: no identity island copies it there)
+                                self.piece_owner[pa].append((obj, s, max(at_start, key=lambda x: x.storage).index))
+                    stats['in-place functions whose EH stays in place'] += bool(pieces)
+                    continue
             self.changed_eh_sections |= {(oid, s) for s, parent in obj.assoc.items() if parent == secn}
-            stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) for it in [sv.scope_item(v)]
-                         if it and it[0] == v and it[2]['cls'] == 'eh'), None)
+            own = tails.get(a, [])
+            stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) if eh_code(v, own)), None)
             if stub is None:
                 stats['changed functions without EH of their own in the original'] += 1
                 continue
-            item = sv.scope_item(stub)
-            fi = next((v for v in map(prog.u32, prog.sites_in(item[0], item[1])) if x and x[0] <= v < x[1]), None)
+            item = eh_code(stub, own)
+            if item[0] != stub:
+                stats['changed functions whose EH is a recipe EH tail (K1)'] += 1
+            fi = next((v for v in map(prog.u32, prog.sites_in(stub, item[1])) if x and x[0] <= v < x[1]), None)
             row = dict(object=obj.rel, function=hx(a), stub=hx(stub), funcinfo=hx(fi) if fi else None)
             tables = self.eh_tables(fi) if fi is not None else None
             if uses[stub] > 1 or fi is None or uses[fi] > 1 or tables is None:
@@ -2709,9 +2810,18 @@ class Linker:
                 continue
             data, funclets = tables
             code = []
-            for v in sorted({stub} | set(funclets)):
+            exact = self.proved_eh_code(obj, a, si)
+            if exact is not None:
+                # (A3 pass 4: the proved plain pieces' own extents: a recipe tail can cover a neighbour's funclets)
+                code = [list(x) for x in exact]
+                stats['changed functions whose EH code is held by its proved plain pieces\' extents'] += 1
+            for v in (() if exact is not None else sorted({stub} | set(funclets))):
                 it = sv.scope_item(v)
-                if not it or it[2]['cls'] != 'eh' or sv.region(v) != 'text':
+                if it and it[2]['cls'] == 'eh' and sv.region(v) == 'text':
+                    it = (it[0], it[1])
+                else:           # (K1: a funclet of the function's own recipe EH tail: the whole tail)
+                    it = next(((s, e) for s, e in own if s <= v < e), None)
+                if it is None:
                     stats['EH funclets of changed functions outside the inventory\'s EH items: not held'] += 1
                     continue
                 if code and it[0] <= code[-1][1]:
@@ -2730,9 +2840,122 @@ class Linker:
         self.changed_eh_data.sort()
         return stats
 
+    def proved_eh_code(self, obj, a, si):
+        """[(start, end)] of a changed function's original EH code (its handler stub and funclets), merged where they
+        touch: the extents of its plain object's EH code pieces at their proved original addresses (prove_eh), or None
+        where its EH is not proved (K6 refuses such a function) or there is no plain piece."""
+        c0 = self.plain_object(obj)
+        name = obj.original_name(si)
+        f0 = next((s.section for s in (c0.by_name.get(name, []) if c0 else ()) if 0 < s.section < len(c0.sections)
+                   and c0.sections[s.section].is_code), None)
+        if f0 is None:
+            return None
+        pieces, bad = self.prove_eh(c0, f0, a)
+        if bad or not pieces:
+            return None
+        out = []
+        for s, e in sorted((pa, pa + n) for name2, pa, n, code in pieces if code):
+            if out and s <= out[-1][1]:
+                out[-1][1] = max(out[-1][1], e)
+            else:
+                out.append([s, e])
+        return [tuple(x) for x in out]
+
     def in_changed_eh(self, s, e, spans):
         """True when [s, e) lies inside one of the spans (a changed function's original EH extents)."""
         return any(a <= s and e <= b for a, b in spans)
+
+    def shape_test(self, sec, start, size, a):
+        """Part B (A3 pass 4, the manager's G1): a changed code piece has the original's shape when it has the recipe's
+        size (past it, the original's fill, as plan_keys tests), the original's bytes decode to boundaries the new bytes
+        decode to as well, every instruction's head (prefixes, opcode bytes, ModRM, SIB: x86_len.decode_fields) is the
+        same in both, and every byte that differs, the relocated fields of either side set aside, lies in a
+        displacement, immediate or branch field. A relocated dword of the image at an instruction boundary is a jump
+        table in the code (gen_code's decode stops there too): from it on the bytes must be equal but for relocated
+        fields. A function of the original's shape keeps every instruction boundary, so a patch a plugin aims at one
+        stays on one; a function of another shape keeps append and hold. Returns None, or dict(bytes_differing: the
+        count outside relocated fields, fields: {kind: bytes}, jump_table: the offset where the decode stopped)."""
+        prog = self.prog
+        n = len(sec.data) - start
+        if n < size or (n > size and start == 0 and bytes(sec.data[size:]) != prog.read(a + size, n - size)):
+            return None
+        new, orig = bytes(sec.data[start:start + size]), prog.read(a, size)
+        if orig is None:
+            return None
+        masked = {off - start + k for off, si, typ in sec.relocs if start <= off < start + size for k in range(4)}
+        masked |= {p - a + k for p in prog.sites_in(a, a + size) for k in range(4)}
+        fields, count, i, table = collections.Counter(), 0, 0, None
+        while i < size:
+            if a + i in prog.site_set:
+                table = i
+                if any(new[k] != orig[k] and k not in masked for k in range(i, size)):
+                    return None
+                break
+            try:
+                m, head, fl = decode_fields(orig, i)
+                m2, head2, fl2 = decode_fields(new, i)
+            except DecodeError:
+                return None
+            if m != m2 or head != head2 or orig[i:i + head] != new[i:i + head] or i + m > size:
+                return None
+            for kind, o, s in fl:
+                d = sum(1 for k in range(i + o, i + o + s) if new[k] != orig[k] and k not in masked)
+                fields[kind] += d
+                count += d
+            i += m
+        return dict(bytes_differing=count, fields=dict(fields), jump_table=table)
+
+    def place_in_place_eh(self, obj, secn, a):
+        """Part B: an in-place function's own EH (its handler stub, funclets and tables in its associative sections),
+        found from its relocations at the original's sites (its instructions are at the original's offsets) and from
+        each piece placed, on: a piece is placed at the image's pointer there when its bytes are the original's
+        (verified, as in the plain build), or, not verified, a code piece of the original's shape (shape_test) or a
+        table of its plain piece's size (rule b's way). Returns (pieces placed [(section, start, end, address,
+        verified, how)], every piece of its EH reached) without placing anything: plan_changed_eh places them when every
+        piece is reached, and otherwise all of the function's EH follows rule a (one rule, no half)."""
+        prog = self.prog
+        coff = obj.coff
+        own = {s for s, p in obj.assoc.items() if p == secn}
+        if not own:
+            return [], True
+        cuts = {s: self.pieces_of(coff, s) for s in own}
+        c0 = self.plain_object(obj)
+        placed = {}
+        work = [(secn, 0, len(coff.sections[secn].data), a)]
+        while work:
+            s0, lo, hi, base = work.pop()
+            sec = coff.sections[s0]
+            for off, si, typ in sec.relocs:
+                if typ != DIR32 or not lo <= off < hi:
+                    continue
+                tsym = coff.symbols.get(si)
+                if tsym is None or tsym.section not in own:
+                    continue
+                p = base + off - lo
+                if p not in prog.site_set:
+                    continue
+                addend, = struct.unpack_from('<I', sec.data, off)
+                at = (prog.u32(p) - addend) & 0xffffffff
+                piece = next(((s, e, nm) for s, e, nm in cuts[tsym.section] if s <= tsym.value < e), None)
+                if piece is None or (tsym.section, piece[0]) in placed:
+                    continue
+                pa = at - (tsym.value - piece[0])
+                psec = coff.sections[tsym.section]
+                if self.piece_matches(psec, piece[0], piece[1], pa):
+                    how = 'verified'
+                elif psec.is_code and self.shape_test(psec, piece[0], piece[1] - piece[0], pa) is not None:
+                    how = "the original's shape"
+                elif not psec.is_code and c0 is not None and any(
+                        e - s == piece[1] - piece[0] for s0b in [next((x.section for x in c0.by_name.get(piece[2], [])
+                                                                      if 0 < x.section < len(c0.sections)), None)]
+                        if s0b for s, e, nm in self.pieces_of(c0, s0b) if nm == piece[2]):
+                    how = "a table of its plain piece's size"
+                else:
+                    return list(placed.values()), False
+                placed[(tsym.section, piece[0])] = (tsym.section, piece[0], piece[1], pa, how == 'verified', how)
+                work.append((tsym.section, piece[0], piece[1], pa))
+        reached = all((s, lo) in placed for s in own for lo, hi, nm in cuts[s])
+        return list(placed.values()), reached
 
     def changed_function(self, sec, start, size, a):
         """True for a modified build's changed function (undefined_symbols.changed_function, which the survey uses too):
@@ -3434,6 +3657,517 @@ class Linker:
         if ((a - 4) in prog.site_set and self.sv.region(prog.u32(a - 4)) == 'rdata' and first is not None
                 and self.sv.region(first) == 'text'):
             self.fake_vftables.add(a)
+
+    # -- the binding rule (A3 pass 4, the manager's G1): a changed piece binds as its plain piece binds in the image -----
+    def plain_object(self, obj):
+        """The plain object of obj's unit (--plain-objs, the same relative path), read once, or None."""
+        cache = self.__dict__.setdefault('_plain_objects', {})
+        if obj.oid not in cache:
+            path = os.path.join(self.args.plain_objs, obj.rel)
+            cache[obj.oid] = None
+            if os.path.exists(path):
+                with open(path, 'rb') as f:
+                    cache[obj.oid] = coff_lib.CoffObject(f.read(), obj.rel)
+        return cache[obj.oid]
+
+    @staticmethod
+    def pieces_of(coff, secn):
+        """[(start, end, name)] of a section cut at its symbols (labels and the section's own symbol aside): a function,
+        or the funclets and handler stub of an EH section, or the tables of an .xdata$x section, each named by its first
+        symbol."""
+        sec = coff.sections[secn]
+        syms = sorted((x.value, x.name) for x in sec.symbols if x.storage in (2, 3) and x.name != sec.name
+                      and x.value < len(sec.data))
+        out = []
+        for k, (v, name) in enumerate(syms):
+            if out and out[-1][0] == v:
+                continue
+            nxt = next((w for w, n in syms[k + 1:] if w > v), len(sec.data))
+            out.append((v, nxt, name))
+        return out
+
+    def plain_sites(self, c0, f0, a, fname):
+        """{piece name: {(target name, addend): {original target}}} of a changed function's plain piece and its own EH
+        pieces, as the plain build binds them: the function's plain section f0 is the original's at a (the matcher
+        verified it); its DIR32 relocations into its own associative sections place those pieces at the image's
+        pointer there, each checked byte for byte (piece_matches), and so on from them (the handler stub, the FuncInfo,
+        its maps, the funclets). Each relocation of a placed piece reads its original target in the image: a DIR32 at a
+        relocated site, a REL32 in code."""
+        prog = self.prog
+        assoc0 = {}
+        for s in c0.symbols.values():
+            if 0 < s.section < len(c0.sections) and s.storage == 3 and s.value == 0 and \
+                    s.name == c0.sections[s.section].name and s.aux and c0.sections[s.section].is_comdat and \
+                    c0.sections[s.section].comdat_selection == 5:
+                assoc0[s.section], = struct.unpack_from('<H', s.aux, 12)
+        own = {f0} | {s for s, p in assoc0.items() if p == f0}
+        cuts = {s: self.pieces_of(c0, s) for s in own}
+        placed = {}                     # (section, start) -> (end, original address, name)
+        cuts[f0] = [(0, len(c0.sections[f0].data), fname)]     # (the function: one piece, named by the function)
+        placed[(f0, 0)] = (len(c0.sections[f0].data), a, fname)
+        work = [(f0, 0)]
+        while work:
+            s0, lo = work.pop()
+            hi, base, name = placed[(s0, lo)]
+            sec = c0.sections[s0]
+            for off, si0, typ in sec.relocs:
+                if typ != DIR32 or not lo <= off < hi:
+                    continue
+                t = c0.symbols.get(si0)
+                if t is None or t.section not in own:
+                    continue
+                p = base + off - lo
+                if p not in prog.site_set:
+                    continue
+                addend, = struct.unpack_from('<I', sec.data, off)
+                at = (prog.u32(p) - addend) & 0xffffffff
+                piece = next(((s, e, n) for s, e, n in cuts[t.section] if s <= t.value < e), None)
+                if piece is None or (t.section, piece[0]) in placed:
+                    continue
+                pa = at - (t.value - piece[0])
+                if not self.piece_matches(c0.sections[t.section], piece[0], piece[1], pa):
+                    continue
+                placed[(t.section, piece[0])] = (piece[1], pa, piece[2])
+                work.append((t.section, piece[0]))
+        out = {}
+        for (s0, lo), (hi, base, name) in placed.items():
+            sec = c0.sections[s0]
+            rows = out.setdefault(name, {})
+            for off, si0, typ in sec.relocs:
+                if not lo <= off < hi or typ not in (DIR32, REL32):
+                    continue
+                t = c0.symbols.get(si0)
+                if t is None:
+                    continue
+                p = base + off - lo
+                if typ == DIR32 and p in prog.site_set:
+                    addend, = struct.unpack_from('<I', sec.data, off)
+                    target = (prog.u32(p) - addend) & 0xffffffff
+                elif typ == REL32 and sec.is_code and self.sv.region(p) == 'text':
+                    addend, = struct.unpack_from('<i', sec.data, off)
+                    target = (p + 4 + prog.s32(p) - addend) & 0xffffffff
+                else:
+                    continue
+                rows.setdefault((t.name, addend & 0xffffffff), set()).add(target)
+        return out
+
+    def prove_eh(self, c0, f0, a):
+        """K6 (A3 pass 4, the manager's G1 answer): whether the plain build proves a function's EH is the original's.
+        From the plain function's section f0 (the original's at a: the matcher verified it), its relocations into its own
+        associative sections at the original's sites give each EH piece's original address (the image's pointer there),
+        and so on from each piece proved (the handler stub, the FuncInfo, its maps and handler arrays, the funclets). A
+        piece is proved when its bytes are the original's there outside its relocated fields (piece_matches: what
+        differs is relocated, and the binding rule binds it as the image has it). Where the push names a shared stub
+        (the original's folded EH), the pieces are checked against the folded EH's pieces in the image, the same way.
+        Not proved: a piece that differs in a plain byte (an immediate, a displacement: the plain build put an island of
+        the image's bytes there), one the original reaches through no pointer, one reached from nothing. Returns
+        (proved [(piece, original address, bytes, code)], not proved [(piece, why)]); both empty for a function with no
+        EH."""
+        prog = self.prog
+        assoc0 = {}
+        for s in c0.symbols.values():
+            if 0 < s.section < len(c0.sections) and s.storage == 3 and s.value == 0 and \
+                    s.name == c0.sections[s.section].name and s.aux and c0.sections[s.section].is_comdat and \
+                    c0.sections[s.section].comdat_selection == 5:
+                assoc0[s.section], = struct.unpack_from('<H', s.aux, 12)
+        own = {s for s, q in assoc0.items() if q == f0 and not c0.sections[s].name.startswith('.debug$')}
+        if not own:
+            return [], []
+        cuts = {s: self.pieces_of(c0, s) for s in own}
+        placed, bad = {}, []
+        work = [(f0, 0, len(c0.sections[f0].data), a)]
+        while work:
+            s0, lo, hi, base = work.pop()
+            sec = c0.sections[s0]
+            for off, si0, typ in sec.relocs:
+                if typ != DIR32 or not lo <= off < hi:
+                    continue
+                tsym = c0.symbols.get(si0)
+                if tsym is None or tsym.section not in own:
+                    continue
+                piece = next(((s, e, n) for s, e, n in cuts[tsym.section] if s <= tsym.value < e), None)
+                if piece is None or (tsym.section, piece[0]) in placed:
+                    continue
+                site = base + off - lo
+                if site not in prog.site_set:
+                    placed[(tsym.section, piece[0])] = None
+                    bad.append((piece[2], 'the original holds no pointer at %s, where the plain piece names it' % hx(site)))
+                    continue
+                addend, = struct.unpack_from('<I', sec.data, off)
+                pa = ((prog.u32(site) - addend) & 0xffffffff) - (tsym.value - piece[0])
+                if not self.piece_matches(c0.sections[tsym.section], piece[0], piece[1], pa):
+                    placed[(tsym.section, piece[0])] = None
+                    bad.append((piece[2], 'not the original\'s at %s outside its relocated fields' % hx(pa)))
+                    continue
+                placed[(tsym.section, piece[0])] = pa
+                work.append((tsym.section, piece[0], piece[1], pa))
+        for s in sorted(own):
+            for lo, hi, n in cuts[s]:
+                if (s, lo) not in placed:
+                    bad.append((n, 'reached from nothing in the original'))
+        out = []
+        for (s, lo), pa in sorted(placed.items()):
+            if pa is not None:
+                hi, name = next((h2, n) for l2, h2, n in cuts[s] if l2 == lo)
+                out.append((name, pa, hi - lo, c0.sections[s].is_code))
+        return out, bad
+
+    def plan_eh_gate(self):
+        """K6, the gate (A3 pass 4, the manager's G1 answer): a changed function's EH is used (moved by rule a, kept in
+        place, or shared through a folded stub) only where the plain build proves the object's EH for that function is
+        the original's (prove_eh, on --plain-objs' object of its unit); a changed function with a piece not proved is
+        refused, naming the function and the piece: the source's EH is not the original's, fix the source first. Measured
+        on S1: a decomp funclet that calls a one-argument stand-in delete where the original's pushes the allocation's
+        size (0x14) and calls 0x00aa1460; moved with its function (rule a), or with the original's folded EH kept, a
+        changed function would run the wrong funclet. Also counts the tree's K6 debt: every listed function with EH of
+        its own whose plain EH is not proved, changed or not (eh_debt). Counts; refusals in eh_refused."""
+        stats = collections.Counter()
+        self.eh_refused, self.eh_debt = [], []
+        plain_is_self = os.path.normcase(os.path.abspath(self.args.objs)) == \
+            os.path.normcase(os.path.abspath(self.args.plain_objs))
+        changed = {(oid, si) for (oid, s), (a, size, si) in self.changed_at.items()}
+        for obj in self.objs:
+            c0 = obj.coff if plain_is_self else self.plain_object(obj)
+            if c0 is None:
+                continue
+            for name, (a, size) in sorted(obj.listed.items()):
+                f0 = next((s.section for s in c0.by_name.get(name, []) if 0 < s.section < len(c0.sections)
+                           and c0.sections[s.section].is_code), None)
+                if f0 is None:
+                    continue
+                proved, bad = self.prove_eh(c0, f0, a)
+                if not proved and not bad:
+                    continue
+                stats['listed functions with EH of their own in the plain objects'] += 1
+                if not bad:
+                    continue
+                stats["... whose EH the plain build does not prove the original's (the tree's K6 debt)"] += 1
+                self.eh_debt.append(dict(address=hx(a), function=name, object=obj.rel, pieces=['%s: %s' % b for b in bad]))
+                d = next((x for x in obj.coff.by_name.get(name, []) if x.section > 0), None)
+                if d is not None and (obj.oid, d.index) in changed:
+                    self.eh_refused.append('%s (%s, %s): %s' % (name, hx(a), obj.rel, '; '.join(
+                        '%s: %s' % b for b in bad[:3])))
+                    stats['changed functions refused (K6)'] += 1
+        return stats
+
+    def resolves_to(self, obj, si, delta, target):
+        """True when the link is sure to resolve symbol si of obj plus delta to original address target: a definition
+        of obj placed there, or a name link.py generates at that address. Not a name the units' maps give the address
+        (addr_of_name, global_addr): the link binds a name to its definition, and where the runtime or another object
+        defines it, that is elsewhere (S1c: _sprintf_s, which the maps give the game's wrapper at 0x00406d00, is the
+        runtime's; the caller compares with canon's owner name instead)."""
+        if obj.section_of(si) > 0:
+            s = obj.sym(si)
+            at, ok = obj.site(s.section, s.value)
+            return at is not None and at + delta == target
+        m = GENERATED.match(obj.name_of(si))
+        return m is not None and int(m.group(2), 16) + delta == target
+
+    def bind_as_plain(self):
+        """The binding rule (A3 pass 4, the manager's G1). A verified piece of the plain build ends with every relocated
+        field equal to the image's, whatever the decomp's name at that site stands for; a changed piece is not verified
+        and binds by name, so where the name is the decomp's stand-in its copy silently reached another entity (S1: a
+        catch's type descriptor named in a unit's namespace, which the CRT's name comparison no longer matches; unlisted
+        destructors its funclets jump to; measured as binding drift). So a changed piece (a changed function, its
+        funclets and handler stub, its EH tables) binds a reference as its plain piece binds it in the image, wherever
+        the plain object's same piece has a reference to the same name with the same addend (plain_sites); a reference
+        the plain piece lacks binds by name. Not where the target is the changed function's own code, funclets, tables
+        or labels, a data item the build changed (rules b and 3), another changed function (its name is at its address:
+        the hold, or the code in place), or a $SG literal (rule 1 binds those by their bytes); and by name where one name
+        and addend reach two targets among the plain piece's sites (reported). Each reference is recorded with its
+        expected target for the gate (check_binding_drift). None in the unmodified build. Counts."""
+        stats = collections.Counter()
+        self.binding_rows, self.binding_expect = [], []
+        changed_starts = {a for a, size, si in self.changed_at.values()}
+        items = [(int(d['address'], 16), int(d['address'], 16) + max(d['original_extent'], d['bytes'], 1))
+                 for d in getattr(self, 'changed_data_pieces', ())]
+        for (oid, secn), (a, size, si) in sorted(self.changed_at.items()):
+            obj = self.objs_by_oid[oid]
+            c0 = self.plain_object(obj)
+            fname = obj.original_name(si)
+            f0 = next((s.section for s in (c0.by_name.get(fname, []) if c0 else ()) if 0 < s.section < len(c0.sections)
+                       and c0.sections[s.section].is_code), None)
+            if f0 is None:
+                stats['changed functions with no plain piece (by name, as before)'] += 1
+                continue
+            plain = self.plain_sites(c0, f0, a, fname)
+            mine = {secn} | {s for s, p in obj.assoc.items() if p == secn}
+            if str(getattr(self, 'in_place', {}).get((oid, secn), {}).get('eh', '')).startswith('folded'):
+                mine = {secn}       # (A3 pass 4: in place on the folded EH: its own EH sections are no pieces of its own)
+            for s in sorted(mine):
+                sec = obj.coff.sections[s]
+                if s in obj.remove or s in obj.drop:
+                    continue
+                pieces = self.pieces_of(obj.coff, s)
+                for n, (off, tsi0, typ) in enumerate(sec.relocs):
+                    if n in obj.drop_rel.get(s, ()) or typ not in (DIR32, REL32):
+                        continue
+                    piece = fname if s == secn else next((name for lo, hi, name in pieces if lo <= off < hi), None)
+                    want = plain.get(piece)
+                    tsi, delta = obj.target(s, n)
+                    tname = obj.original_name(tsi0)
+                    addend = struct.unpack_from('<I' if typ == DIR32 else '<i', sec.data, off)[0] & 0xffffffff
+                    kind = None
+                    if obj.section_of(tsi0) in mine:
+                        kind = 'own piece'
+                    elif LITERAL.match(tname) and tname.startswith('$SG'):
+                        kind = 'literal (rule 1, by its bytes)'
+                    targets = (want or {}).get((tname, addend))
+                    if kind is None and not targets:
+                        kind = 'by name (the plain piece has no such reference)'
+                    if kind is None and len(targets) > 1:
+                        kind = 'by name (one name and addend, two targets in the plain piece)'
+                        self.binding_rows.append(dict(object=obj.rel, function=hx(a), section=s, offset=off,
+                                                      name=tname, targets=sorted(hx(x) for x in targets)))
+                    if kind is None:
+                        target = next(iter(targets))
+                        if target in changed_starts:
+                            kind = 'a changed function (its name at its address)'
+                        elif any(lo <= target < hi for lo, hi in items):
+                            kind = 'a changed data item (rules b and 3)'
+                    if kind is not None:
+                        stats['references of changed pieces: %s' % kind] += 1
+                        continue
+                    self.binding_expect.append((obj, s, n, off, typ, target, tname))
+                    tsym = obj.sym(tsi0)
+                    if typ == DIR32 and LITERAL.match(tname) and tsym is not None and tsym.section > 0 and \
+                            self.literal_is_original(obj, tsym, target):
+                        # (a literal of its object: kept where the plain piece's site reads it, as bind_literal keeps
+                        # a verified site's: its piece keyed at that original address; by name it had no place, and
+                        # in plain .rdata, before every key, it moved all of .rdata: full 1d's seven constants)
+                        self.literal_places[(obj.oid, tsym.section)].add((tsym.value, target))
+                        self.__dict__.setdefault('literal_sites', []).append((obj.name_of(tsi0), obj, s, n, target))
+                        stats['references of changed pieces: as the plain site (a literal of its own, kept at its '
+                              'original address)'] += 1
+                        continue
+                    c = self.canon(target, code_only=typ == REL32 and sec.is_code, dry=True)
+                    if self.resolves_to(obj, tsi, delta, target) or c == (obj.name_of(tsi), delta):
+                        stats['references of changed pieces: as the plain site (already)'] += 1
+                        continue
+                    if c is None:
+                        stats['references of changed pieces: the plain site\'s target has no owner (by name)'] += 1
+                        self.binding_rows.append(dict(object=obj.rel, function=hx(a), section=s, offset=off,
+                                                      name=tname, target=hx(target), why='no owner'))
+                        continue
+                    what = ('RTTI' if tname.startswith('??_R') else 'throw info' if tname.startswith(('__TI', '__CT'))
+                            else 'code' if self.sv.region(target) == 'text' else 'data')
+                    said = self.addr_of_name.get(obj.name_of(tsi), self.global_addr.get(obj.name_of(tsi)))
+                    maps = said is not None and said + delta == target
+                    stats['references of changed pieces: as the plain site (rebound: %s%s)' % (
+                        what, "; the units' maps give its name that address" if maps else '')] += 1
+                    self.binding_rows.append(dict(object=obj.rel, function=hx(a), section=s, offset=off, name=tname,
+                                                  target=hx(target), bound_to=c[0], kind=what, maps_agree=maps))
+                    if BINDING_RULE:
+                        obj.redirect[(s, n)] = (obj.ext(c[0]), c[1])
+        return stats
+
+    def function_signature(self, coff, name):
+        """(bytes, relocations [(offset, type, target name)]) of the code piece a function name starts in coff (to the
+        section's next symbol), or None where coff defines no code under that name."""
+        d = next((s for s in coff.by_name.get(name, []) if 0 < s.section < len(coff.sections) and s.storage == 2
+                  and coff.sections[s.section].is_code), None)
+        if d is None:
+            return None
+        sec = coff.sections[d.section]
+        end = next((e for s, e, n in self.pieces_of(coff, d.section) if s == d.value), len(sec.data))
+        rel = tuple(sorted((off - d.value, typ, coff.symbols[si].name if si in coff.symbols else '#%d' % si)
+                           for off, si, typ in sec.relocs if d.value <= off < end))
+        return bytes(sec.data[d.value:end]), rel
+
+    def plan_copies(self):
+        """K4 (A3 pass 4, the manager's G1): the copies of a listed function in other objects (inline COMDATs and the
+        duplicates plan_duplicates kills) must not diverge unseen. The image has one function per address, and the
+        unit that lists it owns it; moving that ownership to another object is not cheap here (the listing drives the
+        owner, its keys, its hold and the survey), so: a copy changed (against its unit's plain object, --plain-objs)
+        while the owner is not is refused, since its edit would be dropped without a word (S1's two non-owner edits,
+        killed by plan_duplicates); two changed variants that differ, the owner's and a copy's, are refused, naming
+        both units; and an owner changed while copies stay the plain's is a report row ("copies left as the
+        original's", by unit), every one of them bound to the owner (its hold, or its code in place) as in the plain
+        build. None in the unmodified build (--objs the plain folder: nothing to compare). Counts."""
+        stats = collections.Counter()
+        self.copy_rows, self.copies_refused = [], []
+        if os.path.normcase(os.path.abspath(self.args.objs)) == os.path.normcase(os.path.abspath(self.args.plain_objs)):
+            return stats
+        differs = {}
+
+        def changed_object(o):
+            if o.oid not in differs:
+                p = os.path.join(self.args.plain_objs, o.rel)
+                differs[o.oid] = not os.path.exists(p) or open(p, 'rb').read() != open(o.path, 'rb').read()
+            return differs[o.oid]
+        owners_changed = {(oid, self.objs_by_oid[oid].original_name(si)) for (oid, s), (a, size, si) in
+                          self.changed_at.items()}
+        for obj in self.objs:
+            for name, (a, size) in sorted(obj.listed.items()):
+                # (an object that lists the name itself owns a function of its own under it, at its own address:
+                # the decomp names two functions alike, and the link renames the second apart; no copy)
+                ds = [d for d in self.sv.defs.get(name, ()) if d[1] == 'code' and d[0] != obj.oid
+                      and d[0] in self.objs_by_oid and name not in self.objs_by_oid[d[0]].listed]
+                if not ds:
+                    continue
+                mine = (obj.oid, name) in owners_changed
+                own_sig = self.function_signature(obj.coff, name) if mine else None
+                left, varied = [], []
+                for oid, kind, sel, sz in ds:
+                    o = self.objs_by_oid[oid]
+                    if o is obj or not changed_object(o):
+                        left.append(o.rel)
+                        continue
+                    c0 = self.plain_object(o)
+                    sig = self.function_signature(o.coff, name)
+                    if c0 is not None and sig == self.function_signature(c0, name):
+                        left.append(o.rel)
+                        continue
+                    varied.append((o, sig))
+                stats['listed functions with copies in other objects'] += 1
+                # (the code a unit compiles a source into: its compiler and its optimisation flags, /O*; /GF and the
+                # like change the names of its literals, not its code)
+                compile_of = lambda x: (x.unit.get('compiler'), tuple(sorted(f for f in x.unit.get('flags', ())
+                                                                             if f.startswith('/O'))))
+                for o, sig in varied:
+                    if compile_of(o) != compile_of(obj):
+                        # (a unit of other flags compiles the same source into other code, in the plain build too, and
+                        # inlines otherwise; the link resolves the name to the owner: its own code is never the
+                        # function at the address, changed or not. A row, whether the owner changed or not)
+                        self.copy_rows.append(dict(name=name, address=hx(a), owner=obj.rel, owner_changed=mine,
+                                                   changed_copy=o.rel, why='another compile (compiler or optimisation): '
+                                                                           'not compared'))
+                        stats['copies changed, of another compile than their owner (compiler or /O): not compared'] += 1
+                    elif not mine:
+                        self.copies_refused.append('%s (%s): the copy in %s changed, its owner in %s did not' % (
+                            name, hx(a), o.rel, obj.rel))
+                        stats['copies changed while their owner is not: refused'] += 1
+                    elif sig != own_sig:
+                        self.copies_refused.append('%s (%s): two changed variants, the owner\'s in %s and %s\'s' % (
+                            name, hx(a), obj.rel, o.rel))
+                        stats['copies changed otherwise than their owner: refused'] += 1
+                    else:
+                        stats['copies changed as their owner'] += 1
+                if mine and left:
+                    self.copy_rows.append(dict(name=name, address=hx(a), owner=obj.rel, left_as_the_original=left))
+                    stats["changed owners with copies left as the original's"] += 1
+                    stats["copies left as the original's"] += len(left)
+        return stats
+
+    def check_binding_drift(self, exe, mapfile):
+        """The binding rule's gate (A3 pass 4, the manager's G1), after the link, under --placement append (where every
+        original piece keeps its address, so the image's target is the relink's): every reference of a changed piece
+        that its plain piece shares (bind_as_plain's binding_expect, the exemptions counted apart there) must reach in
+        the relink the target its plain site reaches in the image. Anything else is binding drift: a refusal, as the
+        RVA-0 gate is. Reads the relink's field at each site, the piece's address from the map (its first name, of its
+        own object)."""
+        from pe_info import Image
+        img = Image(exe)
+        at = {}
+        with open(mapfile, encoding='latin-1') as f:
+            for line in f:
+                m = MAP_LINE.match(line)
+                if m and not line.lstrip().startswith('0000:'):
+                    at.setdefault((m.group(1), os.path.basename(m.group(3)).lower()), int(m.group(2), 16))
+                    at.setdefault((m.group(1), None), int(m.group(2), 16))
+
+        def u32(va):
+            try:
+                return struct.unpack_from('<I', img.data, img.off(va - img.base))[0]
+            except (ValueError, struct.error):
+                return None
+        out = dict(checked=0, drift=[], not_found=0, not_found_rows=[])
+        cuts = {}
+        starts = {}
+
+        def same_bytes(sec, va):
+            # (the section's bytes at va in the relink, its relocated fields set aside)
+            if not sec.data:
+                return True
+            try:
+                o = img.off(va - img.base)
+            except ValueError:
+                return False
+            got = img.data[o:o + len(sec.data)]
+            if len(got) != len(sec.data):
+                return False
+            fields = set()
+            for off2, si2, typ2 in sec.relocs:
+                fields.update(range(off2, off2 + 4))
+            return all(got[k] == sec.data[k] for k in range(len(sec.data)) if k not in fields)
+
+        def section_start(obj, s, base, depth):
+            """Where section s of obj starts in the relink: from a name of it the map gives, or from a DIR32 pointer
+            to it in another section of obj whose start is known (to two steps), the section's bytes checked there.
+            None where neither finds it."""
+            key = (obj.oid, s)
+            if key in starts:
+                return starts[key]
+            starts[key] = None
+            sec = obj.coff.sections[s]
+            found = None
+            if key not in cuts:
+                cuts[key] = self.pieces_of(obj.coff, s)
+            for lo, hi, name in cuts[key]:
+                v = at.get((name, base))
+                if v is not None:
+                    found = v - lo
+                    break
+            if found is None and key in self.changed_at:
+                si = self.changed_at[key][2]
+                v = at.get((obj.name_of(si), base))
+                found = None if v is None else v - obj.sym(si).value
+            if found is None and depth < 2:
+                for s2 in range(1, len(obj.coff.sections)):
+                    if s2 == s or s2 in obj.remove or s2 in obj.drop or found is not None:
+                        continue
+                    sec2 = obj.coff.sections[s2]
+                    for n2, (off2, si2, typ2) in enumerate(sec2.relocs):
+                        t = obj.coff.symbols.get(si2)
+                        if typ2 != DIR32 or t is None or t.section != s or n2 in obj.drop_rel.get(s2, ()) or \
+                                (s2, n2) in obj.redirect:
+                            continue
+                        b2 = section_start(obj, s2, base, depth + 1)
+                        v = None if b2 is None else u32(b2 + off2)
+                        if v is None:
+                            continue
+                        addend, = struct.unpack_from('<I', sec2.data, off2)
+                        cand = (v - addend - t.value) & 0xffffffff
+                        if same_bytes(sec, cand):
+                            found = cand
+                            break
+            starts[key] = found
+            return found
+        for obj, s, n, off, typ, target, tname in getattr(self, 'binding_expect', ()):
+            if (obj.oid, s) not in cuts:
+                cuts[(obj.oid, s)] = self.pieces_of(obj.coff, s)
+            piece = next(((lo, name) for lo, hi, name in cuts[(obj.oid, s)] if lo <= off < hi), None)
+            if (obj.oid, s) in self.changed_at:
+                si = self.changed_at[(obj.oid, s)][2]
+                piece = (obj.sym(si).value, obj.name_of(si))
+            if piece is None:
+                out['not_found'] += 1
+                out['not_found_rows'].append(dict(object=obj.rel, section=s, offset=off, name=tname, why='no piece'))
+                continue
+            base = obj.rel and os.path.basename(obj.rel).lower()
+            va = at.get((piece[1], base))
+            if va is None:
+                start = section_start(obj, s, base, 0)
+                va = None if start is None else start + piece[0]
+            if va is None:
+                out['not_found'] += 1
+                out['not_found_rows'].append(dict(object=obj.rel, section=s, offset=off, name=tname, piece=piece[1],
+                                                  why='the map has no name of its section, and no pointer to it from '
+                                                      'a piece it names'))
+                continue
+            site = va - piece[0] + off
+            v = u32(site)
+            sec = obj.coff.sections[s]
+            addend = struct.unpack_from('<I' if typ == DIR32 else '<i', sec.data, off)[0]
+            want = (target + addend) & 0xffffffff
+            got = v if typ == DIR32 else ((site + 4 + v) & 0xffffffff if v is not None else None)
+            out['checked'] += 1
+            if got != want:
+                out['drift'].append(dict(object=obj.rel, piece=piece[1], offset=off, site=hx(site), name=tname,
+                                         expected=hx(target), found=hx((got - addend) & 0xffffffff)
+                                         if got is not None else None))
+        out['ok'] = not out['drift'] and not out['not_found']
+        return out
 
     def in_changed_code(self, obj, secn):
         """True for a changed function's own section or one of its EH sections (a modified build)."""
@@ -4279,7 +5013,8 @@ class Linker:
         live = self.live_piece_starts.get((obj.oid, sec.index))
         if len(cuts) < 3 or live is None:
             return None
-        place_at = {(s, e): a for s, e, a, ok in obj.places.get(sec.index, ()) if ok}     # verified, as a whole
+        place_at = {(s, e): a for s, e, a, ok in obj.places.get(sec.index, ())      # verified, as a whole; or an
+                    if ok or (obj.oid, sec.index, s, e) in getattr(self, 'in_place_eh_places', ())}  # in-place EH piece
         pieces = []
         for lo, hi in zip(cuts, cuts[1:]):
             pieces.append((lo, hi, None if lo not in live else place_at.get((lo, hi), 'live')))
@@ -4340,7 +5075,8 @@ class Linker:
                     # (a modified build: a changed function keeps its key, its original address, and takes the
                     # compiler's 16, docs/milestone3_plan.md, "The rule for a modified build", 3)
                     kind = 'listed function of another size than the recipe\'s (changed)'
-                held = self.changed_at.get((obj.oid, sec.index)) if self.args.placement == 'append' else None
+                held = self.changed_at.get((obj.oid, sec.index)) if self.args.placement == 'append' and \
+                    (obj.oid, sec.index) not in self.in_place else None     # (A3 pass 4: in place, no hold)
                 if held:
                     # (append and hold: the changed function's new code after every original piece of .text, aligned
                     # as its compiler aligns code; its original extent held at its address by a jmp to it, plan_holds;
@@ -4544,7 +5280,9 @@ class Linker:
         groups = (('code', '.text', ('.text$~',)), ('read-only data', '.rdata', ('.idata$~', '.xdata$x~')),
                   ('uninitialised data', '.data', ('.bss$G~',)),
                   ('code (new section)', APPENDED_CODE_SECTION, (APPENDED_CODE_SECTION + '$~',)),
-                  ('initialised writable data (new section)', APPENDED_DATA_SECTION, (APPENDED_DATA_SECTION + '$~',)))
+                  ('initialised writable data (new section)', APPENDED_DATA_SECTION, (APPENDED_DATA_SECTION + '$~',)),
+                  ('read-only data (new section)', READONLY_SECTION, (READONLY_SECTION + '$~',)),
+                  ("uninitialised data (new section, merged at .fnvd's tail)", UNINIT_SECTION, (UNINIT_SECTION + '$~',)))
         pieces = collections.defaultdict(list)
         for obj in self.objs + self.members:
             for secn, (key, align) in obj.keys.items():
@@ -4623,10 +5361,64 @@ class Linker:
         self.appended_section = rec
         return rec
 
+    def plan_appended_data(self):
+        """A3 pass 4, Part A: where new read-only and uninitialised data go, once every data key is known (after
+        plan_data_keys), by --appended-section as for the code (plan_appended_section): auto keeps all of a group in its
+        section's slack while all of it fits (.rdata's for read-only data, .data's for uninitialised) and moves all of it
+        when it does not, never half and half; always moves it whenever there is any; never leaves it, and the slack's
+        refusal stands. Read-only data (append only; under grow .xdata$x~ stays): every .idata$~<n> becomes .fnvr$~<n>,
+        initialised read-only data (key_flags drops the import group's WRITE). Uninitialised data (both placements, as
+        new writable data goes to .fnvd under both): every .bss$G~<n> becomes .fnvu$~<n>, merged into .fnvd on the line.
+        The plain build has neither: nothing changes. Returns the record for link.json."""
+        opt = self.args.appended_section
+        layout = {g['group']: g for g in self.appended_layout()}
+        rec = {}
+        for group, old, new, ok in (('read-only data', '.idata$~', READONLY_SECTION + '$~', self.args.placement == 'append'),
+                                    ('uninitialised data', '.bss$G~', UNINIT_SECTION + '$~', True)):
+            g = layout[group]
+            move = ok and opt != 'never' and g['pieces'] > 0 and (opt == 'always' or not g['fits'])
+            if not g['pieces']:
+                why = 'no new piece'
+            elif move:
+                why = '--appended-section always' if opt == 'always' else \
+                    "past %s's slack (%d bytes needed, %d free)" % (g['section'], g['needed'], g['available'])
+            elif not ok:
+                why = 'grow: .xdata$x~ (append only)'
+            elif g['fits']:
+                why = "within %s's slack" % g['section']
+            else:
+                why = "past %s's slack: refused (--appended-section never)" % g['section']
+            r = dict(pieces=g['pieces'], bytes=g['needed'], slack=g['available'],
+                     section=new[:-2] if move else g['section'], why=why)
+            if move:
+                n = 0
+                for obj in self.objs + self.members:
+                    for secn, (key, align) in sorted(obj.keys.items()):
+                        if key.startswith(old):
+                            obj.keys[secn] = (new + key[len(old):], align)
+                            obj.flags[secn] = key_flags(obj.keys[secn][0], obj.coff.sections[secn].flags)
+                            n += 1
+                    for secn, rows in obj.splits.items():
+                        for row in rows:
+                            if row[2] and row[2].startswith(old):
+                                row[2] = new + row[2][len(old):]
+                                n += 1
+                r['pieces_moved'] = n
+            rec[group] = r
+        self.appended_data = rec
+        return rec
+
+    def uses_section(self, name):
+        """True when a contribution of the objects or the members is keyed into image section `name`."""
+        return any(key.startswith(name + '$') for obj in self.objs + self.members for key, align in obj.keys.values()) or \
+            any(row[2] and row[2].startswith(name + '$') for obj in self.objs + self.members
+                for rows in obj.splits.values() for row in rows)
+
     def uses_new_sections(self):
-        """True when a contribution is keyed into .fnvx or .fnvd: the link then needs the order object first on its
-        line (write_order_object)."""
-        prefixes = (APPENDED_CODE_SECTION + '$', APPENDED_DATA_SECTION + '$')
+        """True when a contribution is keyed into .fnvx, .fnvd, .fnvr or .fnvu: the link then needs the order object
+        first on its line (write_order_object)."""
+        prefixes = (APPENDED_CODE_SECTION + '$', APPENDED_DATA_SECTION + '$', READONLY_SECTION + '$',
+                    UNINIT_SECTION + '$')
         return any(key.startswith(prefixes) for obj in self.objs + self.members for key, align in obj.keys.values()) or \
             any(row[2] and row[2].startswith(prefixes) for obj in self.objs + self.members
                 for rows in obj.splits.values() for row in rows)
@@ -8191,7 +8983,7 @@ def write_aliases(pairs, path):
     return path
 
 
-def write_order_object(path):
+def write_order_object(path, readonly=False):
     """A3 pass 3: order.obj, first on the line of a link that keys a contribution into .fnvx or .fnvd. link.exe creates
     .text, .rdata and .data first whatever the input order, then every other image section in the order the line first
     names it, .rsrc and .reloc last (the section-ordering experiment, docs/a3_linker_pass3.md): CONST is first named by
@@ -8201,8 +8993,8 @@ def write_order_object(path):
     @feat.00 (counted in the Rich header's record of objects without @comp.id, as code.obj and globals.obj are)."""
     w = CoffWriter()
     w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
-    for name, flags in ORDER_SECTIONS:
-        w.section(name, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1, bytearray(), 0)
+    for name, flags in ORDER_SECTIONS + (((READONLY_SECTION, READONLY_FLAGS),) if readonly else ()):
+        w.section(name, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1, bytearray(), 0)   # (A3 pass 4: .fnvr when used)
     w.write(path)
     return path
 
@@ -8313,6 +9105,13 @@ def main():
                          "never: no new image section; past the slack, and for new initialised writable data, a refusal "
                          "with the numbers. The unmodified build has no appended piece: every value gives the plain "
                          "relink")
+    ap.add_argument('--in-place', choices=('auto', 'never'), default='auto',
+                    help="A3 pass 4 (docs/a3_linker_pass4.md, Part B): a changed function of the original's shape (its "
+                         "size, its instruction boundaries and heads, the differences in displacement, immediate and "
+                         "branch fields only) stays at its address, and so does its EH where every piece of it is "
+                         "verified or of the original's shape: no hold, nothing appended. auto, the default; never: "
+                         "append and hold every changed function (pass 3's behaviour). The unmodified build has no "
+                         "changed function: both give the plain relink")
     ap.add_argument('--no-placeholders', dest='placeholders', action='store_false',
                     help='milestone 3, stage 3b1: leave out the INT3 placeholders keyed at the original addresses of the '
                          'code stage 3b2 provides (the runtime, import thunks, NVAPI\'s stubs, DirectInput\'s data), which '
@@ -8346,6 +9145,13 @@ def main():
         result['placement']['policy'] = args.placement      # (the build's placement policy: append or grow)
         result['placement']['changed functions: their EH (rule a)'] = dict(L.plan_changed_eh(), rows=L.changed_eh)
         result['placement']['changed data items (rule b)'] = L.changed_data_pieces
+        result['placement']['changed in place (Part B)'] = list(L.in_place.values())
+        result['placement']['in place declined (Part B)'] = L.in_place_declined
+        result['placement']['the EH gate (K6)'] = dict(L.plan_eh_gate(), refused=L.eh_refused, debt=L.eh_debt)
+        L.log('the EH gate (K6): %s' % {k: v for k, v in result['placement']['the EH gate (K6)'].items()
+                                        if k not in ('refused', 'debt')})
+        result['placement']['copies of listed functions (K4)'] = dict(L.plan_copies(), rows=L.copy_rows[:300],
+                                                                       refused=L.copies_refused)
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
@@ -8360,6 +9166,10 @@ def main():
         result['locator slots'] = dict(L.bind_locator_slots())
         L.log('locator slots: %s' % result['locator slots'])
         result['descriptors'] = dict(L.redirect_descriptors())
+        # (A3 pass 4, the binding rule: a changed piece's references bound as its plain piece's sites in the image)
+        result['bindings as the plain piece'] = dict(L.bind_as_plain(), rows=L.binding_rows[:400])
+        L.log('bindings as the plain piece: %s' % {k: v for k, v in result['bindings as the plain piece'].items()
+                                                   if k != 'rows'})
         L.log('bindings: %s [%.0fs]' % (result['bindings'], time.time() - L.t0))
         L.log('descriptors: %s' % result['descriptors'])
         result['layout'] = dict(L.plan_layout())
@@ -8559,6 +9369,9 @@ def main():
         L.code_obj_path = os.path.join(out_dir, 'code.obj')
         result['data keys'] = dict(L.plan_data_keys())
         L.log('data keys: %s' % result['data keys'])
+        # 8a. (A3 pass 4) where new read-only and uninitialised data go: their slack, or .fnvr and .fnvu
+        result['appended data'] = L.plan_appended_data()
+        L.log('appended data: %s' % result['appended data'])
         # (A3 pass 3: a new initialised writable piece refused under --appended-section never is reported with the
         # appended layout's refusal at step 9, so that one message gives every refusal's numbers)
         # (stage 3d, gate G1: the writable contributions by group and source, and the placeholders' two counts)
@@ -8634,6 +9447,14 @@ def main():
                             'of .bss (%d bytes, 0x%08x..0x%08x), which plugins address by number (%s); auto or always '
                             'put them in %s, after CONST' % ((len(L.writable_refused),) + L.bss_span() + (
                                 '; '.join(L.writable_refused[:8]), APPENDED_DATA_SECTION)))
+        if getattr(L, 'eh_refused', None):      # (K6, A3 pass 4: both policies)
+            refusals.append('%d changed functions whose EH the plain build does not prove the original\'s (K6): the '
+                            'source\'s EH is not the original\'s; fix the source first: %s' % (
+                                len(L.eh_refused), '; '.join(L.eh_refused[:8])))
+        if getattr(L, 'copies_refused', None):   # (K4, A3 pass 4: both policies)
+            refusals.append('%d copies of listed functions changed otherwise than the function at the address (the '
+                            'image has one function per address; the unit that lists it owns it): %s' % (
+                                len(L.copies_refused), '; '.join(L.copies_refused[:8])))
         if args.placement == 'append':
             layout = result['appended layout (append)'] = L.appended_layout()
             L.log('appended layout: %s' % layout)
@@ -8690,7 +9511,11 @@ def main():
                            holds=L.hold_records(), fills=L.fill_records(), changed_eh=L.changed_eh,
                            changed_data=L.changed_data_records(),
                            appended_section=getattr(L, 'appended_section', None),
-                           changed_literals=getattr(L, 'changed_literal_rows', [])), f, indent=0)
+                           changed_literals=getattr(L, 'changed_literal_rows', []),
+                           in_place=list(L.in_place.values()), copies=getattr(L, 'copy_rows', []),
+                           copies_refused=getattr(L, 'copies_refused', []),
+                           bindings=result.get('bindings as the plain piece'),
+                           appended_data=getattr(L, 'appended_data', None)), f, indent=0)
     # edited objects (copies; the originals stay as tools/build_objs.py wrote them)
     edit_dir = os.path.join(out_dir, 'obj')
     if os.path.isdir(edit_dir):
@@ -8778,8 +9603,13 @@ def main():
     options += ['/INCLUDE:' + n for n in includes]
     all_inputs = paths + generated + [alias_path, rsrc] + imports_obj + libs
     if level >= 4 and L.uses_new_sections():    # (A3 pass 3: the order object first on the line; never in the plain)
-        all_inputs = [write_order_object(os.path.join(out_dir, 'order.obj'))] + all_inputs
-        result['appended section']['order object'] = 'first on the line: %s' % ', '.join(n for n, f in ORDER_SECTIONS)
+        readonly = L.uses_section(READONLY_SECTION)
+        all_inputs = [write_order_object(os.path.join(out_dir, 'order.obj'), readonly)] + all_inputs
+        result['appended section']['order object'] = 'first on the line: %s' % ', '.join(
+            [n for n, f in ORDER_SECTIONS] + ([READONLY_SECTION] if readonly else []))
+    if level >= 4 and L.uses_section(UNINIT_SECTION):     # (A3 pass 4: .fnvu at .fnvd's tail)
+        options.append(MERGE_UNINIT)
+        result['appended section']['merge'] = MERGE_UNINIT
     stub = None
     if level >= 4:      # stage 3e: the PE header at your image's e_lfanew, by a stub of computed length (plan_stub)
         stub = plan_stub(L.prog.img, [p for p in all_inputs if p.lower().endswith('.obj')], member_libs, out_dir)
@@ -8830,6 +9660,13 @@ def main():
         unresolved, duplicates, count, codes = parse(text)
         result.update(exit_code=code, link_seconds=round(time.time() - t1), lnk1120=count,
                       unresolved=len(unresolved), lnk2005=len(duplicates), messages=dict(codes))
+        # (A3 pass 4: /MERGE:.fnvu=.fnvd's one LNK4254 is accepted by its exact text; any other LNK4254 is an error)
+        lnk4254 = [l.strip() for l in text.splitlines() if 'LNK4254' in l]
+        allowed = [l for l in lnk4254 if l.endswith(LNK4254_UNINIT)] if MERGE_UNINIT in options else []
+        result['LNK4254'] = dict(lines=lnk4254, accepted=len(allowed[:1]), ok=len(lnk4254) == len(allowed[:1]))
+        if not result['LNK4254']['ok']:
+            gate_failed = True
+            L.log('link.py: GATE FAILED: LNK4254 other than the one the .fnvu merge gives: %s' % lnk4254[:5])
         # what link.exe pulled from each library (/VERBOSE:LIB): from your runtime libraries, nothing (stage 3b2)
         loads = library_loads(text)
         ours = {os.path.normcase(os.path.abspath(p)) for p in member_libs}
@@ -8873,6 +9710,27 @@ def main():
                 gate_failed = True
                 L.log('link.py: GATE FAILED: data off the original\'s alignment (an aligned SSE load would fault): %s'
                       % json.dumps(result['checks']['alignment']))
+            if getattr(L, 'binding_expect', None):      # (A3 pass 4: the binding rule's gate, append only)
+                if args.placement == 'append':
+                    drift = result['checks']['binding drift'] = L.check_binding_drift(
+                        exe, os.path.join(out_dir, stem + '.map'))
+                    L.log('binding drift: %d references checked, %d drift, %d not found' % (
+                        drift['checked'], len(drift['drift']), drift['not_found']))
+                    keys_path = os.path.join(ROOT, 'tools', 'out', 'link_keys.json')
+                    if os.path.exists(keys_path):     # (the gate's result for the hold report, after the link)
+                        with open(keys_path, encoding='utf-8') as f:
+                            keys_rec = json.load(f)
+                        keys_rec['binding_gate'] = dict(drift, drift=drift['drift'][:400])
+                        with open(keys_path, 'w', encoding='utf-8') as f:
+                            json.dump(keys_rec, f, indent=0)
+                    if not drift['ok']:
+                        gate_failed = True
+                        L.log('link.py: GATE FAILED: binding drift (a changed piece\'s reference its plain piece shares '
+                              'reaches another target than the plain site does in your image): %s'
+                              % json.dumps(dict(drift, drift=drift['drift'][:20])))
+                else:
+                    result['checks']['binding drift'] = dict(ok=None, why='not checked under --placement grow (code '
+                                                                          'moves, so targets differ by design)')
             listed = [(obj.name_of(si), size, os.path.basename(obj.rel).lower())
                       for a, (obj, si, size) in L.code_owner.items()]
             with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:

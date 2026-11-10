@@ -96,9 +96,11 @@ ADDRESS_SUFFIX = re.compile(r'^(.*?\$[A-Za-z]*?)([0-9a-f]{8})$')     # .text$fnv
 # not place), .xdata$x~<n> and .idata$~<n> (read-only), .data$G~<n> and .bss$G~<n> (writable), and since A3 pass 3 the
 # new image sections' .fnvx$~<n> and .fnvx$~r<n> (code past .text's slack) and .fnvd$~<n> (new initialised writable
 # data). Appended pieces, with no original address: not unkeyed contributions (which sort before every key)
-APPENDED_KEY = re.compile(r'^(\.text\$~r?|\.fnvx\$~r?|\.xdata\$x~|\.idata\$~|\.data\$G~|\.bss\$G~|\.fnvd\$~)(\d+)$')
-# A3 pass 3: the image sections a modified build may add after CONST, which the original lacks (tools/link.py)
-NEW_SECTIONS = ('.fnvx', '.fnvd')
+APPENDED_KEY = re.compile(r'^(\.text\$~r?|\.fnvx\$~r?|\.xdata\$x~|\.idata\$~|\.data\$G~|\.bss\$G~|\.fnvd\$~|'
+                          r'\.fnvr\$~|\.fnvu\$~)(\d+)$')
+# A3 pass 3: the image sections a modified build may add after CONST, which the original lacks (tools/link.py); pass 4:
+# .fnvr (read-only data past .rdata's slack). .fnvu (uninitialised data past .data's slack) is merged into .fnvd
+NEW_SECTIONS = ('.fnvx', '.fnvd', '.fnvr')
 # The CRT's `call WinMain`, whose rel32 xNVSE's steam loader rewrites without checking the opcode (docs/findings.md,
 # section 15): a build that moves it cannot be loaded by NVSE. The hold report reads its 5 bytes in both images
 NVSE_WINMAIN_CALL = 0x00ecc46b
@@ -1963,7 +1965,8 @@ class Layout:
         # rule b: changed extents too, so the original-piece counts leave them out)
         fill_recs = rec.get('fills', [])
         data_recs = rec.get('changed_data', [])
-        held = {int(h['address'], 16): h for h in hold_recs + fill_recs + data_recs}
+        place_recs = rec.get('in_place', [])        # (A3 pass 4, Part B: changed in place, the original's shape)
+        held = {int(h['address'], 16): h for h in hold_recs + fill_recs + data_recs + place_recs}
         out = collections.OrderedDict(placement=rec.get('placement'))
         # 1. the original pieces
         code = collections.Counter()
@@ -2022,11 +2025,14 @@ class Layout:
             b = self.image_bytes(n, a, size)
             code = f['kind'].startswith('code')
             g = next(((va, ln) for va, ln, name in self.groups if name == f['key']), None)
+            held = 'fill' if b and all(x == (0xcc if code else 0) for x in b) else 'NOT fill'
+            if f['key'].startswith('.bss$') and not b and g == (a, size):
+                # (A3 pass 4: an uninitialised item's original extent has no file bytes; its key holds the address)
+                held = 'fill (uninitialised: no file bytes, its key at its address with its size)'
             rows.append(dict(address=f['address'], size=size, names=['%s (%s)' % (
                 f.get('what', 'the EH of a changed function'), f['kind'])],
                 key=f['key'], key_in_the_map=[hx(g[0]), g[1]] if g else None,
-                held_by='fill' if b and all(x == (0xcc if code else 0) for x in b) else 'NOT fill',
-                fill_bytes=len(b)))
+                held_by=held, fill_bytes=len(b)))
         for d in data_recs:                 # (rules b and 3: a changed data item, placed at its address, not verified)
             a, size = int(d['address'], 16), d['bytes']
             if d.get('rule') == 'larger':   # (rule 3, A3 pass 3: a new piece; its original extent is a fill row)
@@ -2043,7 +2049,25 @@ class Layout:
                                  d.get('rule', 'same size'), ', %d of the original\'s %d bytes, the rest fill' % (
                                      size, d['original_extent']) if d.get('fill') else ''),
                              bytes_differing_from_the_original=sum(1 for x, y in zip(nb, ob) if x != y)))
+        # (A3 pass 4, Part B) the third kind: changed in place, the original's shape. The static proof: the image's
+        # and the relink's bytes there decode to the same boundaries and heads (x86_len.decode_fields; a jump table's
+        # relocated dwords on, the bytes but the relocated fields), and every byte outside a field is the image's
+        for r in place_recs:
+            a, size = int(r['address'], 16), r['size']
+            rows.append(dict(address=r['address'], size=size, names=[r.get('symbol')], key='.text$%08x' % a,
+                             held_by="changed in place, the original's shape", eh=r.get('eh'),
+                             link_fields=r.get('fields'), link_bytes_differing=r.get('bytes_differing'),
+                             proof=self.in_place_proof(a, size)))
         out['changed_extents'] = rows
+        out['in_place'] = dict(functions=len(place_recs), proved=sum(1 for r in rows if isinstance(r.get('proof'), dict)
+                                                                     and r['proof'].get('ok')))
+        # (A3 pass 4) K4's copies left as the original's (by unit), the binding rule's counts and its gate, and where
+        # new read-only and uninitialised data went
+        out['copies_left_as_the_original'] = rec.get('copies', [])
+        out['copies_refused'] = rec.get('copies_refused', [])
+        out['bindings'] = {k: v for k, v in (rec.get('bindings') or {}).items() if k != 'rows'}
+        out['binding_gate'] = rec.get('binding_gate')
+        out['appended_data'] = rec.get('appended_data')
         # 3. the appended pieces
         app = appended_pieces(self.groups, self.syms)
         for p in app:
@@ -2099,6 +2123,55 @@ class Layout:
                                   the_original_crt_entry=hx(crt), equal=entry == crt)
         out['nvse_winmain_call'] = dict(address=hx(NVSE_WINMAIN_CALL), original=call[0], relink=call[1],
                                         equal=call[0] == call[1])
+        return out
+
+    def in_place_proof(self, a, size):
+        """A3 pass 4, Part B's static proof for one in-place function at original address a: the image's bytes and
+        the relink's there decode to the same instruction boundaries with the same heads, and the bytes that differ lie
+        in displacement, immediate or branch fields (or in relocated dwords of either image). dict(ok, instructions,
+        bytes_differing, in_fields {kind: bytes}, outside_fields)."""
+        from x86_len import decode_fields, DecodeError
+        o, n = self.image_bytes(self.orig, a, size), self.image_bytes(self.new, a, size)
+        if len(o) != size or len(n) != size:
+            return dict(ok=False, why='not readable')
+        sites = set()
+        for img in (self.orig, self.new):
+            for p in self.reloc_sites(img, a, a + size):
+                sites |= {p - a + k for k in range(4)}
+        i, count, fields, outside = 0, 0, collections.Counter(), 0
+        while i < size:
+            if i in sites and (i - 1) not in sites:     # (a relocated dword at a boundary: a jump table from here)
+                outside += sum(1 for k in range(i, size) if o[k] != n[k] and k not in sites)
+                break
+            try:
+                m, head, fl = decode_fields(o, i)
+                m2, head2, fl2 = decode_fields(n, i)
+            except DecodeError as e:
+                return dict(ok=False, why='does not decode at +0x%x: %s' % (i, e))
+            if m != m2 or o[i:i + head] != n[i:i + head]:
+                return dict(ok=False, why='another instruction at +0x%x' % i)
+            covered = set()
+            for kind, off, s in fl:
+                d = sum(1 for k in range(i + off, i + off + s) if o[k] != n[k])
+                fields[kind] += d
+                count += d
+                covered |= set(range(i + off, i + off + s))
+            outside += sum(1 for k in range(i, i + m) if o[k] != n[k] and k not in covered and k not in sites)
+            i += m
+        return dict(ok=outside == 0, bytes_differing=count, in_fields=dict(fields),
+                    outside_fields=outside)
+
+    @staticmethod
+    def reloc_sites(img, lo, hi):
+        """The HIGHLOW base relocation sites of img in [lo, hi), as virtual addresses (read once per image)."""
+        cache = getattr(img, '_sites', None)
+        if cache is None:
+            cache = img._sites = sorted(base_relocations(img))
+        i = bisect.bisect_left(cache, lo)
+        out = []
+        while i < len(cache) and cache[i] < hi:
+            out.append(cache[i])
+            i += 1
         return out
 
     # -- fill -------------------------------------------------------------------------------------------------------
@@ -2436,6 +2509,20 @@ def summary(r):
                              {k: '%+d (%g pages)' % (v['bytes'], v['pages']) for k, v in ns['moved_sections'].items()}
                              or 'none', 'only .rsrc and .reloc, by whole pages' if ns['only_rsrc_and_reloc_moved']
                              else 'MORE THAN .rsrc AND .reloc', ap.get('code_in'), ap.get('why'), ap.get('option')))
+        if hd.get('in_place', {}).get('functions') or hd.get('bindings') or hd.get('copies_left_as_the_original') or \
+                hd.get('copies_refused') or hd.get('appended_data'):
+            # (A3 pass 4: changed in place, the binding rule and its gate, K4's copies, where new data went)
+            ip, gate = hd.get('in_place') or {}, hd.get('binding_gate') or {}
+            lines.append("  changed in place, the original's shape (pass 4): %d functions, %d proved (same boundaries "
+                         "and heads, every byte outside a field the image's)" % (ip.get('functions', 0), ip.get('proved', 0)))
+            lines.append('  bindings of changed pieces (pass 4): %s; the gate: %s references checked, %d drift, %s not '
+                         'found' % ({k.split(': ', 1)[-1]: v for k, v in (hd.get('bindings') or {}).items()},
+                                    gate.get('checked'), len(gate.get('drift') or ()), gate.get('not_found')))
+            lines.append("  copies (K4): %d rows (left as the original's, or of another compile), %d refused; "
+                         "appended data: %s" % (len(hd.get('copies_left_as_the_original') or ()),
+                                                len(hd.get('copies_refused') or ()),
+                                                {k: '%s (%s)' % (v.get('section'), v.get('why'))
+                                                 for k, v in (hd.get('appended_data') or {}).items()}))
         ep, nv = hd['entry_point'], hd['nvse_winmain_call']
         lines.append('  entry point %s %s (the original\'s CRT entry %s: %s); the call NVSE\'s loader rewrites, %s: %s '
                      '[%s] %s' % (ep['relink'], ep['names'][:1], ep['the_original_crt_entry'],

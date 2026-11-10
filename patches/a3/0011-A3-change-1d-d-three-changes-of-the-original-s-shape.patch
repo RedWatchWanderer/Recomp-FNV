@@ -1,0 +1,85 @@
+From ce5757d3996593f6b113d6da199465fcd485a7a4 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Mon, 9 Nov 2026 23:05:46 -0400
+Subject: [PATCH 11/11] A3 change 1d (d): three changes of the original's shape
+ (0x008c5610, 0x0094fd30, 0x0093e860)
+
+fnv-spellcraft's synthetic build 1d (Track A, A3 linker pass 4, Part C (d), Part B's rule): three
+edits that change one immediate each and nothing else of the instructions, so the functions keep
+the original's size and instruction boundaries:
+- 0x008c5610, a Hardcore needs' stage callback (the radiation callback's sibling, actor_magic.cpp,
+  no EH): the type argument of its first HUD message, 0 -> 1 (push 0 -> push 1 at 0x008c5781), seen
+  by a trace of QueueUIMessage (0x007052f0) as its second argument;
+- 0x0094fd30, the karma change (playercharacter.cpp, EH with an unwind state, its sound handle): the
+  type argument of its four HUD messages, 0 -> 1, seen the same way after the console's
+  player.rewardkarma;
+- 0x0093e860, the player's per-frame update (blk_00920000_od.cpp, a virtual function reached through
+  its vftable, EH with unwind states): the type argument of its first HUD message, 0 -> 1.
+The message type is cosmetic (each message names its own icon). Nothing else the game does changes.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/ai/actor_magic.cpp     | 2 +-
+ src/fallout/ai/playercharacter.cpp | 8 ++++----
+ src/staging/blk_00920000_od.cpp    | 2 +-
+ 3 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/src/fallout/ai/actor_magic.cpp b/src/fallout/ai/actor_magic.cpp
+index 27fabc6..59cb3a8 100644
+--- a/src/fallout/ai/actor_magic.cpp
++++ b/src/fallout/ai/actor_magic.cpp
+@@ -5353,7 +5353,7 @@ void Owner5610::UpdateStageChange(void* apActor, int aiValueIndex, float oldValu
+             if (delta > 0.0)
+             {
+                 FUN_00ec623a(buffer, ((Setting5610*)&DAT_011d2f40)->FUN_00403df0());
+-                UI5610::DispatchMessageToSink(buffer, 0, &DAT_0104bfe8, 0, 2.0f, false);
++                UI5610::DispatchMessageToSink(buffer, 1, &DAT_0104bfe8, 0, 2.0f, false);
+             }
+             else
+             {
+diff --git a/src/fallout/ai/playercharacter.cpp b/src/fallout/ai/playercharacter.cpp
+index 82a9ede..126d196 100644
+--- a/src/fallout/ai/playercharacter.cpp
++++ b/src/fallout/ai/playercharacter.cpp
+@@ -24647,9 +24647,9 @@ void KarmaActor::FUN_0094fd30(int aiKarmaChange)
+         if (current + aiKarmaChange < *g_011cdd6c.Int())
+             aiKarmaChange = *g_011cdd6c.Int() - current;
+         if (aiKarmaChange < -*g_011d26ac.Int())
+-            QueueUIMessage(g_011d4a14.FUN_00403df0(), 0, g_011d42c4.FUN_00403df0(), 0, 2.0f, false);
++            QueueUIMessage(g_011d4a14.FUN_00403df0(), 1, g_011d42c4.FUN_00403df0(), 0, 2.0f, false);
+         else
+-            QueueUIMessage(g_011d3420.FUN_00403df0(), 0, g_011d2cd0.FUN_00403df0(), 0, 2.0f, false);
++            QueueUIMessage(g_011d3420.FUN_00403df0(), 1, g_011d2cd0.FUN_00403df0(), 0, 2.0f, false);
+         GlobalObject_0041a250 sound;
+         sound.FUN_copy(&BSAudio::GetSingleton()->GetSoundHandleByEditorID("UIKarmaDown", 0x121));
+         reinterpret_cast<FUN_00ad8830_shell*>(&sound)->FUN_00ad8830(false);
+@@ -24659,9 +24659,9 @@ void KarmaActor::FUN_0094fd30(int aiKarmaChange)
+         if (current + aiKarmaChange > *g_011cd644.Int())
+             aiKarmaChange = *g_011cd644.Int() - current;
+         if (aiKarmaChange < *g_011d26ac.Int())
+-            QueueUIMessage(g_011d1fb0.FUN_00403df0(), 0, g_011d3e38.FUN_00403df0(), 0, 2.0f, false);
++            QueueUIMessage(g_011d1fb0.FUN_00403df0(), 1, g_011d3e38.FUN_00403df0(), 0, 2.0f, false);
+         else
+-            QueueUIMessage(g_011d3c70.FUN_00403df0(), 0, g_011d3b14.FUN_00403df0(), 0, 2.0f, false);
++            QueueUIMessage(g_011d3c70.FUN_00403df0(), 1, g_011d3b14.FUN_00403df0(), 0, 2.0f, false);
+         GlobalObject_0041a250 sound;
+         sound.FUN_copy(&BSAudio::GetSingleton()->GetSoundHandleByEditorID("UIKarmaUp", 0x121));
+         reinterpret_cast<FUN_00ad8830_shell*>(&sound)->FUN_00ad8830(false);
+diff --git a/src/staging/blk_00920000_od.cpp b/src/staging/blk_00920000_od.cpp
+index 75e21f0..ea03414 100644
+--- a/src/staging/blk_00920000_od.cpp
++++ b/src/staging/blk_00920000_od.cpp
+@@ -7315,7 +7315,7 @@ axesDone:
+     if (input->FUN_00a24660(0xf, 1) && !FUN_005a03d0())
+     {
+         if (vf448())
+-            DispatchMessageToSink(DAT_011d4474.FUN_00403df0(), 0, DAT_010208a0, 0, DAT_010162c0, false);
++            DispatchMessageToSink(DAT_011d4474.FUN_00403df0(), 1, DAT_010208a0, 0, DAT_010162c0, false);
+         else if (HasActorsByPackage())
+             DispatchMessageToSink(DAT_011d28b0.FUN_00403df0(), 0, DAT_010208a0, 0, DAT_010162c0, false);
+         else if (FUN_00885520(vf1f4(), FUN_008d6f30(), DAT_01084d20))
+-- 
+2.41.0.windows.1
+

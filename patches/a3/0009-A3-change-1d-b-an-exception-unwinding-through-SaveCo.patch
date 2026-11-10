@@ -1,0 +1,72 @@
+From c99ef3409e699faf20d97a1495c10aa65e67d151 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Mon, 9 Nov 2026 23:03:09 -0400
+Subject: [PATCH 09/11] A3 change 1d (b): an exception unwinding through
+ SaveCompiledFileList's copy (0x00847590)
+
+fnv-spellcraft's synthetic build 1d (Track A, A3 linker pass 4, Part C (b)): SaveCompiledFileList
+(@fnv 0x00847590, changed by 1b and appended) has EH with unwind states only, its BGSSaveGameBuffer
+local's destructor. A new function of ours, called right after that local is constructed, throws an
+int when armed; SaveGame (0x00847850) arms it, calls SaveCompiledFileList inside a try block of its
+own and counts the catch (g_fnvA3Change1dUnwound, 0x00300000 plus the count), then makes the call it
+always makes. The thrown call writes nothing (the buffer reaches the file only at the function's
+end); the exception is thrown below the copy and caught above it, so it unwinds through the copy's
+frame, its unwind funclet and its tables, which the original never held at those addresses. The
+armed flag is new uninitialised data. Nothing the game does changes.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/misc/saveload/bgssaveloadgame.cpp | 24 +++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/src/fallout/misc/saveload/bgssaveloadgame.cpp b/src/fallout/misc/saveload/bgssaveloadgame.cpp
+index 6a245c0..f8b061e 100644
+--- a/src/fallout/misc/saveload/bgssaveloadgame.cpp
++++ b/src/fallout/misc/saveload/bgssaveloadgame.cpp
+@@ -1174,10 +1174,25 @@ extern __declspec(selectany) const char g_fnvA3Change1bMessage[] =
+     "fnv-spellcraft A3 change 1b: a function with EH pieces runs from its new copy";
+ extern __declspec(selectany) const char g_fnvA3Change1bIcon[] = "Interface\\Icons\\Message Icons\\glow_message_vaultboy_very_happy.dds";
+ 
++// fnv-spellcraft A3 change 1d (b): an exception thrown below SaveCompiledFileList's copy and caught above it, in
++// SaveGame, unwinds through the copy's frame (its BGSSaveGameBuffer's destructor, the copy's unwind funclet). Armed by
++// SaveGame for one call only, before anything is written; the count of the catch is SaveGame's (0x00300000 plus it)
++extern "C" __declspec(selectany) int g_fnvA3Change1dThrowArmed = 0;
++extern "C" __declspec(selectany) int g_fnvA3Change1dUnwound = 0x00300000;
++extern "C" __declspec(noinline) void __cdecl fnvA3Change1dMaybeThrow()
++{
++    if (g_fnvA3Change1dThrowArmed)
++    {
++        g_fnvA3Change1dThrowArmed = 0;
++        throw 2;
++    }
++}
++
+ // @fnv 0x00847590
+ void FUN_00847590_shell::SaveCompiledFileList(void* apFile)
+ {
+     BGSSaveGameBuffer buffer;
++    fnvA3Change1dMaybeThrow();
+     DispatchMessageToSink((int)g_fnvA3Change1bMessage, 0, (int)g_fnvA3Change1bIcon, 0, 4.0f, 0);
+     BGSSaveGameBuffer* pbuffer = &buffer;
+     unsigned char ucFileCount = reinterpret_cast<TESDataHandlerSaveLoad*>(g_dataHandler)->GetCompiledFileCount();
+@@ -2414,6 +2429,15 @@ void W20Save::FUN_00847850(W20File* file)
+     FUN_0084dff0(history, "***Saving game: %s (%s)", k, ba);
+     unsigned char j = DAT_011de134->GetConstant27();
+     ForwardToShell(file, &j, 1);
++    g_fnvA3Change1dThrowArmed = 1;
++    try
++    {
++        SaveCompiledFileList(file);
++    }
++    catch (...)
++    {
++        ++g_fnvA3Change1dUnwound;
++    }
+     SaveCompiledFileList(file);
+     unsigned int e = file->FUN_00846400();
+     W20Header c;
+-- 
+2.41.0.windows.1
+

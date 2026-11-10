@@ -789,6 +789,15 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
   then its exit after loading a save faults inside the game's own Ogg Vorbis decoder (`libvorbis.dll`) during the audio
   shutdown. That happened in 3 of 16 test loads, against 0 of 13 for the plain rebuild, with none of our code on the
   path (`docs/a3_linker_pass3.md`, "Finding"). It is a test of the linker, not a build to play.
+- **`link.py --in-place` keeps a changed function at its address when its change leaves the instruction shapes alone**
+  (a size or an offset changed, the instructions the same: `docs/a3_linker_pass4.md`). `auto`, the default, does so,
+  and new read-only and uninitialised data past the game's free space go to `.fnvr` and `.fnvu` as appended code goes
+  to `.fnvx`; `never` appends every changed function. The linker also refuses a build whose changed code would reach
+  another target than the game's, or whose exception tables the plain build does not prove the original's (the list:
+  `docs/scout/a3_k6_debt_2026-11-10.md`). The plain rebuild gives step 7's checkpoint under every value.
+  `patches\a3\0008-...` to `0013-...` add the synthetic builds 1d and 1e on top of 1c (applied after `0007-...` the same
+  way); with the defaults 1d gives the project's checkpoint
+  `aa100f5e135e68a990b49db04fbb9a49c56453dad156d85207f535df1e8a6d0f`. They are tests of the linker, not builds to play.
 
 ## 8. Files and where everything goes
 

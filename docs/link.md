@@ -1237,6 +1237,44 @@ or add relocations, patch a field) so that link.exe's by-name resolution lands w
     audio shutdown: 3 of 16 loads for 1c and 0 of 13 for the plain relink, with none of our code on the path
     (`docs/a3_linker_pass3.md`, "Finding").
 
+16. **More new sections, changes in place, and the rules for a build at scale** (plan item A3, pass 4:
+    `docs/a3_linker_pass4.md`; `plan_appended_data`, `--in-place`, `shape_test`, `place_in_place_eh`, `bind_as_plain`
+    and `check_binding_drift`, `plan_copies`, `prove_eh` and `plan_eh_gate`; `tools/x86_len.py`'s `decode_fields`).
+    Step 15 refused read-only data past `.rdata`'s slack and uninitialised data past `.data`'s, appended every changed
+    function however small its change, and bound a changed piece by the decomp's names. This step adds the following.
+    - **`.fnvr`** (INITIALIZED_DATA | READ, 0x40000040) holds new read-only data past `.rdata`'s 4,020 bytes of slack
+      (under append; `--appended-section` decides as for the code). The order object names it after `.fnvd`, only when
+      a build uses it. EH tables there work: the handler stub is code, the runtime reads the tables as data.
+    - **`.fnvu`** holds new uninitialised data past `.data`'s 1,380 bytes. A section of uninitialised data only is laid
+      right after `.text` whatever the order object says (measured), so `.fnvu` is merged into `.fnvd`
+      (`/MERGE:.fnvu=.fnvd`, only when used): it lies at `.fnvd`'s tail, VirtualSize past RawSize, and its one LNK4254
+      is accepted by its exact text.
+    - **Changed in place** (`--in-place auto|never`, `auto` the default). A changed function whose new bytes decode to
+      the original's instruction boundaries with the same heads, every differing byte in a displacement, immediate or
+      branch field, keeps its address: no copy, no hold. Its EH stays where it is when it has none, when every piece
+      verifies, when a funclet differs only in a field, or on the original's folded EH when its edited EH is the
+      original's; any other case is declined and the function placed as any changed function. The hold report proves
+      each one statically.
+    - **The binding rule and its gate.** A changed piece binds a reference as its plain piece binds it in your image
+      (the plain object's same piece, same name and addend); a reference the plain piece lacks binds by name. After the
+      link, every such reference must reach the plain site's target; anything else (binding drift) refuses the build.
+    - **K4**: a copy of a listed function changed while its owner is not, or otherwise than its owner, is refused.
+    - **K6, the EH gate**: a changed function's EH is used only where the plain build proves it the original's; else
+      the function is refused, naming the piece. 510 listed functions are in that debt today
+      (`docs/scout/a3_k6_debt_2026-11-10.md`).
+    - Rule a holds a changed function's original EH code by its proved pieces; a changed piece's own literals stay at
+      their plain address; rule 3 splits a shared `.bss`.
+
+    The plain objects give 8dcc6278 under every value of `--placement`, `--appended-section` and `--in-place`. 1c gives
+    ff6c5873.
+
+    **Measured** on the synthetic builds 1d and 1e (`patches/a3/0008..0013`) and the scale build S1c (360 changed
+    functions in 156 objects): every original piece at its address with its bytes, only `.rsrc` and `.reloc` moved by
+    whole pages; 1d's three functions in place, proved; S1c's 360 copies binding as the plain functions do (10,296
+    references) and the gate's 10,074 references with 0 drift. 1d and S1c boot, play, save and load (launches 177 to
+    187): a throw, a catch and an unwind run through copies whose EH tables are in `.fnvr`, 143 of S1c's copies ran in
+    its play, and every load exited with code 0 (1d 0 of 2 faulted, S1c 0 of 2, the plain relink 0 of 14).
+
 ## Measured, step by step
 
 Each row is `python tools/link.py --step <step>` on the objects built from the patched clone (the steps are

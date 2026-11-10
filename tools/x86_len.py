@@ -189,3 +189,108 @@ def decode(code, start=0, end=None):
     if i != end:
         raise DecodeError('the last instruction runs past the end (%d > %d)' % (i, end))
     return out
+
+
+# -- A3 linker pass 4: where an instruction's fields are (tools/link.py's in-place rule, tools/layout_diff.py's proof) --
+def _modrm_fields(code, i, addr16):
+    """(head bytes, displacement size) of the ModRM byte at i and its SIB: _modrm_length split into the bytes that say
+    what the operand is (ModRM, SIB) and the displacement after them."""
+    if i >= len(code):
+        raise DecodeError('truncated ModRM')
+    mod, rm = code[i] >> 6, code[i] & 7
+    if addr16:
+        if mod == 3:
+            return 1, 0
+        if mod == 0:
+            return 1, 2 if rm == 6 else 0
+        return 1, 1 if mod == 1 else 2
+    if mod == 3:
+        return 1, 0
+    head = 1
+    disp = 0
+    if rm == 4:
+        if i + 1 >= len(code):
+            raise DecodeError('truncated SIB')
+        head = 2
+        if mod == 0 and code[i + 1] & 7 == 5:
+            disp = 4
+    elif mod == 0 and rm == 5:
+        disp = 4
+    if mod == 1:
+        disp = 1
+    elif mod == 2:
+        disp = 4
+    return head, disp
+
+
+def decode_fields(code, i):
+    """(length, head, fields) of the instruction at i. head counts the bytes that say what the instruction is: its
+    prefixes, opcode bytes, ModRM and SIB. fields [(kind, offset from i, size)] are the bytes after them, in order: 'disp'
+    (a ModRM displacement), 'imm' (an immediate), 'rel' (a relative branch's displacement), 'moffs' (a direct memory
+    offset), 'far' (a far pointer). head plus the fields' sizes is decode_one's length (checked over every listed
+    function of the plain image, docs/a3_linker_pass4.md). Two instructions with the same head have the same length and
+    fields: a change confined to the fields keeps every boundary."""
+    start = i
+    opsize16 = addr16 = False
+    while i < len(code) and code[i] in PREFIXES:
+        if code[i] == 0x66:
+            opsize16 = True
+        elif code[i] == 0x67:
+            addr16 = True
+        i += 1
+        if i - start > 4:
+            raise DecodeError('too many prefixes')
+    if i >= len(code):
+        raise DecodeError('truncated instruction')
+    op = code[i]
+    i += 1
+    if op == 0x0f:
+        if i >= len(code):
+            raise DecodeError('truncated two-byte opcode')
+        op2 = code[i]
+        i += 1
+        if op2 in (0x38, 0x3a):
+            i += 1
+            spec = 'mb' if op2 == 0x3a else 'm'
+        else:
+            spec = TWO.get(op2)
+        if spec is None:
+            raise DecodeError('unknown opcode 0f %02x' % op2)
+    else:
+        spec = ONE.get(op)
+        if spec is None:
+            raise DecodeError('unknown opcode %02x' % op)
+    z = 2 if opsize16 else 4
+    fields = []
+    head = i - start
+    for c in spec:
+        if c in 'mgG':
+            h, d = _modrm_fields(code, i, addr16)
+            reg = (code[i] >> 3) & 7
+            head += h
+            i += h
+            if d:
+                fields.append(('disp', i - start, d))
+                i += d
+            if c in 'gG' and reg in (0, 1):
+                n = 1 if c == 'g' else z
+                fields.append(('imm', i - start, n))
+                i += n
+        elif c in 'bwz':
+            n = {'b': 1, 'w': 2, 'z': z}[c]
+            fields.append(('imm', i - start, n))
+            i += n
+        elif c == 'a':
+            n = 2 if addr16 else 4
+            fields.append(('moffs', i - start, n))
+            i += n
+        elif c == 'p':
+            fields.append(('far', i - start, z + 2))
+            i += z + 2
+        elif c in 'rR':
+            n = 1 if c == 'r' else z
+            fields.append(('rel', i - start, n))
+            i += n
+    if i > len(code):
+        raise DecodeError('truncated operands')
+    return i - start, head, fields

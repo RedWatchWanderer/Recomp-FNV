@@ -1,0 +1,27 @@
+From 2f7c10d2fea5932a32e95d5b493789401f22071b Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Tue, 10 Nov 2026 04:01:11 -0400
+Subject: [PATCH 12/13] A3 pass 4, 1e: in place on the original's folded EH
+ (0x00978ae0, push 0 -> push 1)
+
+FUN_00978ae0's call FUN_006b3eb0(0, 0) becomes (0, 1): its first push 6A 00 -> 6A 01, one immediate byte, the original's shape. The function pushes the handler stub 0x00f1a588, which three functions share (the original's folded EH); its own EH is unchanged. A static build for link.py's in-place rule, branch (i): no boot.
+---
+ src/staging/blk_00960000_od.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/staging/blk_00960000_od.cpp b/src/staging/blk_00960000_od.cpp
+index dfdee5c..3d550c9 100644
+--- a/src/staging/blk_00960000_od.cpp
++++ b/src/staging/blk_00960000_od.cpp
+@@ -1928,7 +1928,7 @@ FUN_00978ae0::FUN_00978ae0()
+ {
+     *(void**)this = &DAT_0108c250;
+     this->m_10 = FUN_00401020()->FUN_00aa42e0();
+-    ((AX*)this)->FUN_006b3eb0(0, 0);
++    ((AX*)this)->FUN_006b3eb0(0, 1);   // A3 pass 4, 1e (0012): in place on the folded EH
+ }
+ 
+ namespace fnv_00978c50 {
+-- 
+2.41.0.windows.1
+

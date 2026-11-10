@@ -1,0 +1,52 @@
+From e1f2fe0fc0999c492b8e05242fbb3d1af03d4467 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Mon, 9 Nov 2026 23:02:50 -0400
+Subject: [PATCH 08/11] A3 change 1d (a): an exception thrown and caught in
+ SaveGame's copy (0x00847850)
+
+fnv-spellcraft's synthetic build 1d (Track A, A3 linker pass 4, Part C (a)): at the start of SaveGame
+(@fnv 0x00847850, BGSSaveLoadGame's writer of the save file, run once per save, already changed by
+1c and appended), a try block of its own that throws an int and catches it with catch (...), and
+counts the catch in a new initialised writable variable (g_fnvA3Change1dCaught, 0x00200000 plus the
+count). The throw runs from the appended copy: Windows' handler validation, the copy's handler stub,
+its FuncInfo with a try block the original never had, the catch funclet and the unwind back into
+the copy. The throw brings the int's throw info and catchable type, which the link places by its
+rules. Nothing the game does changes.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/misc/saveload/bgssaveloadgame.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/fallout/misc/saveload/bgssaveloadgame.cpp b/src/fallout/misc/saveload/bgssaveloadgame.cpp
+index 088e6cf..6a245c0 100644
+--- a/src/fallout/misc/saveload/bgssaveloadgame.cpp
++++ b/src/fallout/misc/saveload/bgssaveloadgame.cpp
+@@ -2390,11 +2390,22 @@ W20Form* FUN_004839c0(unsigned int);
+ void FUN_0084eb80(W20Buffer*, W20Form*, unsigned int);
+ 
+ // Writes the save file: logs the save, writes a header, serializes each changed form, then rewrites the header with offsets and sizes.
++// fnv-spellcraft A3 change 1d (a): SaveGame's copy throws and catches an exception of its own, counted here (the
++// marker 0x00200000 plus the count, read by the probe's dump)
++extern "C" __declspec(selectany) int g_fnvA3Change1dCaught = 0x00200000;
+ // @fnv 0x00847850
+ void W20Save::FUN_00847850(W20File* file)
+ {
+     DispatchMessageToSink((int)"fnv-spellcraft A3 change 1c: SaveGame runs from its new copy", 0,
+                           (int)g_fnvA3Change1bIcon, 0, 4.0f, 0);
++    try
++    {
++        throw 1;
++    }
++    catch (...)
++    {
++        ++g_fnvA3Change1dCaught;
++    }
+     SetFlag4(true);
+     char k[260];
+     char ba[260];
+-- 
+2.41.0.windows.1
+
