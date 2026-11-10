@@ -3682,16 +3682,17 @@ class Linker:
         return stats
 
     def resolves_to(self, obj, si, delta, target):
-        """True when the link resolves symbol si of obj plus delta to original address target, as far as the plan knows:
-        a definition of obj placed there, a name the owners or the generated objects give that address."""
+        """True when the link is sure to resolve symbol si of obj plus delta to original address target: a definition
+        of obj placed there, or a name link.py generates at that address. Not a name the units' maps give the address
+        (addr_of_name, global_addr): the link binds a name to its definition, and where the runtime or another object
+        defines it, that is elsewhere (S1c: _sprintf_s, which the maps give the game's wrapper at 0x00406d00, is the
+        runtime's; the caller compares with canon's owner name instead)."""
         if obj.section_of(si) > 0:
             s = obj.sym(si)
             at, ok = obj.site(s.section, s.value)
             return at is not None and at + delta == target
-        name = obj.name_of(si)
-        m = GENERATED.match(name)
-        at = int(m.group(2), 16) if m else self.addr_of_name.get(name, self.global_addr.get(name))
-        return at is not None and at + delta == target
+        m = GENERATED.match(obj.name_of(si))
+        return m is not None and int(m.group(2), 16) + delta == target
 
     def bind_as_plain(self):
         """The binding rule (A3 pass 4, the manager's G1). A verified piece of the plain build ends with every relocated
@@ -3779,9 +3780,12 @@ class Linker:
                         continue
                     what = ('RTTI' if tname.startswith('??_R') else 'throw info' if tname.startswith(('__TI', '__CT'))
                             else 'code' if self.sv.region(target) == 'text' else 'data')
-                    stats['references of changed pieces: as the plain site (rebound: %s)' % what] += 1
+                    said = self.addr_of_name.get(obj.name_of(tsi), self.global_addr.get(obj.name_of(tsi)))
+                    maps = said is not None and said + delta == target
+                    stats['references of changed pieces: as the plain site (rebound: %s%s)' % (
+                        what, "; the units' maps give its name that address" if maps else '')] += 1
                     self.binding_rows.append(dict(object=obj.rel, function=hx(a), section=s, offset=off, name=tname,
-                                                  target=hx(target), bound_to=c[0], kind=what))
+                                                  target=hx(target), bound_to=c[0], kind=what, maps_agree=maps))
                     if BINDING_RULE:
                         obj.redirect[(s, n)] = (obj.ext(c[0]), c[1])
         return stats
@@ -3896,8 +3900,68 @@ class Linker:
                 return struct.unpack_from('<I', img.data, img.off(va - img.base))[0]
             except (ValueError, struct.error):
                 return None
-        out = dict(checked=0, drift=[], not_found=0)
+        out = dict(checked=0, drift=[], not_found=0, not_found_rows=[])
         cuts = {}
+        starts = {}
+
+        def same_bytes(sec, va):
+            # (the section's bytes at va in the relink, its relocated fields set aside)
+            if not sec.data:
+                return True
+            try:
+                o = img.off(va - img.base)
+            except ValueError:
+                return False
+            got = img.data[o:o + len(sec.data)]
+            if len(got) != len(sec.data):
+                return False
+            fields = set()
+            for off2, si2, typ2 in sec.relocs:
+                fields.update(range(off2, off2 + 4))
+            return all(got[k] == sec.data[k] for k in range(len(sec.data)) if k not in fields)
+
+        def section_start(obj, s, base, depth):
+            """Where section s of obj starts in the relink: from a name of it the map gives, or from a DIR32 pointer
+            to it in another section of obj whose start is known (to two steps), the section's bytes checked there.
+            None where neither finds it."""
+            key = (obj.oid, s)
+            if key in starts:
+                return starts[key]
+            starts[key] = None
+            sec = obj.coff.sections[s]
+            found = None
+            if key not in cuts:
+                cuts[key] = self.pieces_of(obj.coff, s)
+            for lo, hi, name in cuts[key]:
+                v = at.get((name, base))
+                if v is not None:
+                    found = v - lo
+                    break
+            if found is None and key in self.changed_at:
+                si = self.changed_at[key][2]
+                v = at.get((obj.name_of(si), base))
+                found = None if v is None else v - obj.sym(si).value
+            if found is None and depth < 2:
+                for s2 in range(1, len(obj.coff.sections)):
+                    if s2 == s or s2 in obj.remove or s2 in obj.drop or found is not None:
+                        continue
+                    sec2 = obj.coff.sections[s2]
+                    for n2, (off2, si2, typ2) in enumerate(sec2.relocs):
+                        t = obj.coff.symbols.get(si2)
+                        if typ2 != DIR32 or t is None or t.section != s or n2 in obj.drop_rel.get(s2, ()) or \
+                                (s2, n2) in obj.redirect:
+                            continue
+                        b2 = section_start(obj, s2, base, depth + 1)
+                        v = None if b2 is None else u32(b2 + off2)
+                        if v is None:
+                            continue
+                        addend, = struct.unpack_from('<I', sec2.data, off2)
+                        cand = (v - addend - t.value) & 0xffffffff
+                        if same_bytes(sec, cand):
+                            found = cand
+                            break
+            starts[key] = found
+            return found
         for obj, s, n, off, typ, target, tname in getattr(self, 'binding_expect', ()):
             if (obj.oid, s) not in cuts:
                 cuts[(obj.oid, s)] = self.pieces_of(obj.coff, s)
@@ -3907,11 +3971,18 @@ class Linker:
                 piece = (obj.sym(si).value, obj.name_of(si))
             if piece is None:
                 out['not_found'] += 1
+                out['not_found_rows'].append(dict(object=obj.rel, section=s, offset=off, name=tname, why='no piece'))
                 continue
             base = obj.rel and os.path.basename(obj.rel).lower()
             va = at.get((piece[1], base))
             if va is None:
+                start = section_start(obj, s, base, 0)
+                va = None if start is None else start + piece[0]
+            if va is None:
                 out['not_found'] += 1
+                out['not_found_rows'].append(dict(object=obj.rel, section=s, offset=off, name=tname, piece=piece[1],
+                                                  why='the map has no name of its section, and no pointer to it from '
+                                                      'a piece it names'))
                 continue
             site = va - piece[0] + off
             v = u32(site)
