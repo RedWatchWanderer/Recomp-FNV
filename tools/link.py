@@ -134,8 +134,16 @@ BINDING_RULE = True
 ORDER_SECTIONS = (('.tls', 0xC0000040), ('CONST', CONST_FLAGS), (APPENDED_CODE_SECTION, 0x60000040),
                   (APPENDED_DATA_SECTION, 0xC0000040))
 # A3 pass 4 (docs/a3_linker_pass4.md, Part A): new read-only data past .rdata's slack goes to .fnvr (initialised data,
-# read only), which the order object names after .fnvd when a build uses it
+# read only), which the order object names after .fnvd when a build uses it; uninitialised data past .data's slack
+# goes to .fnvu, merged into .fnvd on the line (/MERGE): an image section of uninitialised data only is laid right after
+# .text, before .rdata, whatever the order object says (measured with synthetic objects), so it cannot be a section of
+# its own; merged under a name that sorts after .fnvd it lies at .fnvd's tail, past its raw data, no file bytes. The
+# merge costs one LNK4254, accepted by its exact text
 READONLY_SECTION, READONLY_FLAGS = '.fnvr', 0x40000040
+UNINIT_SECTION = '.fnvu'
+MERGE_UNINIT = '/MERGE:%s=%s' % (UNINIT_SECTION, APPENDED_DATA_SECTION)
+LNK4254_UNINIT = "section '%s' (C0000080) merged into '%s' (C0000040) with different attributes" % (
+    UNINIT_SECTION, APPENDED_DATA_SECTION)
 
 
 def key_flags(key, flags):
@@ -5113,7 +5121,8 @@ class Linker:
                   ('uninitialised data', '.data', ('.bss$G~',)),
                   ('code (new section)', APPENDED_CODE_SECTION, (APPENDED_CODE_SECTION + '$~',)),
                   ('initialised writable data (new section)', APPENDED_DATA_SECTION, (APPENDED_DATA_SECTION + '$~',)),
-                  ('read-only data (new section)', READONLY_SECTION, (READONLY_SECTION + '$~',)))
+                  ('read-only data (new section)', READONLY_SECTION, (READONLY_SECTION + '$~',)),
+                  ("uninitialised data (new section, merged at .fnvd's tail)", UNINIT_SECTION, (UNINIT_SECTION + '$~',)))
         pieces = collections.defaultdict(list)
         for obj in self.objs + self.members:
             for secn, (key, align) in obj.keys.items():
@@ -5193,16 +5202,19 @@ class Linker:
         return rec
 
     def plan_appended_data(self):
-        """A3 pass 4, Part A: where new read-only data goes, once every data key is known (after plan_data_keys), by
-        --appended-section as for the code (plan_appended_section): auto keeps all of it in .rdata's slack while all of
-        it fits and moves all of it when it does not, never half and half; always moves it whenever there is any; never
-        leaves it, and the slack's refusal stands. Append only (under grow .xdata$x~ stays): every .idata$~<n> becomes
-        .fnvr$~<n>, initialised read-only data (key_flags drops the import group's WRITE). The plain build has none:
-        nothing changes. Returns the record for link.json."""
+        """A3 pass 4, Part A: where new read-only and uninitialised data go, once every data key is known (after
+        plan_data_keys), by --appended-section as for the code (plan_appended_section): auto keeps all of a group in its
+        section's slack while all of it fits (.rdata's for read-only data, .data's for uninitialised) and moves all of it
+        when it does not, never half and half; always moves it whenever there is any; never leaves it, and the slack's
+        refusal stands. Read-only data (append only; under grow .xdata$x~ stays): every .idata$~<n> becomes .fnvr$~<n>,
+        initialised read-only data (key_flags drops the import group's WRITE). Uninitialised data (both placements, as
+        new writable data goes to .fnvd under both): every .bss$G~<n> becomes .fnvu$~<n>, merged into .fnvd on the line.
+        The plain build has neither: nothing changes. Returns the record for link.json."""
         opt = self.args.appended_section
         layout = {g['group']: g for g in self.appended_layout()}
         rec = {}
-        for group, old, new, ok in (('read-only data', '.idata$~', READONLY_SECTION + '$~', self.args.placement == 'append'),):
+        for group, old, new, ok in (('read-only data', '.idata$~', READONLY_SECTION + '$~', self.args.placement == 'append'),
+                                    ('uninitialised data', '.bss$G~', UNINIT_SECTION + '$~', True)):
             g = layout[group]
             move = ok and opt != 'never' and g['pieces'] > 0 and (opt == 'always' or not g['fits'])
             if not g['pieces']:
@@ -5243,9 +5255,10 @@ class Linker:
                 for rows in obj.splits.values() for row in rows)
 
     def uses_new_sections(self):
-        """True when a contribution is keyed into .fnvx, .fnvd or .fnvr: the link then needs the order object first
-        on its line (write_order_object)."""
-        prefixes = (APPENDED_CODE_SECTION + '$', APPENDED_DATA_SECTION + '$', READONLY_SECTION + '$')
+        """True when a contribution is keyed into .fnvx, .fnvd, .fnvr or .fnvu: the link then needs the order object
+        first on its line (write_order_object)."""
+        prefixes = (APPENDED_CODE_SECTION + '$', APPENDED_DATA_SECTION + '$', READONLY_SECTION + '$',
+                    UNINIT_SECTION + '$')
         return any(key.startswith(prefixes) for obj in self.objs + self.members for key, align in obj.keys.values()) or \
             any(row[2] and row[2].startswith(prefixes) for obj in self.objs + self.members
                 for rows in obj.splits.values() for row in rows)
@@ -9187,7 +9200,7 @@ def main():
         L.code_obj_path = os.path.join(out_dir, 'code.obj')
         result['data keys'] = dict(L.plan_data_keys())
         L.log('data keys: %s' % result['data keys'])
-        # 8a. (A3 pass 4) where new read-only data goes: .rdata's slack, or .fnvr
+        # 8a. (A3 pass 4) where new read-only and uninitialised data go: their slack, or .fnvr and .fnvu
         result['appended data'] = L.plan_appended_data()
         L.log('appended data: %s' % result['appended data'])
         # (A3 pass 3: a new initialised writable piece refused under --appended-section never is reported with the
@@ -9421,6 +9434,9 @@ def main():
         all_inputs = [write_order_object(os.path.join(out_dir, 'order.obj'), readonly)] + all_inputs
         result['appended section']['order object'] = 'first on the line: %s' % ', '.join(
             [n for n, f in ORDER_SECTIONS] + ([READONLY_SECTION] if readonly else []))
+    if level >= 4 and L.uses_section(UNINIT_SECTION):     # (A3 pass 4: .fnvu at .fnvd's tail)
+        options.append(MERGE_UNINIT)
+        result['appended section']['merge'] = MERGE_UNINIT
     stub = None
     if level >= 4:      # stage 3e: the PE header at your image's e_lfanew, by a stub of computed length (plan_stub)
         stub = plan_stub(L.prog.img, [p for p in all_inputs if p.lower().endswith('.obj')], member_libs, out_dir)
@@ -9471,6 +9487,13 @@ def main():
         unresolved, duplicates, count, codes = parse(text)
         result.update(exit_code=code, link_seconds=round(time.time() - t1), lnk1120=count,
                       unresolved=len(unresolved), lnk2005=len(duplicates), messages=dict(codes))
+        # (A3 pass 4: /MERGE:.fnvu=.fnvd's one LNK4254 is accepted by its exact text; any other LNK4254 is an error)
+        lnk4254 = [l.strip() for l in text.splitlines() if 'LNK4254' in l]
+        allowed = [l for l in lnk4254 if l.endswith(LNK4254_UNINIT)] if MERGE_UNINIT in options else []
+        result['LNK4254'] = dict(lines=lnk4254, accepted=len(allowed[:1]), ok=len(lnk4254) == len(allowed[:1]))
+        if not result['LNK4254']['ok']:
+            gate_failed = True
+            L.log('link.py: GATE FAILED: LNK4254 other than the one the .fnvu merge gives: %s' % lnk4254[:5])
         # what link.exe pulled from each library (/VERBOSE:LIB): from your runtime libraries, nothing (stage 3b2)
         loads = library_loads(text)
         ours = {os.path.normcase(os.path.abspath(p)) for p in member_libs}
