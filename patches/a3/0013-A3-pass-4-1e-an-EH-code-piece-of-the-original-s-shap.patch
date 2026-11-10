@@ -1,0 +1,27 @@
+From ba224dd21241d04a6520b72b53eee89a7bad47db Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Tue, 10 Nov 2026 04:01:11 -0400
+Subject: [PATCH 13/13] A3 pass 4, 1e: an EH code piece of the original's shape
+ (0x00b60640, m_stream 0x30 -> 0x34)
+
+FUN_00b60640's padding before its BSStream member grows by four bytes: the constructor's lea edi,[esi+0x30] becomes [esi+0x34] (a displacement byte) and its own unwind funclet's add ecx,0x30 becomes 0x34 (an immediate byte): the body and the funclet keep the original's shape, the handler stub and the tables stay the original's. A static build for link.py's in-place rule, branch (ii): no boot.
+---
+ src/bsmain/queuedfiles_o2_variant.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/bsmain/queuedfiles_o2_variant.cpp b/src/bsmain/queuedfiles_o2_variant.cpp
+index f2b6cb5..2af1173 100644
+--- a/src/bsmain/queuedfiles_o2_variant.cpp
++++ b/src/bsmain/queuedfiles_o2_variant.cpp
+@@ -37,7 +37,7 @@ struct BSStream : _NiStreamCtorAlias
+ 
+ struct FUN_00b60640 : QBase
+ {
+-    char pad[0x2c];
++    char pad[0x30];   // A3 pass 4, 1e (0013): m_stream 0x30 -> 0x34
+     BSStream m_stream;
+     FUN_00b60640(char const* filename);
+     virtual ~FUN_00b60640();
+-- 
+2.41.0.windows.1
+
