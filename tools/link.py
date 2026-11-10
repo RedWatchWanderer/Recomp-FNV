@@ -3650,6 +3650,94 @@ class Linker:
                         obj.redirect[(s, n)] = (obj.ext(c[0]), c[1])
         return stats
 
+    def function_signature(self, coff, name):
+        """(bytes, relocations [(offset, type, target name)]) of the code piece a function name starts in coff (to the
+        section's next symbol), or None where coff defines no code under that name."""
+        d = next((s for s in coff.by_name.get(name, []) if 0 < s.section < len(coff.sections) and s.storage == 2
+                  and coff.sections[s.section].is_code), None)
+        if d is None:
+            return None
+        sec = coff.sections[d.section]
+        end = next((e for s, e, n in self.pieces_of(coff, d.section) if s == d.value), len(sec.data))
+        rel = tuple(sorted((off - d.value, typ, coff.symbols[si].name if si in coff.symbols else '#%d' % si)
+                           for off, si, typ in sec.relocs if d.value <= off < end))
+        return bytes(sec.data[d.value:end]), rel
+
+    def plan_copies(self):
+        """K4 (A3 pass 4, the manager's G1): the copies of a listed function in other objects (inline COMDATs and the
+        duplicates plan_duplicates kills) must not diverge unseen. The image has one function per address, and the
+        unit that lists it owns it; moving that ownership to another object is not cheap here (the listing drives the
+        owner, its keys, its hold and the survey), so: a copy changed (against its unit's plain object, --plain-objs)
+        while the owner is not is refused, since its edit would be dropped without a word (S1's two non-owner edits,
+        killed by plan_duplicates); two changed variants that differ, the owner's and a copy's, are refused, naming
+        both units; and an owner changed while copies stay the plain's is a report row ("copies left as the
+        original's", by unit), every one of them bound to the owner (its hold, or its code in place) as in the plain
+        build. None in the unmodified build (--objs the plain folder: nothing to compare). Counts."""
+        stats = collections.Counter()
+        self.copy_rows, self.copies_refused = [], []
+        if os.path.normcase(os.path.abspath(self.args.objs)) == os.path.normcase(os.path.abspath(self.args.plain_objs)):
+            return stats
+        differs = {}
+
+        def changed_object(o):
+            if o.oid not in differs:
+                p = os.path.join(self.args.plain_objs, o.rel)
+                differs[o.oid] = not os.path.exists(p) or open(p, 'rb').read() != open(o.path, 'rb').read()
+            return differs[o.oid]
+        owners_changed = {(oid, self.objs_by_oid[oid].original_name(si)) for (oid, s), (a, size, si) in
+                          self.changed_at.items()}
+        for obj in self.objs:
+            for name, (a, size) in sorted(obj.listed.items()):
+                # (an object that lists the name itself owns a function of its own under it, at its own address:
+                # the decomp names two functions alike, and the link renames the second apart; no copy)
+                ds = [d for d in self.sv.defs.get(name, ()) if d[1] == 'code' and d[0] != obj.oid
+                      and d[0] in self.objs_by_oid and name not in self.objs_by_oid[d[0]].listed]
+                if not ds:
+                    continue
+                mine = (obj.oid, name) in owners_changed
+                own_sig = self.function_signature(obj.coff, name) if mine else None
+                left, varied = [], []
+                for oid, kind, sel, sz in ds:
+                    o = self.objs_by_oid[oid]
+                    if o is obj or not changed_object(o):
+                        left.append(o.rel)
+                        continue
+                    c0 = self.plain_object(o)
+                    sig = self.function_signature(o.coff, name)
+                    if c0 is not None and sig == self.function_signature(c0, name):
+                        left.append(o.rel)
+                        continue
+                    varied.append((o, sig))
+                stats['listed functions with copies in other objects'] += 1
+                # (the code a unit compiles a source into: its compiler and its optimisation flags, /O*; /GF and the
+                # like change the names of its literals, not its code)
+                compile_of = lambda x: (x.unit.get('compiler'), tuple(sorted(f for f in x.unit.get('flags', ())
+                                                                             if f.startswith('/O'))))
+                for o, sig in varied:
+                    if compile_of(o) != compile_of(obj):
+                        # (a unit of other flags compiles the same source into other code, in the plain build too, and
+                        # inlines otherwise; the link resolves the name to the owner: its own code is never the
+                        # function at the address, changed or not. A row, whether the owner changed or not)
+                        self.copy_rows.append(dict(name=name, address=hx(a), owner=obj.rel, owner_changed=mine,
+                                                   changed_copy=o.rel, why='another compile (compiler or optimisation): '
+                                                                           'not compared'))
+                        stats['copies changed, of another compile than their owner (compiler or /O): not compared'] += 1
+                    elif not mine:
+                        self.copies_refused.append('%s (%s): the copy in %s changed, its owner in %s did not' % (
+                            name, hx(a), o.rel, obj.rel))
+                        stats['copies changed while their owner is not: refused'] += 1
+                    elif sig != own_sig:
+                        self.copies_refused.append('%s (%s): two changed variants, the owner\'s in %s and %s\'s' % (
+                            name, hx(a), obj.rel, o.rel))
+                        stats['copies changed otherwise than their owner: refused'] += 1
+                    else:
+                        stats['copies changed as their owner'] += 1
+                if mine and left:
+                    self.copy_rows.append(dict(name=name, address=hx(a), owner=obj.rel, left_as_the_original=left))
+                    stats["changed owners with copies left as the original's"] += 1
+                    stats["copies left as the original's"] += len(left)
+        return stats
+
     def check_binding_drift(self, exe, mapfile):
         """The binding rule's gate (A3 pass 4, the manager's G1), after the link, under --placement append (where every
         original piece keeps its address, so the image's target is the relink's): every reference of a changed piece
@@ -8614,6 +8702,8 @@ def main():
         result['placement']['policy'] = args.placement      # (the build's placement policy: append or grow)
         result['placement']['changed functions: their EH (rule a)'] = dict(L.plan_changed_eh(), rows=L.changed_eh)
         result['placement']['changed data items (rule b)'] = L.changed_data_pieces
+        result['placement']['copies of listed functions (K4)'] = dict(L.plan_copies(), rows=L.copy_rows[:300],
+                                                                       refused=L.copies_refused)
     if level >= 3:
         result['code'] = dict(L.plan_code())
         L.log('code: %s' % result['code'])
@@ -8906,6 +8996,10 @@ def main():
                             'of .bss (%d bytes, 0x%08x..0x%08x), which plugins address by number (%s); auto or always '
                             'put them in %s, after CONST' % ((len(L.writable_refused),) + L.bss_span() + (
                                 '; '.join(L.writable_refused[:8]), APPENDED_DATA_SECTION)))
+        if getattr(L, 'copies_refused', None):   # (K4, A3 pass 4: both policies)
+            refusals.append('%d copies of listed functions changed otherwise than the function at the address (the '
+                            'image has one function per address; the unit that lists it owns it): %s' % (
+                                len(L.copies_refused), '; '.join(L.copies_refused[:8])))
         if args.placement == 'append':
             layout = result['appended layout (append)'] = L.appended_layout()
             L.log('appended layout: %s' % layout)
