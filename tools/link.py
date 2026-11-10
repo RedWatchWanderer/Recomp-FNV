@@ -2284,6 +2284,8 @@ class Linker:
         self.changed_functions = []     # (a modified build) listed functions whose bytes are not the original's
         self.changed_at = {}
         self.in_place = {}              # (A3 pass 4, Part B) (oid, section) -> the shape test's row: changed in place
+        self.in_place_declined = []     # ... the in-place functions whose EH takes an unmeasured branch: appended instead
+        self.in_place_eh_places = set()  # ... (oid, section, start, end) of their EH code pieces of the original's shape
         self.changed_data_pieces = []   # (a modified build) data items whose bytes are not the original's (rule b)
         self.changed_spans_by_sec = {}  # ... their spans by section (id): same_structure and structure_prefix skip them
         self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
@@ -2740,24 +2742,47 @@ class Linker:
             obj = self.objs_by_oid[oid]
             if (oid, secn) in self.in_place:
                 # (A3 pass 4, Part B: an in-place function's own EH stays at its address when every piece of it is
-                # placed there, verified or of the original's shape; else all of it follows rule a, below. On the
-                # original's folded EH (a shared stub), it keeps that EH: its push binds as its plain site,
-                # bind_as_plain, and its own EH sections die as in the plain build; K6 proved that EH)
+                # placed there, verified or a code piece of the original's shape. On the original's folded EH (a shared
+                # stub) it keeps that EH, its push bound as its plain site (bind_as_plain), its own EH sections dead as
+                # in the plain build, only when its edited EH is the original's: prove_eh on the edited object, as K6
+                # proves the plain one. Any other case is declined (the manager's G2 answer (a): no unmeasured branch):
+                # the function leaves the in-place set and is placed as any changed function, below)
                 stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) if eh_code(v, tails.get(a, []))),
                             None)
+                declined = None
                 if stub is not None and uses[stub] > 1:
-                    self.in_place[(oid, secn)]['eh'] = "folded: the original's shared EH at %s, the push bound as its " \
-                                                       'plain site' % hx(stub)
-                    stats['in-place functions on the folded EH'] += 1
-                    continue
-                pieces, reached = self.place_in_place_eh(obj, secn, a)
-                self.in_place[(oid, secn)]['eh'] = 'none of its own' if not pieces and reached else \
-                    'in place: %s' % dict(collections.Counter(how for s, lo, hi, pa, ok, how in pieces)) if reached \
-                    else 'rule a (a piece of another shape)'
-                if reached:
+                    proved, bad = self.prove_eh(obj.coff, secn, a)
+                    if not bad:
+                        self.in_place[(oid, secn)]['eh'] = "folded: the original's shared EH at %s, the push bound as " \
+                                                           "its plain site; its edited EH the original's (%d pieces)" % (
+                                                               hx(stub), len(proved))
+                        stats['in-place functions on the folded EH (its edited EH the original\'s)'] += 1
+                        continue
+                    declined = "on the original's folded EH, its edited EH not the original's: %s" % ('; '.join(
+                        '%s: %s' % b for b in bad[:2]))
+                else:
+                    pieces, reached = self.place_in_place_eh(obj, secn, a)
+                    if not reached:
+                        declined = 'an EH piece neither verified nor of the original\'s shape'
+                    elif any(how == "a table of its plain piece's size" for s, lo, hi, pa, ok, how in pieces):
+                        declined = 'an EH table not verified (of its plain piece\'s size: a branch no build measured)'
+                if declined:
+                    row = self.in_place.pop((oid, secn))
+                    self.in_place_declined.append(dict(object=row['object'], address=row['address'],
+                                                       symbol=row['symbol'], why=declined))
+                    for cf in self.changed_functions:
+                        if cf['object'] == obj.rel and cf['address'] == hx(a):
+                            cf.pop('in_place', None)
+                    stats['in place declined (its EH takes a branch no build measured): appended as any changed '
+                          'function'] += 1
+                else:
+                    self.in_place[(oid, secn)]['eh'] = 'none of its own' if not pieces else \
+                        'in place: %s' % dict(collections.Counter(how for s, lo, hi, pa, ok, how in pieces))
                     for s, lo, hi, pa, ok, how in pieces:
                         obj.places[s].append((lo, hi, pa, ok))
                         obj.places[s].sort()
+                        if not ok and obj.coff.sections[s].is_code:     # (a code piece of the original's shape: placed
+                            self.in_place_eh_places.add((obj.oid, s, lo, hi))   # at its address, split_plan keys it)
                         if not ok and not obj.coff.sections[s].is_code:     # (a table placed by its size: as rule
                             self.changed_spans_by_sec.setdefault(id(obj.coff.sections[s]), []).append((lo, hi))  # b's)
                         if obj.coff.sections[s].is_code:    # (its code owns the address, as a verified place does in
@@ -2766,7 +2791,6 @@ class Linker:
                                 self.piece_owner[pa].append((obj, s, max(at_start, key=lambda x: x.storage).index))
                     stats['in-place functions whose EH stays in place'] += bool(pieces)
                     continue
-                stats['in-place functions whose EH follows rule a'] += 1
             self.changed_eh_sections |= {(oid, s) for s, parent in obj.assoc.items() if parent == secn}
             own = tails.get(a, [])
             stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) if eh_code(v, own)), None)
@@ -4989,7 +5013,8 @@ class Linker:
         live = self.live_piece_starts.get((obj.oid, sec.index))
         if len(cuts) < 3 or live is None:
             return None
-        place_at = {(s, e): a for s, e, a, ok in obj.places.get(sec.index, ()) if ok}     # verified, as a whole
+        place_at = {(s, e): a for s, e, a, ok in obj.places.get(sec.index, ())      # verified, as a whole; or an
+                    if ok or (obj.oid, sec.index, s, e) in getattr(self, 'in_place_eh_places', ())}  # in-place EH piece
         pieces = []
         for lo, hi in zip(cuts, cuts[1:]):
             pieces.append((lo, hi, None if lo not in live else place_at.get((lo, hi), 'live')))
@@ -9121,6 +9146,7 @@ def main():
         result['placement']['changed functions: their EH (rule a)'] = dict(L.plan_changed_eh(), rows=L.changed_eh)
         result['placement']['changed data items (rule b)'] = L.changed_data_pieces
         result['placement']['changed in place (Part B)'] = list(L.in_place.values())
+        result['placement']['in place declined (Part B)'] = L.in_place_declined
         result['placement']['the EH gate (K6)'] = dict(L.plan_eh_gate(), refused=L.eh_refused, debt=L.eh_debt)
         L.log('the EH gate (K6): %s' % {k: v for k, v in result['placement']['the EH gate (K6)'].items()
                                         if k not in ('refused', 'debt')})
