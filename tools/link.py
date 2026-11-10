@@ -2681,7 +2681,9 @@ class Linker:
         append all of them, under grow the tables only (grow moves code, never data: the tables after a gap would stand
         off their original addresses modulo 16, which the alignment gate refuses). A stub or FuncInfo that another function
         uses too is the original's folded EH (one funclet and stub at 0x00eeb0f0 and one FuncInfo at 0x0113f3b0 serve
-        209 functions): not the function's own, left as it is. Returns counts; self.changed_eh lists the rows."""
+        209 functions): not the function's own, left as it is. A3 pass 4 (K1): the recipe's EH tails of the function
+        (`eh_tails` with it as parent) are its own EH code as the inventory's EH items are, held whole. Returns counts;
+        self.changed_eh lists the rows."""
         stats = collections.Counter()
         self.changed_eh, self.changed_eh_code, self.changed_eh_data = [], [], []
         self.changed_eh_sections = set()
@@ -2690,16 +2692,35 @@ class Linker:
         prog, sv = self.prog, self.sv
         uses = collections.Counter(prog.u32(p) for p in prog.sites)     # relocated dwords naming each address
         x = next(((lo, hi) for lo, hi, g in self.data_groups() if g == 'x'), None)
+        # (A3 pass 4, K1: a function's EH code the recipe lists as its EH tail, `eh_tails` with the function as parent,
+        # is its own EH, as an EH item of the inventory is: 13 of S1's changed functions have nothing else. Unheld, the
+        # original's tables there became an island of globals.obj whose pointers asked for the tail's funclets as code
+        # islands after the islands' last close: gen_code's KeyError, and the image's bytes back at those addresses)
+        tails = collections.defaultdict(list)
+        for u in self.units:
+            for t in u.get('eh_tails', []):
+                s = int(t['address'], 16)
+                tails[int(t['parent'], 16)].append((s, s + t['size']))
+
+        def eh_code(v, own):
+            """The original's EH code extent that holds v: an EH item of the inventory starting at v, or one of the
+            function's own recipe tails holding v (whole); None when neither does."""
+            it = sv.scope_item(v)
+            if it and it[0] == v and it[2]['cls'] == 'eh':
+                return it[0], it[1]
+            return next(((s, e) for s, e in own if s <= v < e), None)
         for (oid, secn), (a, size, si) in sorted(self.changed_at.items()):
             obj = self.objs_by_oid[oid]
             self.changed_eh_sections |= {(oid, s) for s, parent in obj.assoc.items() if parent == secn}
-            stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) for it in [sv.scope_item(v)]
-                         if it and it[0] == v and it[2]['cls'] == 'eh'), None)
+            own = tails.get(a, [])
+            stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) if eh_code(v, own)), None)
             if stub is None:
                 stats['changed functions without EH of their own in the original'] += 1
                 continue
-            item = sv.scope_item(stub)
-            fi = next((v for v in map(prog.u32, prog.sites_in(item[0], item[1])) if x and x[0] <= v < x[1]), None)
+            item = eh_code(stub, own)
+            if item[0] != stub:
+                stats['changed functions whose EH is a recipe EH tail (K1)'] += 1
+            fi = next((v for v in map(prog.u32, prog.sites_in(stub, item[1])) if x and x[0] <= v < x[1]), None)
             row = dict(object=obj.rel, function=hx(a), stub=hx(stub), funcinfo=hx(fi) if fi else None)
             tables = self.eh_tables(fi) if fi is not None else None
             if uses[stub] > 1 or fi is None or uses[fi] > 1 or tables is None:
@@ -2711,7 +2732,11 @@ class Linker:
             code = []
             for v in sorted({stub} | set(funclets)):
                 it = sv.scope_item(v)
-                if not it or it[2]['cls'] != 'eh' or sv.region(v) != 'text':
+                if it and it[2]['cls'] == 'eh' and sv.region(v) == 'text':
+                    it = (it[0], it[1])
+                else:           # (K1: a funclet of the function's own recipe EH tail: the whole tail)
+                    it = next(((s, e) for s, e in own if s <= v < e), None)
+                if it is None:
                     stats['EH funclets of changed functions outside the inventory\'s EH items: not held'] += 1
                     continue
                 if code and it[0] <= code[-1][1]:
