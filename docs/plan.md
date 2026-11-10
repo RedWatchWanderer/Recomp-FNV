@@ -233,7 +233,7 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       `new`s of a family object (40 by a number), 265 raw offsets on family-typed pointers, 19 save and load sites by
       raw offset, 33 constructors and destructors placed by number: 2,232 edits in 248 files, listed by file and
       line in `docs/scout/a3_preflight_scan_hits_2026-11-06.md` for a script to apply and a reviewer to check.
-      Apply the list, relink twice, boot, play; everything that still breaks is a rule for the rewrite. Under NVSE
+      Apply the list, relink, boot, play; everything that still breaks is a rule for the rewrite. Under NVSE
       every plugin's size assert on the class fails (expected: `docs/findings.md` section 15). The first rule is
       already visible: one declaration per class instead of a private copy per unit (header unification, a
       byte-preserving refactor upstream can accept) would make every later layout change cheap.
@@ -244,12 +244,22 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       `.fnvd` after `CONST` with the order object (`--appended-section auto|always|never`), rule 1 (a changed
       function's `$SG` literals bound by their bytes), rule b on the plain object (`--plain-objs`), rule 3 (a data
       item of another size), rule a with try blocks, the hold report's new rows and the probe's chains in any
-      executable section, proved by launches 140 to 150 on the synthetic build 1c. Still to build before it:
-      `.fnvr`, a read-only section for new read-only data past `.rdata`'s 4,020 bytes (hundreds of changed
-      functions' EH tables and literals will not fit: the link refuses, by design). Unmeasured: rule 3 on writable
-      and uninitialised items, an exception unwinding through a copy's try blocks in `.fnvx`. Finding: 1c's exit
+      executable section, proved by launches 140 to 150 on the synthetic build 1c. From the fourth pass
+      (2026-11-10, `docs/a3_linker_pass4.md`, "What the second change inherits"): `.fnvr` for new read-only data
+      past `.rdata`'s slack and `.fnvu` for new uninitialised data (merged at `.fnvd`'s tail); a changed function
+      of the original's shape kept at its address (`--in-place auto|never`); the binding rule (a changed piece
+      binds a reference as its plain piece binds it in the image) and its gate, which refuses a build on any
+      drift; K4 (a changed copy of a listed function that is not the function at the address is refused) and K6
+      (a changed function's EH is used only where the plain build proves it the original's); proved by the
+      synthetic builds 1d and 1e and the scale build S1c (360 changed functions in 156 objects), launches 177 to
+      187. To do first: fix the source's EH of the nine K6 functions the change edits (0x0080feb0, 0x00812220,
+      0x00813f30, 0x008c4e10, 0x0095f930, 0x009614b0, 0x00962de0, 0x009ae280, 0x00bb3f10; the tree's debt is 510
+      functions, `docs/scout/a3_k6_debt_2026-11-10.md`), or K6 refuses the build. Unmeasured: the in-place rule's
+      declined paths (the function is appended instead), `.fnvu` and in place under `--placement grow`, the 217
+      of S1c's 360 copies its play did not reach. Finding: 1c's exit
       after a load faults now and then inside the game's own Ogg Vorbis decoder (`libvorbis.dll`, `_vds_shared_init`)
-      during the audio shutdown, 3 of 16 loads against the plain relink's 0 of 13 (launches 142 to 176), with none of
+      during the audio shutdown, 3 of 16 loads against the plain relink's 0 of 13 (launches 142 to 176; in the
+      fourth pass 1d 0 of 2, S1c 0 of 2, the plain relink 0 of 14, launches 177 to 187), with none of
       our code on the path (`docs/a3_linker_pass3.md`, "Finding"); every load test of a modified build runs at least
       twice with the probe's `--wer`, and a plain load now and then grows the baseline.
 - [ ] Add a debug build configuration (`/Od /Zi`) — the first time this engine has ever had one.
