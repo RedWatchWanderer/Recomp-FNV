@@ -1,0 +1,60 @@
+From bf1cab8c1e842931f2894506a1bfb7d6e7bab811 Mon Sep 17 00:00:00 2001
+From: jose <josecrazy00@gmail.com>
+Date: Mon, 9 Nov 2026 23:03:37 -0400
+Subject: [PATCH 10/11] A3 change 1d (c): data items of another size, writable
+ and uninitialised (roulette, hacking)
+
+fnv-spellcraft's synthetic build 1d (Track A, A3 linker pass 4, Part C (c)), rule 3 on the kinds 1c
+did not change: in roulettemenu.cpp the uninitialised s_fSpinTime (0x011da904) grows from 4 to 8
+bytes and the initialised writable s_iLastState (0x011a081c, 5 since 1c) from 4 to 8 bytes (5 in
+its low dword, 0x1d in its high one: a marker a dump reads); in hackingmenu.cpp the function static
+s_iTypeTime (0x011d9694, uninitialised, dynamically initialised) shrinks from 4 to 2 bytes. Each is
+read only by code the Goodsprings play never runs (RouletteMenu::Update 0x007bd2a0, the hacking
+screen's 0x00769830), whose code changes with the types; nothing the game does changes.
+
+This commit is a patch of fnv-spellcraft (patches/a3/), not an upstream change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/fallout/interface/menus/hackingmenu.cpp  | 6 ++++--
+ src/fallout/interface/menus/roulettemenu.cpp | 7 +++++--
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/src/fallout/interface/menus/hackingmenu.cpp b/src/fallout/interface/menus/hackingmenu.cpp
+index c66b3e1..4598f4f 100644
+--- a/src/fallout/interface/menus/hackingmenu.cpp
++++ b/src/fallout/interface/menus/hackingmenu.cpp
+@@ -3575,8 +3575,10 @@ void H769Menu::FUN_00769830()
+                     unsigned int uiEnd = FUN_0044a670(pLines[i]->pText->FUN_00a011f0(0xfc4));
+                     for (unsigned int j6 = 0; j6 < uiEnd - uiStart4; j6++)
+                     {
+-                        static int s_iTypeTime =
+-                            (int)(*DAT_011d4e4c.FUN_0043d4d0() > 1
++                        // fnv-spellcraft A3 change 1d (c): an uninitialised item made smaller (rule 3), 4 -> 2 bytes;
++                        // the terminal's hacking screen, which the Goodsprings play never opens, is its only reader
++                        static short s_iTypeTime =
++                            (short)(*DAT_011d4e4c.FUN_0043d4d0() > 1
+                                       ? FUN_004bd510((float)(1000.0 / *DAT_011d4e4c.FUN_0043d4d0()), 1.0f)
+                                       : 1000.0f);
+                         unsigned int uiDelay = j6 * s_iTypeTime / (uiEnd - uiStart4);
+diff --git a/src/fallout/interface/menus/roulettemenu.cpp b/src/fallout/interface/menus/roulettemenu.cpp
+index 4a4ad35..396dfcb 100644
+--- a/src/fallout/interface/menus/roulettemenu.cpp
++++ b/src/fallout/interface/menus/roulettemenu.cpp
+@@ -15654,8 +15654,11 @@ class RouletteMenuX
+     void ApplyValueToChain(int aiIndex, float afAlpha);
+ };
+ 
+-static float s_fSpinTime;
+-static int s_iLastState = 5;
++// fnv-spellcraft A3 change 1d (c): two items of another size (rule 3), read only by RouletteMenu::Update, which the
++// Goodsprings play never runs: the spin time, uninitialised, 4 -> 8 bytes; the last state, initialised, 4 -> 8 bytes
++// (1c's 5 in the low dword, 0x1d as a marker in the high one)
++static double s_fSpinTime;
++static __int64 s_iLastState = 0x0000001d00000005LL;
+ static bool s_bValidBet;
+ 
+ // Updates the roulette menu state machine, handling spin animation, bet resolution, chip movement, and UI feedback based on m_iFadeIndex.
+-- 
+2.41.0.windows.1
+
