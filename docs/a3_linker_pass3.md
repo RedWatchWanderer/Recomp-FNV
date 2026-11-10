@@ -702,12 +702,17 @@ stands:
 - A larger changed item's old address reads zeros.
 - The section table has one or two more sections, after `CONST`.
 
-**The memory-fault rules**, for every modified build:
+**The memory-fault rules**, for every modified build, as this pass applied them:
 
 - its objects are built twice and compared;
 - every booted relink is linked twice;
 - every copy into the link folder is verified by its link's own hashes;
 - a failure counts only when it reproduces, preferably after other work or on another day.
+
+Relaxed on 2026-11-09, the owner's decision: the Windows Memory Diagnostic found hardware errors on 2026-11-05 with
+the XMP profile on and none on 2026-11-09 with it off, so the double build and the double link are no longer
+required. The plain build's pieces are verified against the image in every link; a changed unit's are not, so a
+longer memory test is still worth running. The hash verification of every copy and the reproduction rule stay.
 
 ## Files
 

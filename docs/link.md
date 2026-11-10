@@ -1755,6 +1755,9 @@ Things the link resolves but a boot may still trip on, in rough order of likely 
   So every relink that is booted is linked twice, and the two must give the same checkpoint; and before a static
   check's numbers are taken, every file of its snapshot is verified against the SHA-256 its `SNAPSHOT.txt` recorded
   when it was taken (a file that differs is copied again from the link folder, verified, and every check run again).
+  Relaxed on 2026-11-09: the Windows Memory Diagnostic found hardware errors on 2026-11-05 with the XMP profile on
+  and none on 2026-11-09 with it off, so the double link and the double build are no longer required; every link
+  still verifies the plain pieces against the image, and every copy is still verified by its hashes.
   A fourth flip, in stage 3e: one byte of `snapshot_3e`'s copy of the map changed from 0x39 to 0x31 (a symbol name's
   `FUN_009398d0` read `FUN_009318d0`) while the file sat on disk, with its size and time unchanged, between the verify
   after the snapshot was taken and the one after the checks. The map was copied again from the stage's out-dir (whose
