@@ -3556,6 +3556,105 @@ class Linker:
                 rows.setdefault((t.name, addend & 0xffffffff), set()).add(target)
         return out
 
+    def prove_eh(self, c0, f0, a):
+        """K6 (A3 pass 4, the manager's G1 answer): whether the plain build proves a function's EH is the original's.
+        From the plain function's section f0 (the original's at a: the matcher verified it), its relocations into its own
+        associative sections at the original's sites give each EH piece's original address (the image's pointer there),
+        and so on from each piece proved (the handler stub, the FuncInfo, its maps and handler arrays, the funclets). A
+        piece is proved when its bytes are the original's there outside its relocated fields (piece_matches: what
+        differs is relocated, and the binding rule binds it as the image has it). Where the push names a shared stub
+        (the original's folded EH), the pieces are checked against the folded EH's pieces in the image, the same way.
+        Not proved: a piece that differs in a plain byte (an immediate, a displacement: the plain build put an island of
+        the image's bytes there), one the original reaches through no pointer, one reached from nothing. Returns
+        (proved [(piece, original address, bytes, code)], not proved [(piece, why)]); both empty for a function with no
+        EH."""
+        prog = self.prog
+        assoc0 = {}
+        for s in c0.symbols.values():
+            if 0 < s.section < len(c0.sections) and s.storage == 3 and s.value == 0 and \
+                    s.name == c0.sections[s.section].name and s.aux and c0.sections[s.section].is_comdat and \
+                    c0.sections[s.section].comdat_selection == 5:
+                assoc0[s.section], = struct.unpack_from('<H', s.aux, 12)
+        own = {s for s, q in assoc0.items() if q == f0 and not c0.sections[s].name.startswith('.debug$')}
+        if not own:
+            return [], []
+        cuts = {s: self.pieces_of(c0, s) for s in own}
+        placed, bad = {}, []
+        work = [(f0, 0, len(c0.sections[f0].data), a)]
+        while work:
+            s0, lo, hi, base = work.pop()
+            sec = c0.sections[s0]
+            for off, si0, typ in sec.relocs:
+                if typ != DIR32 or not lo <= off < hi:
+                    continue
+                tsym = c0.symbols.get(si0)
+                if tsym is None or tsym.section not in own:
+                    continue
+                piece = next(((s, e, n) for s, e, n in cuts[tsym.section] if s <= tsym.value < e), None)
+                if piece is None or (tsym.section, piece[0]) in placed:
+                    continue
+                site = base + off - lo
+                if site not in prog.site_set:
+                    placed[(tsym.section, piece[0])] = None
+                    bad.append((piece[2], 'the original holds no pointer at %s, where the plain piece names it' % hx(site)))
+                    continue
+                addend, = struct.unpack_from('<I', sec.data, off)
+                pa = ((prog.u32(site) - addend) & 0xffffffff) - (tsym.value - piece[0])
+                if not self.piece_matches(c0.sections[tsym.section], piece[0], piece[1], pa):
+                    placed[(tsym.section, piece[0])] = None
+                    bad.append((piece[2], 'not the original\'s at %s outside its relocated fields' % hx(pa)))
+                    continue
+                placed[(tsym.section, piece[0])] = pa
+                work.append((tsym.section, piece[0], piece[1], pa))
+        for s in sorted(own):
+            for lo, hi, n in cuts[s]:
+                if (s, lo) not in placed:
+                    bad.append((n, 'reached from nothing in the original'))
+        out = []
+        for (s, lo), pa in sorted(placed.items()):
+            if pa is not None:
+                hi, name = next((h2, n) for l2, h2, n in cuts[s] if l2 == lo)
+                out.append((name, pa, hi - lo, c0.sections[s].is_code))
+        return out, bad
+
+    def plan_eh_gate(self):
+        """K6, the gate (A3 pass 4, the manager's G1 answer): a changed function's EH is used (moved by rule a, kept in
+        place, or shared through a folded stub) only where the plain build proves the object's EH for that function is
+        the original's (prove_eh, on --plain-objs' object of its unit); a changed function with a piece not proved is
+        refused, naming the function and the piece: the source's EH is not the original's, fix the source first. Measured
+        on S1: a decomp funclet that calls a one-argument stand-in delete where the original's pushes the allocation's
+        size (0x14) and calls 0x00aa1460; moved with its function (rule a), or with the original's folded EH kept, a
+        changed function would run the wrong funclet. Also counts the tree's K6 debt: every listed function with EH of
+        its own whose plain EH is not proved, changed or not (eh_debt). Counts; refusals in eh_refused."""
+        stats = collections.Counter()
+        self.eh_refused, self.eh_debt = [], []
+        plain_is_self = os.path.normcase(os.path.abspath(self.args.objs)) == \
+            os.path.normcase(os.path.abspath(self.args.plain_objs))
+        changed = {(oid, si) for (oid, s), (a, size, si) in self.changed_at.items()}
+        for obj in self.objs:
+            c0 = obj.coff if plain_is_self else self.plain_object(obj)
+            if c0 is None:
+                continue
+            for name, (a, size) in sorted(obj.listed.items()):
+                f0 = next((s.section for s in c0.by_name.get(name, []) if 0 < s.section < len(c0.sections)
+                           and c0.sections[s.section].is_code), None)
+                if f0 is None:
+                    continue
+                proved, bad = self.prove_eh(c0, f0, a)
+                if not proved and not bad:
+                    continue
+                stats['listed functions with EH of their own in the plain objects'] += 1
+                if not bad:
+                    continue
+                stats["... whose EH the plain build does not prove the original's (the tree's K6 debt)"] += 1
+                self.eh_debt.append(dict(address=hx(a), function=name, object=obj.rel, pieces=['%s: %s' % b for b in bad]))
+                d = next((x for x in obj.coff.by_name.get(name, []) if x.section > 0), None)
+                if d is not None and (obj.oid, d.index) in changed:
+                    self.eh_refused.append('%s (%s, %s): %s' % (name, hx(a), obj.rel, '; '.join(
+                        '%s: %s' % b for b in bad[:3])))
+                    stats['changed functions refused (K6)'] += 1
+        return stats
+
     def resolves_to(self, obj, si, delta, target):
         """True when the link resolves symbol si of obj plus delta to original address target, as far as the plan knows:
         a definition of obj placed there, a name the owners or the generated objects give that address."""
@@ -8702,6 +8801,9 @@ def main():
         result['placement']['policy'] = args.placement      # (the build's placement policy: append or grow)
         result['placement']['changed functions: their EH (rule a)'] = dict(L.plan_changed_eh(), rows=L.changed_eh)
         result['placement']['changed data items (rule b)'] = L.changed_data_pieces
+        result['placement']['the EH gate (K6)'] = dict(L.plan_eh_gate(), refused=L.eh_refused, debt=L.eh_debt)
+        L.log('the EH gate (K6): %s' % {k: v for k, v in result['placement']['the EH gate (K6)'].items()
+                                        if k not in ('refused', 'debt')})
         result['placement']['copies of listed functions (K4)'] = dict(L.plan_copies(), rows=L.copy_rows[:300],
                                                                        refused=L.copies_refused)
     if level >= 3:
@@ -8996,6 +9098,10 @@ def main():
                             'of .bss (%d bytes, 0x%08x..0x%08x), which plugins address by number (%s); auto or always '
                             'put them in %s, after CONST' % ((len(L.writable_refused),) + L.bss_span() + (
                                 '; '.join(L.writable_refused[:8]), APPENDED_DATA_SECTION)))
+        if getattr(L, 'eh_refused', None):      # (K6, A3 pass 4: both policies)
+            refusals.append('%d changed functions whose EH the plain build does not prove the original\'s (K6): the '
+                            'source\'s EH is not the original\'s; fix the source first: %s' % (
+                                len(L.eh_refused), '; '.join(L.eh_refused[:8])))
         if getattr(L, 'copies_refused', None):   # (K4, A3 pass 4: both policies)
             refusals.append('%d copies of listed functions changed otherwise than the function at the address (the '
                             'image has one function per address; the unit that lists it owns it): %s' % (
