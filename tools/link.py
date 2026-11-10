@@ -133,6 +133,9 @@ APPENDED_CODE_SECTION, APPENDED_DATA_SECTION = '.fnvx', '.fnvd'
 BINDING_RULE = True
 ORDER_SECTIONS = (('.tls', 0xC0000040), ('CONST', CONST_FLAGS), (APPENDED_CODE_SECTION, 0x60000040),
                   (APPENDED_DATA_SECTION, 0xC0000040))
+# A3 pass 4 (docs/a3_linker_pass4.md, Part A): new read-only data past .rdata's slack goes to .fnvr (initialised data,
+# read only), which the order object names after .fnvd when a build uses it
+READONLY_SECTION, READONLY_FLAGS = '.fnvr', 0x40000040
 
 
 def key_flags(key, flags):
@@ -144,6 +147,8 @@ def key_flags(key, flags):
         return flags & ~coff_lib.IMAGE_SCN_CNT_CODE | coff_lib.IMAGE_SCN_CNT_INITIALIZED_DATA
     if key.startswith('.idata$~'):
         return flags | SCN_MEM_WRITE
+    if key.startswith(READONLY_SECTION + '$'):     # (A3 pass 4: .fnvr is read only, never the import group's WRITE)
+        return flags & ~SCN_MEM_WRITE
     return flags
 # Stage 3c2: the DLLs the game ships in its own folder, whose export name tables give the hints of their imports (the
 # other DLLs your toolchain has no import library for, d3dx9_38 and dinput8, are read in Windows' 32-bit system folder)
@@ -5107,7 +5112,8 @@ class Linker:
         groups = (('code', '.text', ('.text$~',)), ('read-only data', '.rdata', ('.idata$~', '.xdata$x~')),
                   ('uninitialised data', '.data', ('.bss$G~',)),
                   ('code (new section)', APPENDED_CODE_SECTION, (APPENDED_CODE_SECTION + '$~',)),
-                  ('initialised writable data (new section)', APPENDED_DATA_SECTION, (APPENDED_DATA_SECTION + '$~',)))
+                  ('initialised writable data (new section)', APPENDED_DATA_SECTION, (APPENDED_DATA_SECTION + '$~',)),
+                  ('read-only data (new section)', READONLY_SECTION, (READONLY_SECTION + '$~',)))
         pieces = collections.defaultdict(list)
         for obj in self.objs + self.members:
             for secn, (key, align) in obj.keys.items():
@@ -5186,10 +5192,60 @@ class Linker:
         self.appended_section = rec
         return rec
 
+    def plan_appended_data(self):
+        """A3 pass 4, Part A: where new read-only data goes, once every data key is known (after plan_data_keys), by
+        --appended-section as for the code (plan_appended_section): auto keeps all of it in .rdata's slack while all of
+        it fits and moves all of it when it does not, never half and half; always moves it whenever there is any; never
+        leaves it, and the slack's refusal stands. Append only (under grow .xdata$x~ stays): every .idata$~<n> becomes
+        .fnvr$~<n>, initialised read-only data (key_flags drops the import group's WRITE). The plain build has none:
+        nothing changes. Returns the record for link.json."""
+        opt = self.args.appended_section
+        layout = {g['group']: g for g in self.appended_layout()}
+        rec = {}
+        for group, old, new, ok in (('read-only data', '.idata$~', READONLY_SECTION + '$~', self.args.placement == 'append'),):
+            g = layout[group]
+            move = ok and opt != 'never' and g['pieces'] > 0 and (opt == 'always' or not g['fits'])
+            if not g['pieces']:
+                why = 'no new piece'
+            elif move:
+                why = '--appended-section always' if opt == 'always' else \
+                    "past %s's slack (%d bytes needed, %d free)" % (g['section'], g['needed'], g['available'])
+            elif not ok:
+                why = 'grow: .xdata$x~ (append only)'
+            elif g['fits']:
+                why = "within %s's slack" % g['section']
+            else:
+                why = "past %s's slack: refused (--appended-section never)" % g['section']
+            r = dict(pieces=g['pieces'], bytes=g['needed'], slack=g['available'],
+                     section=new[:-2] if move else g['section'], why=why)
+            if move:
+                n = 0
+                for obj in self.objs + self.members:
+                    for secn, (key, align) in sorted(obj.keys.items()):
+                        if key.startswith(old):
+                            obj.keys[secn] = (new + key[len(old):], align)
+                            obj.flags[secn] = key_flags(obj.keys[secn][0], obj.coff.sections[secn].flags)
+                            n += 1
+                    for secn, rows in obj.splits.items():
+                        for row in rows:
+                            if row[2] and row[2].startswith(old):
+                                row[2] = new + row[2][len(old):]
+                                n += 1
+                r['pieces_moved'] = n
+            rec[group] = r
+        self.appended_data = rec
+        return rec
+
+    def uses_section(self, name):
+        """True when a contribution of the objects or the members is keyed into image section `name`."""
+        return any(key.startswith(name + '$') for obj in self.objs + self.members for key, align in obj.keys.values()) or \
+            any(row[2] and row[2].startswith(name + '$') for obj in self.objs + self.members
+                for rows in obj.splits.values() for row in rows)
+
     def uses_new_sections(self):
-        """True when a contribution is keyed into .fnvx or .fnvd: the link then needs the order object first on its
-        line (write_order_object)."""
-        prefixes = (APPENDED_CODE_SECTION + '$', APPENDED_DATA_SECTION + '$')
+        """True when a contribution is keyed into .fnvx, .fnvd or .fnvr: the link then needs the order object first
+        on its line (write_order_object)."""
+        prefixes = (APPENDED_CODE_SECTION + '$', APPENDED_DATA_SECTION + '$', READONLY_SECTION + '$')
         return any(key.startswith(prefixes) for obj in self.objs + self.members for key, align in obj.keys.values()) or \
             any(row[2] and row[2].startswith(prefixes) for obj in self.objs + self.members
                 for rows in obj.splits.values() for row in rows)
@@ -8754,7 +8810,7 @@ def write_aliases(pairs, path):
     return path
 
 
-def write_order_object(path):
+def write_order_object(path, readonly=False):
     """A3 pass 3: order.obj, first on the line of a link that keys a contribution into .fnvx or .fnvd. link.exe creates
     .text, .rdata and .data first whatever the input order, then every other image section in the order the line first
     names it, .rsrc and .reloc last (the section-ordering experiment, docs/a3_linker_pass3.md): CONST is first named by
@@ -8764,8 +8820,8 @@ def write_order_object(path):
     @feat.00 (counted in the Rich header's record of objects without @comp.id, as code.obj and globals.obj are)."""
     w = CoffWriter()
     w.symbol('@feat.00', 1, SYM_ABSOLUTE, 0, 3)
-    for name, flags in ORDER_SECTIONS:
-        w.section(name, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1, bytearray(), 0)
+    for name, flags in ORDER_SECTIONS + (((READONLY_SECTION, READONLY_FLAGS),) if readonly else ()):
+        w.section(name, flags & ~SCN_ALIGN_MASK | SCN_ALIGN_1, bytearray(), 0)   # (A3 pass 4: .fnvr when used)
     w.write(path)
     return path
 
@@ -9131,6 +9187,9 @@ def main():
         L.code_obj_path = os.path.join(out_dir, 'code.obj')
         result['data keys'] = dict(L.plan_data_keys())
         L.log('data keys: %s' % result['data keys'])
+        # 8a. (A3 pass 4) where new read-only data goes: .rdata's slack, or .fnvr
+        result['appended data'] = L.plan_appended_data()
+        L.log('appended data: %s' % result['appended data'])
         # (A3 pass 3: a new initialised writable piece refused under --appended-section never is reported with the
         # appended layout's refusal at step 9, so that one message gives every refusal's numbers)
         # (stage 3d, gate G1: the writable contributions by group and source, and the placeholders' two counts)
@@ -9358,8 +9417,10 @@ def main():
     options += ['/INCLUDE:' + n for n in includes]
     all_inputs = paths + generated + [alias_path, rsrc] + imports_obj + libs
     if level >= 4 and L.uses_new_sections():    # (A3 pass 3: the order object first on the line; never in the plain)
-        all_inputs = [write_order_object(os.path.join(out_dir, 'order.obj'))] + all_inputs
-        result['appended section']['order object'] = 'first on the line: %s' % ', '.join(n for n, f in ORDER_SECTIONS)
+        readonly = L.uses_section(READONLY_SECTION)
+        all_inputs = [write_order_object(os.path.join(out_dir, 'order.obj'), readonly)] + all_inputs
+        result['appended section']['order object'] = 'first on the line: %s' % ', '.join(
+            [n for n, f in ORDER_SECTIONS] + ([READONLY_SECTION] if readonly else []))
     stub = None
     if level >= 4:      # stage 3e: the PE header at your image's e_lfanew, by a stub of computed length (plan_stub)
         stub = plan_stub(L.prog.img, [p for p in all_inputs if p.lower().endswith('.obj')], member_libs, out_dir)
