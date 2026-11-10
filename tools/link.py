@@ -128,6 +128,9 @@ CONST_FLAGS = 0xC0000040        # IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM
 # data (0x60000040, the characteristics of your image's .bind), .fnvd new initialised writable data (0xC0000040); an
 # order object first on the line names .tls, CONST, .fnvx and .fnvd with empty contributions (write_order_object)
 APPENDED_CODE_SECTION, APPENDED_DATA_SECTION = '.fnvx', '.fnvd'
+# A3 pass 4: the binding rule rebinds a changed piece's references as its plain piece binds them (bind_as_plain); False
+# only in a measuring copy, to count the drift without rebinding
+BINDING_RULE = True
 ORDER_SECTIONS = (('.tls', 0xC0000040), ('CONST', CONST_FLAGS), (APPENDED_CODE_SECTION, 0x60000040),
                   (APPENDED_DATA_SECTION, 0xC0000040))
 
@@ -3459,6 +3462,246 @@ class Linker:
         if ((a - 4) in prog.site_set and self.sv.region(prog.u32(a - 4)) == 'rdata' and first is not None
                 and self.sv.region(first) == 'text'):
             self.fake_vftables.add(a)
+
+    # -- the binding rule (A3 pass 4, the manager's G1): a changed piece binds as its plain piece binds in the image -----
+    def plain_object(self, obj):
+        """The plain object of obj's unit (--plain-objs, the same relative path), read once, or None."""
+        cache = self.__dict__.setdefault('_plain_objects', {})
+        if obj.oid not in cache:
+            path = os.path.join(self.args.plain_objs, obj.rel)
+            cache[obj.oid] = None
+            if os.path.exists(path):
+                with open(path, 'rb') as f:
+                    cache[obj.oid] = coff_lib.CoffObject(f.read(), obj.rel)
+        return cache[obj.oid]
+
+    @staticmethod
+    def pieces_of(coff, secn):
+        """[(start, end, name)] of a section cut at its symbols (labels and the section's own symbol aside): a function,
+        or the funclets and handler stub of an EH section, or the tables of an .xdata$x section, each named by its first
+        symbol."""
+        sec = coff.sections[secn]
+        syms = sorted((x.value, x.name) for x in sec.symbols if x.storage in (2, 3) and x.name != sec.name
+                      and x.value < len(sec.data))
+        out = []
+        for k, (v, name) in enumerate(syms):
+            if out and out[-1][0] == v:
+                continue
+            nxt = next((w for w, n in syms[k + 1:] if w > v), len(sec.data))
+            out.append((v, nxt, name))
+        return out
+
+    def plain_sites(self, c0, f0, a, fname):
+        """{piece name: {(target name, addend): {original target}}} of a changed function's plain piece and its own EH
+        pieces, as the plain build binds them: the function's plain section f0 is the original's at a (the matcher
+        verified it); its DIR32 relocations into its own associative sections place those pieces at the image's
+        pointer there, each checked byte for byte (piece_matches), and so on from them (the handler stub, the FuncInfo,
+        its maps, the funclets). Each relocation of a placed piece reads its original target in the image: a DIR32 at a
+        relocated site, a REL32 in code."""
+        prog = self.prog
+        assoc0 = {}
+        for s in c0.symbols.values():
+            if 0 < s.section < len(c0.sections) and s.storage == 3 and s.value == 0 and \
+                    s.name == c0.sections[s.section].name and s.aux and c0.sections[s.section].is_comdat and \
+                    c0.sections[s.section].comdat_selection == 5:
+                assoc0[s.section], = struct.unpack_from('<H', s.aux, 12)
+        own = {f0} | {s for s, p in assoc0.items() if p == f0}
+        cuts = {s: self.pieces_of(c0, s) for s in own}
+        placed = {}                     # (section, start) -> (end, original address, name)
+        cuts[f0] = [(0, len(c0.sections[f0].data), fname)]     # (the function: one piece, named by the function)
+        placed[(f0, 0)] = (len(c0.sections[f0].data), a, fname)
+        work = [(f0, 0)]
+        while work:
+            s0, lo = work.pop()
+            hi, base, name = placed[(s0, lo)]
+            sec = c0.sections[s0]
+            for off, si0, typ in sec.relocs:
+                if typ != DIR32 or not lo <= off < hi:
+                    continue
+                t = c0.symbols.get(si0)
+                if t is None or t.section not in own:
+                    continue
+                p = base + off - lo
+                if p not in prog.site_set:
+                    continue
+                addend, = struct.unpack_from('<I', sec.data, off)
+                at = (prog.u32(p) - addend) & 0xffffffff
+                piece = next(((s, e, n) for s, e, n in cuts[t.section] if s <= t.value < e), None)
+                if piece is None or (t.section, piece[0]) in placed:
+                    continue
+                pa = at - (t.value - piece[0])
+                if not self.piece_matches(c0.sections[t.section], piece[0], piece[1], pa):
+                    continue
+                placed[(t.section, piece[0])] = (piece[1], pa, piece[2])
+                work.append((t.section, piece[0]))
+        out = {}
+        for (s0, lo), (hi, base, name) in placed.items():
+            sec = c0.sections[s0]
+            rows = out.setdefault(name, {})
+            for off, si0, typ in sec.relocs:
+                if not lo <= off < hi or typ not in (DIR32, REL32):
+                    continue
+                t = c0.symbols.get(si0)
+                if t is None:
+                    continue
+                p = base + off - lo
+                if typ == DIR32 and p in prog.site_set:
+                    addend, = struct.unpack_from('<I', sec.data, off)
+                    target = (prog.u32(p) - addend) & 0xffffffff
+                elif typ == REL32 and sec.is_code and self.sv.region(p) == 'text':
+                    addend, = struct.unpack_from('<i', sec.data, off)
+                    target = (p + 4 + prog.s32(p) - addend) & 0xffffffff
+                else:
+                    continue
+                rows.setdefault((t.name, addend & 0xffffffff), set()).add(target)
+        return out
+
+    def resolves_to(self, obj, si, delta, target):
+        """True when the link resolves symbol si of obj plus delta to original address target, as far as the plan knows:
+        a definition of obj placed there, a name the owners or the generated objects give that address."""
+        if obj.section_of(si) > 0:
+            s = obj.sym(si)
+            at, ok = obj.site(s.section, s.value)
+            return at is not None and at + delta == target
+        name = obj.name_of(si)
+        m = GENERATED.match(name)
+        at = int(m.group(2), 16) if m else self.addr_of_name.get(name, self.global_addr.get(name))
+        return at is not None and at + delta == target
+
+    def bind_as_plain(self):
+        """The binding rule (A3 pass 4, the manager's G1). A verified piece of the plain build ends with every relocated
+        field equal to the image's, whatever the decomp's name at that site stands for; a changed piece is not verified
+        and binds by name, so where the name is the decomp's stand-in its copy silently reached another entity (S1: a
+        catch's type descriptor named in a unit's namespace, which the CRT's name comparison no longer matches; unlisted
+        destructors its funclets jump to; measured as binding drift). So a changed piece (a changed function, its
+        funclets and handler stub, its EH tables) binds a reference as its plain piece binds it in the image, wherever
+        the plain object's same piece has a reference to the same name with the same addend (plain_sites); a reference
+        the plain piece lacks binds by name. Not where the target is the changed function's own code, funclets, tables
+        or labels, a data item the build changed (rules b and 3), another changed function (its name is at its address:
+        the hold, or the code in place), or a $SG literal (rule 1 binds those by their bytes); and by name where one name
+        and addend reach two targets among the plain piece's sites (reported). Each reference is recorded with its
+        expected target for the gate (check_binding_drift). None in the unmodified build. Counts."""
+        stats = collections.Counter()
+        self.binding_rows, self.binding_expect = [], []
+        changed_starts = {a for a, size, si in self.changed_at.values()}
+        items = [(int(d['address'], 16), int(d['address'], 16) + max(d['original_extent'], d['bytes'], 1))
+                 for d in getattr(self, 'changed_data_pieces', ())]
+        for (oid, secn), (a, size, si) in sorted(self.changed_at.items()):
+            obj = self.objs_by_oid[oid]
+            c0 = self.plain_object(obj)
+            fname = obj.original_name(si)
+            f0 = next((s.section for s in (c0.by_name.get(fname, []) if c0 else ()) if 0 < s.section < len(c0.sections)
+                       and c0.sections[s.section].is_code), None)
+            if f0 is None:
+                stats['changed functions with no plain piece (by name, as before)'] += 1
+                continue
+            plain = self.plain_sites(c0, f0, a, fname)
+            mine = {secn} | {s for s, p in obj.assoc.items() if p == secn}
+            for s in sorted(mine):
+                sec = obj.coff.sections[s]
+                if s in obj.remove or s in obj.drop:
+                    continue
+                pieces = self.pieces_of(obj.coff, s)
+                for n, (off, tsi0, typ) in enumerate(sec.relocs):
+                    if n in obj.drop_rel.get(s, ()) or typ not in (DIR32, REL32):
+                        continue
+                    piece = fname if s == secn else next((name for lo, hi, name in pieces if lo <= off < hi), None)
+                    want = plain.get(piece)
+                    tsi, delta = obj.target(s, n)
+                    tname = obj.original_name(tsi0)
+                    addend = struct.unpack_from('<I' if typ == DIR32 else '<i', sec.data, off)[0] & 0xffffffff
+                    kind = None
+                    if obj.section_of(tsi0) in mine:
+                        kind = 'own piece'
+                    elif LITERAL.match(tname) and tname.startswith('$SG'):
+                        kind = 'literal (rule 1, by its bytes)'
+                    targets = (want or {}).get((tname, addend))
+                    if kind is None and not targets:
+                        kind = 'by name (the plain piece has no such reference)'
+                    if kind is None and len(targets) > 1:
+                        kind = 'by name (one name and addend, two targets in the plain piece)'
+                        self.binding_rows.append(dict(object=obj.rel, function=hx(a), section=s, offset=off,
+                                                      name=tname, targets=sorted(hx(x) for x in targets)))
+                    if kind is None:
+                        target = next(iter(targets))
+                        if target in changed_starts:
+                            kind = 'a changed function (its name at its address)'
+                        elif any(lo <= target < hi for lo, hi in items):
+                            kind = 'a changed data item (rules b and 3)'
+                    if kind is not None:
+                        stats['references of changed pieces: %s' % kind] += 1
+                        continue
+                    self.binding_expect.append((obj, s, n, off, typ, target, tname))
+                    c = self.canon(target, code_only=typ == REL32 and sec.is_code, dry=True)
+                    if self.resolves_to(obj, tsi, delta, target) or c == (obj.name_of(tsi), delta):
+                        stats['references of changed pieces: as the plain site (already)'] += 1
+                        continue
+                    if c is None:
+                        stats['references of changed pieces: the plain site\'s target has no owner (by name)'] += 1
+                        self.binding_rows.append(dict(object=obj.rel, function=hx(a), section=s, offset=off,
+                                                      name=tname, target=hx(target), why='no owner'))
+                        continue
+                    what = ('RTTI' if tname.startswith('??_R') else 'throw info' if tname.startswith(('__TI', '__CT'))
+                            else 'code' if self.sv.region(target) == 'text' else 'data')
+                    stats['references of changed pieces: as the plain site (rebound: %s)' % what] += 1
+                    self.binding_rows.append(dict(object=obj.rel, function=hx(a), section=s, offset=off, name=tname,
+                                                  target=hx(target), bound_to=c[0], kind=what))
+                    if BINDING_RULE:
+                        obj.redirect[(s, n)] = (obj.ext(c[0]), c[1])
+        return stats
+
+    def check_binding_drift(self, exe, mapfile):
+        """The binding rule's gate (A3 pass 4, the manager's G1), after the link, under --placement append (where every
+        original piece keeps its address, so the image's target is the relink's): every reference of a changed piece
+        that its plain piece shares (bind_as_plain's binding_expect, the exemptions counted apart there) must reach in
+        the relink the target its plain site reaches in the image. Anything else is binding drift: a refusal, as the
+        RVA-0 gate is. Reads the relink's field at each site, the piece's address from the map (its first name, of its
+        own object)."""
+        from pe_info import Image
+        img = Image(exe)
+        at = {}
+        with open(mapfile, encoding='latin-1') as f:
+            for line in f:
+                m = MAP_LINE.match(line)
+                if m and not line.lstrip().startswith('0000:'):
+                    at.setdefault((m.group(1), os.path.basename(m.group(3)).lower()), int(m.group(2), 16))
+                    at.setdefault((m.group(1), None), int(m.group(2), 16))
+
+        def u32(va):
+            try:
+                return struct.unpack_from('<I', img.data, img.off(va - img.base))[0]
+            except (ValueError, struct.error):
+                return None
+        out = dict(checked=0, drift=[], not_found=0)
+        cuts = {}
+        for obj, s, n, off, typ, target, tname in getattr(self, 'binding_expect', ()):
+            if (obj.oid, s) not in cuts:
+                cuts[(obj.oid, s)] = self.pieces_of(obj.coff, s)
+            piece = next(((lo, name) for lo, hi, name in cuts[(obj.oid, s)] if lo <= off < hi), None)
+            if (obj.oid, s) in self.changed_at:
+                si = self.changed_at[(obj.oid, s)][2]
+                piece = (obj.sym(si).value, obj.name_of(si))
+            if piece is None:
+                out['not_found'] += 1
+                continue
+            base = obj.rel and os.path.basename(obj.rel).lower()
+            va = at.get((piece[1], base))
+            if va is None:
+                out['not_found'] += 1
+                continue
+            site = va - piece[0] + off
+            v = u32(site)
+            sec = obj.coff.sections[s]
+            addend = struct.unpack_from('<I' if typ == DIR32 else '<i', sec.data, off)[0]
+            want = (target + addend) & 0xffffffff
+            got = v if typ == DIR32 else ((site + 4 + v) & 0xffffffff if v is not None else None)
+            out['checked'] += 1
+            if got != want:
+                out['drift'].append(dict(object=obj.rel, piece=piece[1], offset=off, site=hx(site), name=tname,
+                                         expected=hx(target), found=hx((got - addend) & 0xffffffff)
+                                         if got is not None else None))
+        out['ok'] = not out['drift'] and not out['not_found']
+        return out
 
     def in_changed_code(self, obj, secn):
         """True for a changed function's own section or one of its EH sections (a modified build)."""
@@ -8385,6 +8628,10 @@ def main():
         result['locator slots'] = dict(L.bind_locator_slots())
         L.log('locator slots: %s' % result['locator slots'])
         result['descriptors'] = dict(L.redirect_descriptors())
+        # (A3 pass 4, the binding rule: a changed piece's references bound as its plain piece's sites in the image)
+        result['bindings as the plain piece'] = dict(L.bind_as_plain(), rows=L.binding_rows[:400])
+        L.log('bindings as the plain piece: %s' % {k: v for k, v in result['bindings as the plain piece'].items()
+                                                   if k != 'rows'})
         L.log('bindings: %s [%.0fs]' % (result['bindings'], time.time() - L.t0))
         L.log('descriptors: %s' % result['descriptors'])
         result['layout'] = dict(L.plan_layout())
@@ -8898,6 +9145,20 @@ def main():
                 gate_failed = True
                 L.log('link.py: GATE FAILED: data off the original\'s alignment (an aligned SSE load would fault): %s'
                       % json.dumps(result['checks']['alignment']))
+            if getattr(L, 'binding_expect', None):      # (A3 pass 4: the binding rule's gate, append only)
+                if args.placement == 'append':
+                    drift = result['checks']['binding drift'] = L.check_binding_drift(
+                        exe, os.path.join(out_dir, stem + '.map'))
+                    L.log('binding drift: %d references checked, %d drift, %d not found' % (
+                        drift['checked'], len(drift['drift']), drift['not_found']))
+                    if not drift['ok']:
+                        gate_failed = True
+                        L.log('link.py: GATE FAILED: binding drift (a changed piece\'s reference its plain piece shares '
+                              'reaches another target than the plain site does in your image): %s'
+                              % json.dumps(dict(drift, drift=drift['drift'][:20])))
+                else:
+                    result['checks']['binding drift'] = dict(ok=None, why='not checked under --placement grow (code '
+                                                                          'moves, so targets differ by design)')
             listed = [(obj.name_of(si), size, os.path.basename(obj.rel).lower())
                       for a, (obj, si, size) in L.code_owner.items()]
             with open(os.path.join(out_dir, stem + '.map'), encoding='latin-1') as f:
