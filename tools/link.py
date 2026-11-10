@@ -2733,7 +2733,12 @@ class Linker:
                 continue
             data, funclets = tables
             code = []
-            for v in sorted({stub} | set(funclets)):
+            exact = self.proved_eh_code(obj, a, si)
+            if exact is not None:
+                # (A3 pass 4: the proved plain pieces' own extents: a recipe tail can cover a neighbour's funclets)
+                code = [list(x) for x in exact]
+                stats['changed functions whose EH code is held by its proved plain pieces\' extents'] += 1
+            for v in (() if exact is not None else sorted({stub} | set(funclets))):
                 it = sv.scope_item(v)
                 if it and it[2]['cls'] == 'eh' and sv.region(v) == 'text':
                     it = (it[0], it[1])
@@ -2757,6 +2762,27 @@ class Linker:
         self.changed_eh_code.sort()
         self.changed_eh_data.sort()
         return stats
+
+    def proved_eh_code(self, obj, a, si):
+        """[(start, end)] of a changed function's original EH code (its handler stub and funclets), merged where they
+        touch: the extents of its plain object's EH code pieces at their proved original addresses (prove_eh), or None
+        where its EH is not proved (K6 refuses such a function) or there is no plain piece."""
+        c0 = self.plain_object(obj)
+        name = obj.original_name(si)
+        f0 = next((s.section for s in (c0.by_name.get(name, []) if c0 else ()) if 0 < s.section < len(c0.sections)
+                   and c0.sections[s.section].is_code), None)
+        if f0 is None:
+            return None
+        pieces, bad = self.prove_eh(c0, f0, a)
+        if bad or not pieces:
+            return None
+        out = []
+        for s, e in sorted((pa, pa + n) for name2, pa, n, code in pieces if code):
+            if out and s <= out[-1][1]:
+                out[-1][1] = max(out[-1][1], e)
+            else:
+                out.append([s, e])
+        return [tuple(x) for x in out]
 
     def in_changed_eh(self, s, e, spans):
         """True when [s, e) lies inside one of the spans (a changed function's original EH extents)."""
