@@ -102,7 +102,7 @@ from gen_rsrc import write_rsrc, fill_slack                                     
 from link_check import make_import_libs, parse, run_tool                                # noqa: E402
 from out_of_scope import hx                                                             # noqa: E402
 from pe_info import tls as tls_directory                                                # noqa: E402
-from x86_len import decode, DecodeError, PREFIXES                                       # noqa: E402
+from x86_len import decode, decode_fields, DecodeError, PREFIXES                        # noqa: E402
 from undefined_symbols import (Survey, TOOLCHAIN, IMAGE, RUNTIME_LIBS, DATA_REGIONS, link_objects,   # noqa: E402
                                section_kind, changed_function, piece_matches)
 
@@ -2283,6 +2283,7 @@ class Linker:
         stats = collections.Counter()
         self.changed_functions = []     # (a modified build) listed functions whose bytes are not the original's
         self.changed_at = {}
+        self.in_place = {}              # (A3 pass 4, Part B) (oid, section) -> the shape test's row: changed in place
         self.changed_data_pieces = []   # (a modified build) data items whose bytes are not the original's (rule b)
         self.changed_spans_by_sec = {}  # ... their spans by section (id): same_structure and structure_prefix skip them
         self.piece_owner = collections.defaultdict(list)   # code address -> [(obj, section, symbol)] placed there
@@ -2314,6 +2315,16 @@ class Linker:
                                                            section_bytes=len(coff.sections[d.section].data)))
                         self.changed_at[(obj.oid, d.section)] = (a, size, d.index)
                         stats["listed functions whose bytes are not the original's (changed): placed, not verified"] += 1
+                        # (A3 pass 4, Part B: of the original's shape, it stays at its address: no hold, nothing
+                        # appended; still not verified, its references bound as its plain piece binds them, by name
+                        # where the edit made them: bind_as_plain)
+                        shape = self.shape_test(coff.sections[d.section], d.value, size, a) \
+                            if self.args.in_place == 'auto' else None
+                        if shape is not None:
+                            self.in_place[(obj.oid, d.section)] = dict(shape, object=obj.rel, address=hx(a),
+                                                                       symbol=name, size=size)
+                            self.changed_functions[-1]['in_place'] = True
+                            stats["... of them of the original's shape: in place (Part B)"] += 1
                         continue
                     work.append((d.section, d.value, d.value + size, a, True, None))
             for s in coff.symbols.values():
@@ -2727,6 +2738,35 @@ class Linker:
             return next(((s, e) for s, e in own if s <= v < e), None)
         for (oid, secn), (a, size, si) in sorted(self.changed_at.items()):
             obj = self.objs_by_oid[oid]
+            if (oid, secn) in self.in_place:
+                # (A3 pass 4, Part B: an in-place function's own EH stays at its address when every piece of it is
+                # placed there, verified or of the original's shape; else all of it follows rule a, below. On the
+                # original's folded EH (a shared stub), it keeps that EH: its push binds as its plain site,
+                # bind_as_plain, and its own EH sections die as in the plain build; K6 proved that EH)
+                stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) if eh_code(v, tails.get(a, []))),
+                            None)
+                if stub is not None and uses[stub] > 1:
+                    self.in_place[(oid, secn)]['eh'] = "folded: the original's shared EH at %s, the push bound as its " \
+                                                       'plain site' % hx(stub)
+                    stats['in-place functions on the folded EH'] += 1
+                    continue
+                pieces, reached = self.place_in_place_eh(obj, secn, a)
+                self.in_place[(oid, secn)]['eh'] = 'none of its own' if not pieces and reached else \
+                    'in place: %s' % dict(collections.Counter(how for s, lo, hi, pa, ok, how in pieces)) if reached \
+                    else 'rule a (a piece of another shape)'
+                if reached:
+                    for s, lo, hi, pa, ok, how in pieces:
+                        obj.places[s].append((lo, hi, pa, ok))
+                        obj.places[s].sort()
+                        if not ok and not obj.coff.sections[s].is_code:     # (a table placed by its size: as rule
+                            self.changed_spans_by_sec.setdefault(id(obj.coff.sections[s]), []).append((lo, hi))  # b's)
+                        if obj.coff.sections[s].is_code:    # (its code owns the address, as a verified place does in
+                            at_start = [x for x in obj.coff.sections[s].symbols if x.value == lo and x.storage in (2, 3)]
+                            if at_start:                    # place_sections: no identity island copies it there)
+                                self.piece_owner[pa].append((obj, s, max(at_start, key=lambda x: x.storage).index))
+                    stats['in-place functions whose EH stays in place'] += bool(pieces)
+                    continue
+                stats['in-place functions whose EH follows rule a'] += 1
             self.changed_eh_sections |= {(oid, s) for s, parent in obj.assoc.items() if parent == secn}
             own = tails.get(a, [])
             stub = next((v for v in map(prog.u32, prog.sites_in(a, a + size)) if eh_code(v, own)), None)
@@ -2800,6 +2840,98 @@ class Linker:
     def in_changed_eh(self, s, e, spans):
         """True when [s, e) lies inside one of the spans (a changed function's original EH extents)."""
         return any(a <= s and e <= b for a, b in spans)
+
+    def shape_test(self, sec, start, size, a):
+        """Part B (A3 pass 4, the manager's G1): a changed code piece has the original's shape when it has the recipe's
+        size (past it, the original's fill, as plan_keys tests), the original's bytes decode to boundaries the new bytes
+        decode to as well, every instruction's head (prefixes, opcode bytes, ModRM, SIB: x86_len.decode_fields) is the
+        same in both, and every byte that differs, the relocated fields of either side set aside, lies in a
+        displacement, immediate or branch field. A relocated dword of the image at an instruction boundary is a jump
+        table in the code (gen_code's decode stops there too): from it on the bytes must be equal but for relocated
+        fields. A function of the original's shape keeps every instruction boundary, so a patch a plugin aims at one
+        stays on one; a function of another shape keeps append and hold. Returns None, or dict(bytes_differing: the
+        count outside relocated fields, fields: {kind: bytes}, jump_table: the offset where the decode stopped)."""
+        prog = self.prog
+        n = len(sec.data) - start
+        if n < size or (n > size and start == 0 and bytes(sec.data[size:]) != prog.read(a + size, n - size)):
+            return None
+        new, orig = bytes(sec.data[start:start + size]), prog.read(a, size)
+        if orig is None:
+            return None
+        masked = {off - start + k for off, si, typ in sec.relocs if start <= off < start + size for k in range(4)}
+        masked |= {p - a + k for p in prog.sites_in(a, a + size) for k in range(4)}
+        fields, count, i, table = collections.Counter(), 0, 0, None
+        while i < size:
+            if a + i in prog.site_set:
+                table = i
+                if any(new[k] != orig[k] and k not in masked for k in range(i, size)):
+                    return None
+                break
+            try:
+                m, head, fl = decode_fields(orig, i)
+                m2, head2, fl2 = decode_fields(new, i)
+            except DecodeError:
+                return None
+            if m != m2 or head != head2 or orig[i:i + head] != new[i:i + head] or i + m > size:
+                return None
+            for kind, o, s in fl:
+                d = sum(1 for k in range(i + o, i + o + s) if new[k] != orig[k] and k not in masked)
+                fields[kind] += d
+                count += d
+            i += m
+        return dict(bytes_differing=count, fields=dict(fields), jump_table=table)
+
+    def place_in_place_eh(self, obj, secn, a):
+        """Part B: an in-place function's own EH (its handler stub, funclets and tables in its associative sections),
+        found from its relocations at the original's sites (its instructions are at the original's offsets) and from
+        each piece placed, on: a piece is placed at the image's pointer there when its bytes are the original's
+        (verified, as in the plain build), or, not verified, a code piece of the original's shape (shape_test) or a
+        table of its plain piece's size (rule b's way). Returns (pieces placed [(section, start, end, address,
+        verified, how)], every piece of its EH reached) without placing anything: plan_changed_eh places them when every
+        piece is reached, and otherwise all of the function's EH follows rule a (one rule, no half)."""
+        prog = self.prog
+        coff = obj.coff
+        own = {s for s, p in obj.assoc.items() if p == secn}
+        if not own:
+            return [], True
+        cuts = {s: self.pieces_of(coff, s) for s in own}
+        c0 = self.plain_object(obj)
+        placed = {}
+        work = [(secn, 0, len(coff.sections[secn].data), a)]
+        while work:
+            s0, lo, hi, base = work.pop()
+            sec = coff.sections[s0]
+            for off, si, typ in sec.relocs:
+                if typ != DIR32 or not lo <= off < hi:
+                    continue
+                tsym = coff.symbols.get(si)
+                if tsym is None or tsym.section not in own:
+                    continue
+                p = base + off - lo
+                if p not in prog.site_set:
+                    continue
+                addend, = struct.unpack_from('<I', sec.data, off)
+                at = (prog.u32(p) - addend) & 0xffffffff
+                piece = next(((s, e, nm) for s, e, nm in cuts[tsym.section] if s <= tsym.value < e), None)
+                if piece is None or (tsym.section, piece[0]) in placed:
+                    continue
+                pa = at - (tsym.value - piece[0])
+                psec = coff.sections[tsym.section]
+                if self.piece_matches(psec, piece[0], piece[1], pa):
+                    how = 'verified'
+                elif psec.is_code and self.shape_test(psec, piece[0], piece[1] - piece[0], pa) is not None:
+                    how = "the original's shape"
+                elif not psec.is_code and c0 is not None and any(
+                        e - s == piece[1] - piece[0] for s0b in [next((x.section for x in c0.by_name.get(piece[2], [])
+                                                                      if 0 < x.section < len(c0.sections)), None)]
+                        if s0b for s, e, nm in self.pieces_of(c0, s0b) if nm == piece[2]):
+                    how = "a table of its plain piece's size"
+                else:
+                    return list(placed.values()), False
+                placed[(tsym.section, piece[0])] = (tsym.section, piece[0], piece[1], pa, how == 'verified', how)
+                work.append((tsym.section, piece[0], piece[1], pa))
+        reached = all((s, lo) in placed for s in own for lo, hi, nm in cuts[s])
+        return list(placed.values()), reached
 
     def changed_function(self, sec, start, size, a):
         """True for a modified build's changed function (undefined_symbols.changed_function, which the survey uses too):
@@ -3736,6 +3868,8 @@ class Linker:
                 continue
             plain = self.plain_sites(c0, f0, a, fname)
             mine = {secn} | {s for s, p in obj.assoc.items() if p == secn}
+            if str(getattr(self, 'in_place', {}).get((oid, secn), {}).get('eh', '')).startswith('folded'):
+                mine = {secn}       # (A3 pass 4: in place on the folded EH: its own EH sections are no pieces of its own)
             for s in sorted(mine):
                 sec = obj.coff.sections[s]
                 if s in obj.remove or s in obj.drop:
@@ -4916,7 +5050,8 @@ class Linker:
                     # (a modified build: a changed function keeps its key, its original address, and takes the
                     # compiler's 16, docs/milestone3_plan.md, "The rule for a modified build", 3)
                     kind = 'listed function of another size than the recipe\'s (changed)'
-                held = self.changed_at.get((obj.oid, sec.index)) if self.args.placement == 'append' else None
+                held = self.changed_at.get((obj.oid, sec.index)) if self.args.placement == 'append' and \
+                    (obj.oid, sec.index) not in self.in_place else None     # (A3 pass 4: in place, no hold)
                 if held:
                     # (append and hold: the changed function's new code after every original piece of .text, aligned
                     # as its compiler aligns code; its original extent held at its address by a jmp to it, plan_holds;
@@ -8945,6 +9080,13 @@ def main():
                          "never: no new image section; past the slack, and for new initialised writable data, a refusal "
                          "with the numbers. The unmodified build has no appended piece: every value gives the plain "
                          "relink")
+    ap.add_argument('--in-place', choices=('auto', 'never'), default='auto',
+                    help="A3 pass 4 (docs/a3_linker_pass4.md, Part B): a changed function of the original's shape (its "
+                         "size, its instruction boundaries and heads, the differences in displacement, immediate and "
+                         "branch fields only) stays at its address, and so does its EH where every piece of it is "
+                         "verified or of the original's shape: no hold, nothing appended. auto, the default; never: "
+                         "append and hold every changed function (pass 3's behaviour). The unmodified build has no "
+                         "changed function: both give the plain relink")
     ap.add_argument('--no-placeholders', dest='placeholders', action='store_false',
                     help='milestone 3, stage 3b1: leave out the INT3 placeholders keyed at the original addresses of the '
                          'code stage 3b2 provides (the runtime, import thunks, NVAPI\'s stubs, DirectInput\'s data), which '
@@ -8978,6 +9120,7 @@ def main():
         result['placement']['policy'] = args.placement      # (the build's placement policy: append or grow)
         result['placement']['changed functions: their EH (rule a)'] = dict(L.plan_changed_eh(), rows=L.changed_eh)
         result['placement']['changed data items (rule b)'] = L.changed_data_pieces
+        result['placement']['changed in place (Part B)'] = list(L.in_place.values())
         result['placement']['the EH gate (K6)'] = dict(L.plan_eh_gate(), refused=L.eh_refused, debt=L.eh_debt)
         L.log('the EH gate (K6): %s' % {k: v for k, v in result['placement']['the EH gate (K6)'].items()
                                         if k not in ('refused', 'debt')})
