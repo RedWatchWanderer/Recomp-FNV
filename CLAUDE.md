@@ -2,8 +2,10 @@
 
 Goal: bring **spellcasting and spellcrafting** back to Fallout: New Vegas (PC 1.4.0.525), using the
 byte-matching decompilation at https://github.com/momusdigital/fnv_decomp as the engine reference, and
-in parallel attempt the **first bootable relink** of that decomp (the "Tier 3" route — a rebuilt
-executable, which nobody has achieved yet; the repo only produces matching `.obj` files).
+in parallel **relink** that decomp into a bootable executable (the "Tier 3" route; the decomp repo itself only
+produces matching `.obj` files). Our relink booted on 2026-11-03 and was byte-identical on 2026-11-05 (`docs/plan.md`,
+milestones 2-3). Upstream got there on its own on 2026-11-06: `momusdigital/fnv_decomp_exe` builds a custom exe from
+the source and your own copy, and its authors report it played.
 
 **Priority (set by the owner, 2026-11-03): Track A first.** The first deliverable is a plain, unmodified
 rebuild of the game from the decomp that boots and plays like the original, plus the kit that lets anyone with

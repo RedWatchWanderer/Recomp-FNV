@@ -383,7 +383,8 @@ From `tools/link.py` (details, the table per step and the debt in `docs/link.md`
     first slot, nitmapbase.cpp maps `$SG2541` to 0x0101212c); other 3-character strings stand for vftables and
     function pointers; `1.1` stands where the original reads `0.01`, `200.0` for `256.0`, and message strings differ
     in text. 126 references are bound to the original's data; the vftable string was the crash of the first four
-    launches.
+    launches. (This describes our base `87eb937`. Upstream corrected these values on 2026-11-07 in `fnv_decomp` #35,
+    and its open #36 makes the check compare a literal's bytes, not only its address.)
   - **Fields the decomp relocates differently**: 88 fields in 59 listed functions hold an address of the original as
     a plain number (`BSFile::SetEndianSwap` stores function pointers as integers, the original relocates them), and
     57 fields relocate what the original holds as a number (`DAT_00ffffff` for the mask 0x00ffffff, a string literal

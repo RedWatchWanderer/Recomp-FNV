@@ -16,7 +16,10 @@ Rebuild-kit milestones for Track A, in order (each one is demonstrable on its ow
    `tools/get_compilers.ps1`, `tools/dump_image.py` (Steam) or their GOG exe, `build_and_match.py`,
    `tools/link.py`, and boots the result. We never distribute the image, objects or the executable.
 
-## Track A — relink the decomp into a bootable executable (nobody has done this yet)
+## Track A — relink the decomp into a bootable executable
+
+(The heading said "nobody has done this yet" when it was written on 2026-11-03. Ours booted that day, launch 40; upstream's
+own builder, `momusdigital/fnv_decomp_exe`, followed on 2026-11-06.)
 
 ### A0. Toolchain on Windows
 - [x] Clone upstream: `setup.ps1` (puts it in `./fnv_decomp`). Done 2026-11-03, shallow clone at upstream `87eb937` (2026-11-02).
