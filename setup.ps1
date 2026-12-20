@@ -13,8 +13,8 @@ foreach ($tool in @('git', 'python')) {
         Write-Host ("  {0,-8} {1}" -f $tool, (& $tool --version 2>&1 | Select-Object -First 1))
     }
 }
-$py = & python -c "import sys; print(sys.version_info >= (3,8))" 2>$null
-if ($py -ne 'True') { Write-Warning "Python 3.8 or later is needed: this kit and fnv_decomp/tools were run with 3.8.2 (docs/rebuild.md, section 2)." }
+$py = & python -c "import sys; print(sys.version_info >= (3,10))" 2>$null
+if ($py -ne 'True') { Write-Warning "Python 3.10 or later is needed: fnv_decomp/tools require it since upstream's November changes, and the kit was rebased and run with 3.10 (docs/rebuild.md, section 2)." }
 
 # 2. Upstream clone (shallow; deepen later if you need blame/log)
 if (Test-Path 'fnv_decomp\.git') {

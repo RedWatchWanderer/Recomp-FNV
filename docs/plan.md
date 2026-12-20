@@ -210,6 +210,11 @@ Notes (2026-11-03, first setup on the owner's Windows 11 machine):
       launches 127 to 129; left as follow-ups: the RTTI work list's link at today's `link.py` (F30) and W2/W4 on
       today's records (F31)).
 
+- [x] Rebase onto upstream `091be58e` (2026-12-10, 53 commits past `87eb937`): done 2026-12-20, the relink
+      byte-identical again (`8dcc6278...`). Patch 0001 ported (`tools/port_import_names.py`), six new link rules
+      for what upstream's names and edits changed (`docs/rebase_091be58e.md`). Open on the new tree: a launch, a kit
+      trial, and porting the A3 patches (`patches/a3` are against `87eb937`).
+
 ### A3. Make the source semantically correct, not just byte-correct
 - [x] Boot the identical relink (sanity). Done: launches 124 to 129 (milestone 3's close and the kit re-trial).
 - [x] Make one harmless change (add a `Warning()` in `OnActorValueStageChange`, the radiation-stage callback at

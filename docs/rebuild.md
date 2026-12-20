@@ -15,6 +15,12 @@ second. `[unverified: <where>]` marks a statement taken from that document, or f
 
 ## 0. Where this stands
 
+> **Rebased 2026-12-20 onto upstream `091be58e`** (2026-12-10; `docs/rebase_091be58e.md`). The relink from that tree is
+> byte-identical again: its whole-image checkpoint is milestone 3's `8dcc6278...`, equal to the plain image. The steps
+> below name the new commit, the new counts and the new checkpoints of steps 6 and 7. Their times, and the launches and
+> kit trials this section cites, were measured on the old base `87eb937`: no launch and no kit trial has been run on the
+> rebased tree yet.
+
 | | |
 |---|---|
 | Works | The rebuild links with no unresolved symbol. It boots to the main menu, starts a new game in Goodsprings, walks among the town's actors, saves, quits with exit code 0, and loads that save after a relaunch, all without a debugger (launches 42-73 of `docs/link.md`, and the kit trial below); milestone 3's relink did the same at every stage, byte-identical to your executable but for the listed differences by its end (launches 107 to 126, the last three on the final relink: the boot, the play with its save, and that save loaded); after link rules 1-7 the same sequence again, and five more walks (launches 77-93 of `docs/link.md`). The runtime check repeated a new game with a save, and the load and save of an existing save, under the probe [unverified: `docs/image_diff/runtime.md`]. The kit trial, following this document from a fresh clone, rebuilt the project's current relink byte for byte apart from the link's time stamp, and booted it, played the Goodsprings test, saved, and loaded that save, each run ending with exit code 0 and your files as they were; without Ghidra it rebuilt another relink, which booted, played and saved the same way (section 3, step 6). The re-trial, after milestone 3, followed it from a fresh clone again, with Ghidra installed by `tools/get_ghidra.ps1`: every checkpoint of steps 6 and 7 came out the project's, the whole-image checkpoint equal for its relink and your image in each of three links, and that relink booted, played the Goodsprings test, saved and loaded that save (launches 127 to 129 of `docs/link.md`), each run ending with exit code 0 and your files as they were; section 5's four checks on it gave milestone 3's numbers, item for item. |
@@ -86,13 +92,13 @@ generated object the project's byte for byte; `tools/out/link.json`, `globals`).
 |---|---|---|
 | Windows | tested on Windows 11 Home (build 26300) only | |
 | the game | Fallout: New Vegas PC **1.4.0.525**, Steam (app 22380). A GOG copy was not tested: `docs/plan.md` names a GOG executable as an alternative to the capture, and nobody has checked one against the fingerprint check [unverified] | Steam |
-| Python | **3.8.2**, standard library; it is the Python on the project's machine, and both kit trials ran every step on it, the decomp's own tools included. `setup.ps1` checks for 3.8 or later | |
+| Python | **3.10 or newer**, standard library: upstream's tools need 3.10 since its November changes, and the rebase ran every step on 3.10 (the kit trials, on the old base, ran on 3.8.2). `setup.ps1` checks for 3.10 or later | |
 | git | any recent (2.41 on the project's machine) | |
 | 7-Zip | at `C:\Program Files\7-Zip\7z.exe`: `tools/get_compilers.ps1` and `tools/get_ghidra.ps1` use that path | |
-| Visual C++ 2008 Express **SP1** | `cl` 15.00.30729.01, builds 2,713 units | `tools/get_compilers.ps1` |
+| Visual C++ 2008 Express **SP1** | `cl` 15.00.30729.01, builds 2,714 units | `tools/get_compilers.ps1` |
 | Visual C++ 2008 Express **RTM** | `cl` 15.00.21022.08, builds 274 units | `tools/get_compilers.ps1` |
 | Visual C++ 2005 **SP1** (from the Feb 2007 Vista SDK) | `cl` 14.00.50727.762, builds 1 unit | `tools/get_compilers.ps1` |
-| the decomp | `momusdigital/fnv_decomp` at upstream **`87eb937`** (2026-11-02), with this project's `patches/` applied | `setup.ps1` |
+| the decomp | `momusdigital/fnv_decomp` at upstream **`091be58e`** (2026-12-10), with this project's `patches/` applied (until 2026-12-20: `87eb937`, 2026-11-02) | `setup.ps1` |
 | your plain executable | made from your running game; for the Steam 1.4.0.525 it is 16,549,704 bytes with SHA-256 `826949ea2e94e5c7f02f47cd1fdb7edf305ac1c55d02119d64b543ecb486e672` (the project's capture and the kit trial's were this file) | `tools/dump_image.py` |
 | Ghidra | **required to rebuild the project's relink** (step 6): 12.1.4 with a portable Temurin JDK 21.0.13 | `tools/get_ghidra.ps1`: two zips from GitHub (570 MB and 205 MB), each checked against a pinned SHA-256, unpacked into `%USERPROFILE%`, or into `-HomeDir`, which it makes when missing; `-Downloads` (by default `%USERPROFILE%\Downloads\_ghidra_dl`) keeps the zips. The re-trial ran it with both folders under its own root, since the defaults held the project's installation (60 s): the two trees came out the project's installation file for file. It also writes `tools\ghidra_env.ps1`, which is per machine and not in the repository; with Ghidra installed another way, write that file yourself (below). Used by `tools/ghidra/analyze_image.ps1`, which writes the function list `tools/out_of_scope.py` reads (`tools/out/ghidra_functions.json`), and by the Ghidra check of section 5 (three other checks read its export when present). The first analysis with a newly unpacked JDK raises Windows Firewall's prompt (section 4) |
 | disk | about 8 GB under the toolchain root: the ISOs 2.8 GB and the unpacking scratch `work\` 2.5 GB (both can go once the digests match), the three compilers 0.75 GB, Ghidra's project 0.4 GB, your image, the objects, the links and the checks' snapshot 0.5 GB, and the probe's copy of your Saves folder (516 MB on the trials' machine); the clone with the decomp 0.5 GB beside it. Ghidra and its JDK take 1.25 GB more, in `%USERPROFILE%` unless you pass `-HomeDir`, and their zips 0.78 GB, which can go once the install is checked | the kit trials' roots |
@@ -189,12 +195,12 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    ```
    powershell -ExecutionPolicy Bypass -File setup.ps1
-   git -C fnv_decomp checkout -b fnv-spellcraft/a2.1-import-names 87eb937
+   git -C fnv_decomp checkout -b fnv-spellcraft/rebase-091be58e 091be58e
    ```
 
-   `setup.ps1` clones `https://github.com/momusdigital/fnv_decomp` into `fnv_decomp\` (depth 50), checks for Python 3.8
+   `setup.ps1` clones `https://github.com/momusdigital/fnv_decomp` into `fnv_decomp\` (depth 50), checks for Python 3.10
    or later, reports the toolchain root and the compiler variables as `[OK]` or `[MISSING]`, and prints upstream's
-   HEAD. The `git` command pins the commit this kit was made against. A depth-50 clone holds `87eb937` only while
+   HEAD. The `git` command pins the commit this kit was made against. A depth-50 clone holds `091be58e` only while
    upstream is within 50 commits of it (two on 2026-11-04 and on 2026-11-05). If the checkout cannot find the commit,
    fetch the whole history first: `git -C fnv_decomp fetch --unshallow`.
 
@@ -234,8 +240,8 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    With `-C`, git reads that path from inside `fnv_decomp`, so `../patches/` is this repository's folder. `git am`
    records a committer; with no identity configured it stops with "Committer identity unknown" (exit 128) and applies
    nothing, and the two `-c` give it one for this command only. Today there is one patch: 12 imports the decomp called
-   under another API's name, in 14 units and `build/units.json`. The branch then holds one commit on top of `87eb937`,
-   whose tree is the project's (`2134314123e9...`, the tree of the project's clone's `269ce01`). Never commit changes
+   under another API's name, in 14 units and `build/units.json`. The branch then holds one commit on top of `091be58e`,
+   whose tree is the project's (`17c852be1140...`, the tree of the project's clone's `83962616`). Never commit changes
    to `fnv_decomp` for your own features: keep them as patches (`CLAUDE.md`).
 
 5. **Build and match every unit** (188 s; 179 s in the re-trial; the project's run 170 s). The matcher writes `--out` at
@@ -248,10 +254,10 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    python fnv_decomp/tools/build_and_match.py --image C:/fnv-toolchain/image/FalloutNV_1.4.0.525_plain.exe --out C:/fnv-toolchain/results/full.json
    ```
 
-   Success: exit 0; 2,988 units ok, functions 68,667 of 68,667, bytes 11,458,254 of 11,458,254, exception-handling
-   tails 1,954 of 1,954 (138,526 bytes; 525 through 1,001 names bound from the original, 0 conflicting). These are
-   both kit trials' numbers on the patched tree, every unit's record equal to the project's run at `87eb937` before the
-   patch. A quick first check is `--only miscstats`: 5 of 5 functions, 496 of 496 bytes, in a second.
+   Success: exit 0; 2,989 units ok, functions 68,667 of 68,667, bytes 11,458,254 of 11,458,254, exception-handling
+   tails 1,954 of 1,954 (138,526 bytes; 418 through 686 names bound from the original, 0 conflicting). These are the
+   rebase's numbers on `091be58e`, before and after the patch (its 15 compiled units checked one by one after it); on
+   `87eb937` both kit trials gave the same counts with 525 through 1,001 names bound. A quick first check is `--only miscstats`: 5 of 5 functions, 496 of 496 bytes, in a second.
 
 6. **Build the objects and the inventories for the link** (about 22 minutes, 17 of them Ghidra's; 26 minutes in the
    re-trial, 20 of them Ghidra's):
@@ -266,7 +272,7 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    python tools/undefined_symbols.py
    ```
 
-   - `build_objs.py` writes the 2,988 objects to `C:\fnv-toolchain\obj` (137 s; 150 s in the re-trial). Each object
+   - `build_objs.py` writes the 2,989 objects to `C:\fnv-toolchain\obj` (137 s; 150 s in the re-trial). Each object
      records its own path in its `.debug$S` section, which never reaches the executable (since milestone 3's stage
      3c1 the link runs `/DEBUG`, and the PDB holds it): your objects differ from the project's there and in their time
      stamps, and in one name. `bsrandom.obj`, the one object with an anonymous namespace, carries a hash in that
@@ -294,8 +300,9 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
 
    **Checkpoints.** These files hold no byte of your game, and with the image of step 3 they come out the same for
    every reader: `tools/out/out_of_scope.json`
-   `0b7e545d1d00c6a79957308d85754b4516601843f0d4dc9bb216bdfa91f59482`, `tools/out/eh_check.json`
-   `a5df44be0d5d9ebf932c98666c4206f8665fb4562b41c9d728d0f13538cd8271` (both kit trials' values). Ghidra's export is
+   `78472b1ce4ca5952d53c309130baf2fda903afecb575912da61eaf25b84b3be9`, `tools/out/eh_check.json`
+   `3f3d30c7cac1bc86b3917698ab374072694d91e387d1c4ad6b0941be0971ae70` (the rebase's values on `091be58e`; on `87eb937`
+   both kit trials gave `0b7e545d...` and `a5df44be...`). Ghidra's export is
    no checkpoint: a fresh analysis may differ in details that never reach the inventory. The trial's did, in one
    listed function's switch tables (`TickPlayer` at `0x0093e860`: 2 ranges of 22,971 bytes against 5 of 22,603, and 48
    more case labels), and its inventory was still the project's byte for byte; the re-trial's export came out the
@@ -360,7 +367,8 @@ dot-source `tools\toolchain_env.ps1` in a PowerShell you opened yourself, first 
    among the removed sections (step 6's `bsrandom.obj`).
 
    **Checkpoints.** `tools/out/code_islands.json`
-   `75e3d9772bd88a15f7e2d0dae6c0a7bc9cbdbb86aedae0f3dad83a38a3409358`, and the relink itself, by its whole-image
+   `003f4344adf5e65585d31068c591fb7856fbb5f55538be02a1f9fd55c8c685b7` (the rebase's, on `091be58e`; `75e3d977...` on
+   `87eb937`), and the relink itself, by its whole-image
    checkpoint (milestone 3's stage 3f), the same command on the relink and on your plain image (under another root,
    write yours in the two paths):
 
@@ -810,7 +818,7 @@ in `docs/upstream/`, owner review pending. This is the project's rule, not legal
 | `C:\fnv-toolchain\iso`, `sp1`, `rtm`, `vc8` | the compiler ISOs (2.8 GB) and unpacked trees (0.75 GB) | no |
 | `C:\fnv-toolchain\work\` | `get_compilers.ps1`'s unpacking scratch, 2.5 GB, not needed once the digests match | no |
 | `C:\fnv-toolchain\image\` | your plain executable and its `_oep.exe` copy | no, never |
-| `C:\fnv-toolchain\obj\` | the 2,988 objects | no, never |
+| `C:\fnv-toolchain\obj\` | the 2,989 objects | no, never |
 | `C:\fnv-toolchain\ghidra_v2\` | the Ghidra project of your image (step 6, 0.4 GB) | no, never |
 | `%USERPROFILE%\ghidra_12.1.4_PUBLIC`, `%USERPROFILE%\jdk-21` (or `get_ghidra.ps1 -HomeDir`), `%USERPROFILE%\Downloads\_ghidra_dl` (or `-Downloads`) | Ghidra and its JDK (1.25 GB), outside the toolchain root, and their zips (0.78 GB, not needed once the install is checked) | no |
 | `tools\ghidra_env.ps1` | the three lines naming them, written by `get_ghidra.ps1` (section 2), per machine | no (ignored by git) |
