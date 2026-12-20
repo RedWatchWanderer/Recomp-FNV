@@ -345,11 +345,29 @@ class Obj:
         return bool(self.rename or self.undefine or self.promote or self.new_ext or self.redirect or self.drop
                     or self.extra_defs or self.selection or any(self.drop_rel.values()) or self.added
                     or self.constants or self.section_names or self.remove or self.weak_default or self.keys
-                    or self.splits or self.trims or self.late_defs or self.values or self.flags)
+                    or self.splits or self.trims or self.late_defs or self.values or self.flags
+                    or self.export_directives())
+
+    def export_directives(self):
+        """[(section, offset, length)] of the /EXPORT options in this object's .drectve sections. Upstream marks some
+        functions `__declspec(dllexport) inline` so that the compiler emits them (11 objects, 18 options at 091be58e);
+        the compiler then exports their local statics too (,DATA), which the link moves to globals.obj. The original
+        has no export table, so the edited copy blanks every one (write)."""
+        out = []
+        for sec in self.coff.sections[1:]:
+            if sec.name != '.drectve':
+                continue
+            text = sec.data.decode('latin-1')
+            for m in re.finditer(r'\S+', text):
+                if m.group().lower().startswith(('/export:', '-export:')):
+                    out.append((sec.index, m.start(), len(m.group())))
+        return out
 
     def write(self, path):
         with open(self.path, 'rb') as f:
             ed = CoffEdit(f.read(), self.rel)
+        for sec, off, length in self.export_directives():      # spaces: the section keeps its size
+            ed.patch(sec, off, b' ' * length)
         for name, index in sorted(self.new_ext.items(), key=lambda kv: kv[1]):
             if ed.add_external(name) != index:
                 raise SystemExit('%s: appended symbol %s got another index' % (self.rel, name))
@@ -2411,6 +2429,15 @@ class Linker:
                         i = bisect.bisect_right(cuts, addend) - 1
                         if 0 <= i < len(cuts) - 1:
                             work.append((t.section, cuts[i], cuts[i + 1], at + cuts[i], False, None))
+                    elif t.name in obj.listed and obj.listed[t.name][0] != at:
+                        # a listed function stands at its listed address only. A pointer of the original that leads
+                        # elsewhere names another function of the same bytes: upstream's #32 swapped the names of the
+                        # identical 0x00431a70 and 0x00431b10, so ExtraGlobal's vftable names the one listed at
+                        # 0x00431b10 where the original's slot holds 0x00431a70. Followed, it placed that section at
+                        # 0x00431a70 first (the work list pops the data before the listed functions) and its own
+                        # place was then skipped as seen: two sections keyed 0x00431a70, all of .text after it 16
+                        # bytes early. plan_bindings binds the slot to the owner of the original's target instead
+                        stats['pointers to a listed function at another address: not followed'] += 1
                     else:
                         work.append((t.section, t.value, None, at, False, None))
             # stage 3b1: in an EH section whose verified pieces stand at one base, a piece no verified table reached
@@ -3067,6 +3094,8 @@ class Linker:
                     if LITERAL.match(obj.name_of(si)):
                         self.bind_literal(obj, sec, n, off, typ, si, stats)
                         continue
+                    if typ == DIR32 and self.bind_literal_by_map(obj, sec, n, off, si, stats):
+                        continue
                     if obj.storage_of(si) not in (2, WEAK_EXTERNAL):     # (a weak external: ??_E, bound like
                         if obj.storage_of(si) == 3 and not self.bind_static_vftable(obj, sec, n, off, typ, si, stats) \
                                 and self.islands is not None:      # an undefined name)
@@ -3172,10 +3201,19 @@ class Linker:
                     # on purpose, the writable "CELL:" buffer at 0x011872b4 where the units place a literal)
                     other = name in self.provided_by_globals and name not in self.generator.aliases and \
                         self.lib_data_at.get(a) == target and target != name
+                    weak = obj.storage_of(si) == WEAK_EXTERNAL
                     if (not here and k == 0 and name not in self.defs and name not in self.sv.libdefs
-                            and self.global_addr.get(name) == a and not self.vft_stray(name, a) and not other):
+                            and self.global_addr.get(name) == a and not self.vft_stray(name, a) and not other
+                            and not weak):
                         stats['bound by alias'] += 1      # every unit means a by this name: aliases.obj binds it
                         continue
+                    if weak and not here and name not in self.defs:
+                        # a weak external (??_E, the vector deleting destructor, its default the object's own ??_G):
+                        # link.exe takes the default, and no /ALTERNATENAME reaches a weak external, so an alias
+                        # cannot bind it; the reference goes to the owner itself. Upstream's #32 placed
+                        # ??_EhkpGunProjectile@@UAEPAXI@Z and ??_ENavMesh@@UAEPAXI@Z in the units' maps, which made
+                        # them aliases; the defaults called destructors no unit gives an address (LNK2019)
+                        stats['weak externals bound to the owner (no alias reaches one)'] += 1
                     if not here and other and self.global_addr.get(name) == a:
                         stats['rebound (a name globals.obj provides, at an address another storage owns)'] += 1
                         self.owner_moves['%s -> %s (%s)' % (name[:60], target[:60], 'the runtime\'s variable'
@@ -3596,6 +3634,48 @@ class Linker:
         obj.redirect[(sec.index, n)] = (obj.ext(c[0]), c[1])
         stats['rebound (image, compiler-generated)'] += 1
         self.rebound[(t.name, c[0])] += 1
+
+    def bind_literal_by_map(self, obj, sec, n, off, si, stats):
+        """A verified site that names an undefined data name where the original points at a literal of the object:
+        the unit's map places one of the object's own literals at that very address, with the original's bytes there.
+        The reference is bound to that literal, which takes the address (literal_places), as a site naming the literal
+        itself would place it (bind_literal). tesnpc.obj's listed 0x00603370 reads the string at 0x0104a600 as
+        &DAT_0104a600, and only the unit's unlisted copy, TESNPC::InitItem, names the literal: on 87eb937 that copy was
+        the original's bytes and placed the literal through its own site; upstream's 091be58e changed it (595 bytes, not
+        verified), the literal kept no place, and its 0x50 bytes in plain .rdata moved all of .rdata after the CRT
+        tables. True when bound."""
+        if obj.section_of(si) > 0 or obj.storage_of(si) != 2:
+            return False
+        p, ok = obj.site(sec.index, off)
+        if p is None or not ok or p not in self.prog.site_set:
+            return False
+        field, = struct.unpack_from('<I', sec.data, off)
+        a = (self.prog.u32(p) - field) & 0xffffffff
+        if obj.umap.get(obj.name_of(si)) != a:
+            return False
+        cache = self.__dict__.setdefault('_literals_by_map', {})
+        if obj.oid not in cache:
+            cache[obj.oid] = {}
+            for s in obj.coff.symbols.values():
+                if s.section > 0 and s.storage == 2 and LITERAL.match(s.name) and s.name in obj.umap:
+                    cache[obj.oid].setdefault(obj.umap[s.name], s)
+        t = cache[obj.oid].get(a)
+        if t is None or not self.literal_is_original(obj, t, a):
+            return False
+        # only where nothing else owns the address (canon would give globals.obj's copy of your image's bytes): where
+        # the runtime or another object's piece owns it, the usual binding already reaches the original's item
+        # (link 6 of the rebase: binding __gModifierZero and its kind to the unit's literal took a runtime member's
+        # last named section away)
+        c = self.canon(a, dry=True)
+        if c is not None and not c[0].startswith('_fnv_data_') and c[0] not in (obj.name_of(si), t.name):
+            return False                # (the alias name itself: aliases.obj would bind it to the unplaced literal)
+        # (by name, not by the symbol: where another object's copy owns the address this section leaves as a copy and
+        # its definition is renamed; the name then resolves to the owner, as for a site that names the literal)
+        obj.redirect[(sec.index, n)] = (obj.ext(t.name), 0)
+        self.literal_places[(obj.oid, t.section)].add((t.value, a))
+        self.__dict__.setdefault('literal_sites', []).append((t.name, obj, sec.index, n, a))
+        stats['literal, what the original points at, through a name the unit\'s map gives its address'] += 1
+        return True
 
     def bind_literal(self, obj, sec, n, off, typ, si, stats):
         """A string or floating-point literal is kept where its bytes are what the original points at. The matcher
@@ -4584,6 +4664,11 @@ class Linker:
         for name in sorted(set(library_refs) - set(extra_roots)):
             for node in resolve(name):
                 obj = self.objs_by_oid[node[0]]
+                # a library twin's copy is no root: the runtime owns that address (library_twins). Upstream's #32
+                # gave 0x00eccf00's copy the runtime's own name, __c_exit, so libcmt's reference reaches it by name
+                if any(p[2] in self.lib_twin for p in obj.places.get(node[1], ())):
+                    stats['runtime library references to a library twin\'s copy: not roots'] += 1
+                    continue
                 if self.section_address(obj, obj.coff.sections[node[1]]):
                     roots.append((node, 'root: a runtime library\'s reference, ' + name[:50]))
                 else:
@@ -8615,7 +8700,8 @@ def check_exe(exe, mapfile, original, removed, tls_names=None, placeholders=(), 
                     in_map.add((m.group(1), os.path.basename(m.group(3)).lower()))
     at_entry = sorted(n for n, (a, o) in symbols.items() if a == entry)
     out['entry_point'] = dict(address=hx(entry), symbols=at_entry, ok='_WinMainCRTStartup' in at_entry)
-    win = symbols.get(WINMAIN) or symbols.get('?FUN_0086a850@@YGHIIII@Z')
+    win = (symbols.get(WINMAIN) or symbols.get('?WinMain_0086a850@@YGHIIII@Z')     # upstream's name since #32
+           or symbols.get('?FUN_0086a850@@YGHIIII@Z'))                             # the name at 87eb937
     out['winmain'] = hx(win[0]) if win else None
     def names(img):
         return {d['dll'].lower(): sorted(x.get('name') or '#%d' % x['ordinal'] for x in d['functions'])
