@@ -108,6 +108,7 @@ repository, and `tools/dump_image.py` refuses to write into it. The decomp itsel
 
 ```
 README.md         this file
+LICENSE           CC0 1.0, for this project's own work only
 CLAUDE.md         working notes for the AI assistant this project is developed with
 setup.ps1         clones fnv_decomp and checks the prerequisites
 docs/             rebuild.md (the kit), link.md (the linker), plan.md (the work list), findings.md (engine notes)
@@ -128,7 +129,13 @@ tools/image_diff/ the static checks that compared the relink with the original
 
 ## Legal
 
-Fallout: New Vegas is the copyrighted work of its owners, and its names are their trademarks. This project is not
-affiliated with or endorsed by them. You need your own legally obtained copy of the game, and you are responsible for
-following its licence terms. Upstream fnv_decomp licenses its contributors' own work under CC0 1.0; that covers none
-of the game. This repository has no licence file yet.
+**This project's own work is dedicated to the public domain under [CC0 1.0](LICENSE):** the tools, the patches, the
+play scripts and the documentation. Use, copy, change and redistribute them for any purpose, without asking and
+without credit.
+
+CC0 covers only that work. It grants nothing in Fallout: New Vegas, its code or its data: the game is the copyrighted
+work of its owners, and its names are their trademarks. This project is not affiliated with or endorsed by them.
+You need your own legally obtained copy of the game, and you are responsible for following its licence terms.
+Nothing you build with these tools from your copy (the objects, the generated objects, the executable) may be
+shared. Upstream fnv_decomp licenses its contributors' own work under CC0 1.0 as well, which likewise covers none of
+the game.
